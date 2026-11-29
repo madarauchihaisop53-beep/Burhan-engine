@@ -24,6 +24,24 @@ Every claim below cites a file. Where I could not verify something statically (e
 
 ---
 
+## 0.1 Approved plan revisions (2026-11-29)
+
+These are binding for Milestone 2. They supersede anything in this document that contradicts them.
+
+| # | Instruction | Effect on the plan |
+| --- | --- | --- |
+| 1 | Move **D4** (play/stop scene restoration) into an early stage | D4 is now **Stage 2**, ahead of all viewport work |
+| 2 | Move **D12** (atomic scene saving) into an early stage | D12 is now **Stage 3** |
+| 3 | Every stage must carry tests for its own change; keep 74 native + 8 shader checks; never weaken tests for a green build | Each stage below lists mandatory tests; test counts may only grow |
+| 4 | Stay native Android: Kotlin, C++, JNI, NDK, GL ES 3.0 — no SDL3/WebGPU/desktop architecture | Unchanged; enforced per stage |
+| 5 | Galaxy A17 5G (8 GB, Mali-G68) is the performance reference | Budgets defined in §7.1 and owned by Stage 14 |
+| 6 | Distinguish automated CI/build tests from physical-device tests; never claim device verification | §7.1 defines what I may and may not claim |
+| 7 | One commit per stage, no auto-merge, stop after each stage with a gate report | §8.0 defines the gate; work pauses for review after every stage |
+
+**Layout decision:** full adaptive — split panes on expanded widths, overlay drawers on compact phones, portrait-safe in both. This replaces the "drawers only" recommendation in §8 of the first draft and adds a breakpoint layer to Stage 1.
+
+---
+
 ## 1. Executive summary
 
 The repository is in better shape than a "prototype editor" usually is, but the gap to the Milestone 2 specification is large and concentrated in the **Kotlin editor surface**, not in the engine.
@@ -360,7 +378,7 @@ Directly reusable for Milestone 2: `editor_session_viewport_tap_selects_geometry
 ## 7. Constraints and compatibility check
 
 * GL ES 3.0 / ARM64 only — the plan introduces **no** compute shaders, no instanced arrays without checking `GL_ARB_instanced_arrays`-equivalent ES 3.0 support, no geometry shaders, no SSBOs.
-* Selection outline: two ES 3.0-safe options (stencil-masked scaled-backface silhouette, or a screen-space edge pass). Decision deferred to Stage B with a measured draw-call budget.
+* Selection outline: two ES 3.0-safe options (stencil-masked scaled-backface silhouette, or a screen-space edge pass). Decision deferred to Stage 4 with a measured draw-call budget.
 * Grid major/minor: requires per-vertex colour or two meshes — a shader variant (`uUseVertexColor`) is the smaller change and stays within ES 3.0.
 * Textures: `GL_RGBA8` / `GL_SRGB8_ALPHA8` only; no compressed formats (Mali-G68 supports ASTC, but adding it changes the asset pipeline — out of scope).
 * Scene compatibility: any new fields (e.g. `enabled` already exists; per-material `textureScale` if added) must be **optional with defaults** so v1 files still load. Serializer tests enforce this.
@@ -368,128 +386,239 @@ Directly reusable for Milestone 2: `editor_session_viewport_tap_selects_geometry
 
 ---
 
-## 8. Implementation plan (dependency-ordered)
+### 7.1 Device verification policy and performance reference
 
-Twelve stages. Each stage ends with: green native tests, green Kotlin tests, CI APK, a self-contained commit, and a doc update. No stage starts before the previous stage's tests are green.
+**Reference device:** Samsung Galaxy A17 5G — 8 GB RAM, Mali-G68 GPU, Android 17, OpenGL ES 3.0 class.
 
-### Stage A — Editor shell rework (Phase 1, D1, D5, D26, D28)
+What I can do in this environment: compile the native code for ARM64, run the 74+ host tests, run the 8 shader checks, drive CI to produce a debug APK, and review the code statically. What I **cannot** do: install or run the APK, measure frame time, feel touch latency, or validate Mali-G68 texture sampling. There is no emulator and no attached device in this sandbox.
 
-* **Kotlin:** new `EditorShell.kt` with `BoxWithConstraints`; full-bleed viewport; docks become overlay drawers (left/right) with scrim, toggled from the toolbar; console becomes a collapsible bottom sheet (drag handle + snap points, default collapsed on short screens); toolbar gains Select/Move/Rotate/Scale, a Settings entry, and Resume-while-paused; persistent error/snackbar host fed by `state.message` **and** command failures; tab + drawer state kept in `rememberSaveable`.
-* **Kotlin:** `EditorViewModel.notify()` gains a one-shot event channel so the same message is not shown twice after recomposition.
-* **Tests:** Kotlin JVM — message/event plumbing, drawer state reducer, `EditorState` folding from representative JSON payloads (new `EditorStateFoldTest`).
-* **Exit:** on an 851 dp-wide screen the viewport is ≥ 70 % of width with both drawers closed; all toolbar actions reachable one-handed; an induced command error becomes visible.
-* **Skills to read:** `jetpack-compose-performance`, `android-profiler`.
+Rules I will follow in every report:
 
-### Stage B — Viewport input and camera (Phase 2, D2, D7, D10, D11, D19, D20)
+* Every result is labelled **automated** (host tests, shader checks, CI build) or **device** — and nothing is labelled device unless a physical run actually happened.
+* Performance numbers will be published as `build <commit> · scene <name> · device <model> · fps <n> · p95 <ms> · draws <n>`; if no device run exists, the report says **"not measured"**. No inferred, interpolated or "expected" numbers.
+* If you run the APK on the A17 and report numbers, they will be published as **user-reported**, with the build hash, the scene, and the exact procedure, never merged into an "automated" claim.
 
-* **Kotlin:** `ViewportGestureController` — a pure-Kotlin state machine (no Android imports beyond a small `PointerSample` data class) implementing: touch-slop tap detection (ViewConfiguration slop), 1-finger orbit with sensitivity multiplier, 2-finger pan (centroid delta) + pinch (span ratio → `zoom` amount), gesture cancel, and a "gizmo claimed" latch. `EngineSurfaceView` delegates to it and sends `down/move/up/pan/zoom` with pointer counts.
-* **Kotlin:** camera settings (orbit/pan/zoom sensitivity, invert Y), reset view, frame-all (new native `frameAll` command), orientation indicator drawn in Compose from the `camera` payload (yaw/pitch) — no GL work.
-* **Native:** `frameAll` command (union of scene bounds → `Camera::focusOn`); `Camera::pan` clamped around the scene bounds; grid split into minor + major meshes (or per-vertex colour variant); `settings().drawGrid` already exists.
-* **Native:** selection outline pass (stencil silhouette) behind a render setting, default on, one extra draw call per selected entity.
-* **Kotlin:** `RENDERMODE_WHEN_DIRTY` with an explicit "needs frames" hint (2 frames after any command, continuous while playing or dragging).
-* **Tests:** Kotlin — slop/tap/orbit/pan/pinch transitions, sensitivity clamping, no double-pick after drag (≈ 20 cases). Native — `frame_all_frames_scene`, `pan_is_clamped`, `outline_pass_adds_one_draw_call`, `grid_has_two_line_sets`.
-* **Exit:** two-finger pan and pinch work with a single code path unit-tested on the host; tap selection survives 6 px of jitter; idle scene renders 0 frames.
-* **Skills:** `forge-3d-picking`, `forge-debug-lines`, `forge-scene-renderer`.
+**Performance budgets for Stage 14** (targets to be validated on the reference device, not current measurements):
 
-### Stage C — Picking correctness and selection model (Phase 3, D6, D19)
+| Metric | Budget |
+| --- | --- |
+| Sustained frame rate, 200-entity benchmark scene | ≥ 30 fps |
+| p95 frame time, benchmark scene | ≤ 33 ms |
+| Idle editor (no drag, no play, no animation) | 0 rendered frames |
+| Editor overlay draw calls (grid + axes + gizmo + outline) | ≤ 8 |
+| Allocation in the render loop | none per frame beyond bounded scratch |
+| Unreferenced GPU texture lifetime | released within one command |
+| Editor memory (Kotlin heap + native) | reported per build, no unbounded growth across 50 import/delete cycles |
 
-* **Native:** triangle-accurate raycast against CPU mesh data with AABB broad phase; ray vs oriented bounds for non-mesh entities (lights/cameras) so they are selectable; `Scene` selection extended to a `std::vector<EntityId>` with `selected()` kept as "primary" for compatibility.
-* **Kotlin:** inspector shows "N selected" state; hierarchy multi-highlight; selection cleared on delete (already native).
-* **Tests:** ray-triangle unit tests, rotated-object pick, pick priority with nested bounds, light/camera pick, selection survives deletion of another entity, multi-select add/toggle.
-* **Exit:** tapping a small object in front of a large one selects the small one; tests fail if AABB-only pick is reintroduced.
-* **Skills:** `forge-3d-picking`, `math` notes in `disciplines/*`.
+---
 
-### Stage D — Gizmo correctness, modes, snapping, coalescing (Phase 4, D3, D8, D9, D18)
+## 8. Implementation plan (revised order, approved)
 
-* **Native:** `beginEdit` / `commitEdit` session semantics: on `down`-with-axis, snapshot the entity; on each `move`, mutate without recording; on `up`, record **one** `editEntityCommand` with the pre-gesture state (no-op if unchanged). Same for Inspector drag commits.
-* **Native:** transform math in the **parent's** space: gizmo basis = world matrix of the entity (rotation for move/rotate/scale), translate converts world delta through the inverse parent world matrix, rotate composes `parentWorldRotation⁻¹ * delta * parentWorldRotation`, scale applies along the entity's local basis; world/local toggle switches the basis.
-* **Native:** snapping (translate grid, rotate 15°, scale 0.1) with a toolbar toggle; drag delta readout sent back to Kotlin for display.
-* **Native:** guard undo/redo and all scene mutation while `playing_` (return a clear error), and block gizmo drags during play.
-* **Tests:** single-undo-per-drag, parent-rotated translate/rotate/scale correctness (numeric assertions), world vs local, snapping quantisation, save → load → drag correctness, undo-during-play rejection.
-* **Exit:** 60-event drag produces exactly one undo entry and the object lands where the gizmo pointed under a rotated, non-uniformly scaled parent.
-* **Skills:** `forge-transform-animations`, `forge-3d-picking`.
+**What changed and why.** Play/stop restoration (D4) and atomic saving (D12) moved from the tail of the plan to **Stage 2** and **Stage 3**, ahead of all viewport work. Both are data-integrity defects, and every later stage produces state that must survive a play session and a save. Fixing the lifecycle and the write path first means gizmos, hierarchy, inspector, materials and assets are each tested against a correct snapshot/restore and a correct save, instead of being retrofitted onto a broken one. Both are feasible early: the serializer, the undo stack and the physics rebuild already exist and are already tested (`test_serializer.cpp`, `test_undo.cpp`, `editor_session_play_mode_runs_physics`).
 
-### Stage E — Hierarchy actions (Phase 5, D13)
+The other thirteen stages keep their original relative order.
 
-* **Native:** `reparent` command using the existing `reparentEntityCommand` (cycle-safe, world-transform preserving); `createEntity`, `deleteEntity`, `duplicateEntity`, `renameEntity` commands reusing the existing tool implementations (single code path with the AI tools).
-* **Kotlin:** expand/collapse (collapsed-id set, persisted), rename dialog with validation, create menu (empty/primitive), delete confirmation naming child count, duplicate, long-press context menu (Rename · Duplicate · Reparent to… · Delete), reparent picker (tree modal, cycle-invalid options disabled), component badges for all six component types, empty state with a create action.
-* **Tests:** native — create/delete/duplicate/rename/reparent via commands, each undoable, world transform preserved on reparent, cycle rejected; Kotlin — tree flatten/expand-collapse (pure function) + validation.
-* **Exit:** every hierarchy action is undoable, updates selection/inspector, and is reachable without the AI panel.
-* **Skills:** `disciplines/*` (editor architecture), `forge-scene-renderer` (badges semantics).
+### 8.0 Stage gate (applies to every stage)
 
-### Stage F — Inspector completion (Phase 6, D15, D16)
+Nothing about this plan is "fire and forget". Each stage stops for review with a gate report:
 
-* **Native:** commands `setEnabled`, `addComponent`/`removeComponent` (mesh/camera/light/rigidBody/script), `setCamera` (fov/near/far/primary), `setRigidBody` (type/mass/friction/restitution/gravity/layers), `setMaterialExtended` (emissive, strength, opacity, double-sided, specular tint); light editing routed through the existing `set_light_property` implementation; all undoable and validated (glossy errors, no silent clamps).
-* **Kotlin:** inspector sections per component with add/remove/enable toggles; parent breadcrumb; name field; light type/colour/intensity/range/spot angle/shadow hint ("point-light shadows unsupported by this renderer"); camera fov/near/far; rigid-body fields; material extended fields; inline validation with revert on escape and an error line under the field; draft-state guard so engine echoes never clobber a focused field.
-* **Tests:** native — every new command + undo + invalid input rejection; Kotlin — field draft/commit/validation reducer.
-* **Exit:** every property visible in the inspector maps to a real native field; nothing shown that the renderer cannot honour.
-* **Skills:** `jetpack-compose-performance`, `shader-programming` (for material semantics).
+```
+Stage N — <name>
+Commit:        <hash> (pushed to arena/79a9944e-burhan-engine, never to main)
+Files:         <new> / <modified>
+Native tests:  <before> → <after>, all green
+Kotlin tests:  <before> → <after>, all green
+Shader checks: 8 → 8 (must not drop)
+CI run:        <id>, <status>, APK <size>, SHA-256 <hash>
+Device:        not run  |  user-reported (build, scene, procedure)
+Known limits:  <honest list>
+```
 
-### Stage G — Materials and textures (Phase 7, D16, D22)
+Rules: one commit per stage, message prefixed `m2/stage-N:`; no force-push; no auto-merge; no test deleted, skipped or weakened to obtain green; if a stage cannot meet its exit criteria, it reports that instead of claiming success.
 
-* **Native:** `assignTexture` / `clearTexture` (slot enum), texture import into the asset DB with validation (dimensions, format, upload failure), reference counting, `deleteAsset` refusal while referenced, GPU texture release on removal, material browser commands (`createMaterial`, `assignMaterial`, `deleteMaterial`, `listMaterials`).
-* **Kotlin:** material picker, swatch row, four texture slots with "Assign / Replace / Remove / Inspect" and a preview thumbnail, colour picker for base/emissive, opacity/double-sided toggles; import feedback as a typed result (success, unsupported format, corrupt file, missing texture, failure) shown in the console **and** as a snackbar.
-* **Tests:** assign/clear/replace with undo, referenced-asset deletion refusal, missing texture fallback renders, corrupt PNG/JPG rejection, serialization round-trip of texture slots.
-* **Exit:** a user can import a PNG from SAF and see it on the selected object in under 3 taps, with a clear error if the format is unsupported.
-* **Skills:** `forge-asset-pipeline`, `forge-mesh-loading`, `shader-programming`.
+---
 
-### Stage H — Asset browser (Phase 8, D14)
+### Stage 1 — Adaptive editor shell *(Phase 1 · D1, D5, D26, D28)*
 
-* **Native:** asset commands for rename/delete/duplicate/refresh/info, category listing, reference queries, thumbnail render (offscreen FBO → RGBA → cache with content hash), cache invalidation on import/delete.
-* **Kotlin:** category tabs, search with debounce, grid/list toggle, thumbnails with placeholder and missing badge, info sheet (path, size, type, references, hash), delete confirmation listing referencing entities, refresh, empty state.
-* **Tests:** asset DB rename/delete/duplicate (with undo where applicable), reference query correctness, thumbnail cache key/invalidations, search filter (pure Kotlin).
-* **Exit:** deleting a referenced asset warns with the exact referencing entities and offers to re-point them.
-* **Skills:** `forge-asset-pipeline`.
+**Scope.** Replace the fixed 212/286/132 dp `Row` with a real layout engine.
 
-### Stage I — Undo hardening (Phase 9)
+* Three breakpoints: **compact** (< 600 dp: overlay drawers over a full-bleed viewport), **medium** (600–900 dp: one dock docked, one drawer), **expanded** (≥ 900 dp: the current split panes). Portrait-safe in all three.
+* Toolbar: project + scene name, Save, Undo, Redo, **Select / Move / Rotate / Scale**, Play/Pause/**Resume**/Stop, **Settings**, panel toggles.
+* Feedback host: snackbar + console routing for every command failure and notification; the existing "only visible before graphics init" bug is removed at the source (`state.message` becomes a one-shot event channel plus a persistent last-error line).
+* Console becomes a collapsible sheet with snap points; default collapsed on compact, open on expanded.
+* Tab/drawer/console state survives rotation and process death (`rememberSaveable`).
 
-* **Native:** coalescing rules finalised (gesture, field commit, drag); play-mode guard; undo/redo command results return depth + a human label; material/component/reparent commands verified for dangling-reference safety after deletion.
-* **Kotlin:** undo/redo toolbar state, undo history list (optional, read-only), toast with the label of the undone step.
-* **Tests:** extension of `test_undo` to 12+ cases covering every command type, ordering, redo invalidation, and history capacity under a long drag.
-* **Exit:** a 5-second gizmo drag leaves exactly one undo entry; undoing a parent deletion restores children, components, and world transforms.
+**Kotlin:** new `EditorShell.kt`, `LayoutBreakpoint.kt` (pure), `EditorToolbar.kt`, `FeedbackHost.kt`; refactor `EditorActivity.kt`; `EditorViewModel` gains the event channel.
+**Native:** none.
+**Mandatory tests (Kotlin, ~20):** breakpoint selection at 360/411/800/1280 dp in both orientations; drawer and sheet reducers; toolbar action mapping; message dedupe across recomposition; failed-command → visible error event; state folding for representative payloads.
+**Exit criteria.** At 360, 411, 800 and 1280 dp the viewport is ≥ 70 % of width with panels closed, every toolbar action is reachable, and an induced save/import error is visible on screen.
+**Skills:** `jetpack-compose-performance`, `android-profiler`.
 
-### Stage J — AI editor completion (Phase 10, D17)
+---
 
-* **Native:** new tools `reparent_object`, `set_enabled`, `add_component`, `remove_component`, `set_camera`, `select_object`, `focus_selection`, `assign_texture`, `clear_texture`, `delete_material`, `set_material_extended`, `explain_script` (reads the file and returns its text for the model), `validate_script` (syntax check via Lua), `save_scene` (project mode). Each declares its capability bit.
-* **Kotlin:** confirmation dialog for destructive/dangerous tools (`delete_object`, `delete_material`, `write_project_file`, `save_scene`) whenever the mode is Scene/Full; a "success only after engine confirmation" policy in `AiAgent` (assistant text suppressed until the tool batch resolves); typed error rendering with a "Retry" action; conversation history persisted per project (JSON file); token/iteration status.
-* **Tests:** registry schema snapshots, capability gating per mode for every new tool, confirmation-required path (Kotlin), tool-failure propagation, no-success-without-ok policy.
-* **Exit:** "delete the red cube and put a light inside the torus" performs exactly the requested operations, asks before deleting, and reports failure honestly.
-* **Skills:** `forge-3d-picking` (selection tools), `android-jni-security` (JNI surface), `disciplines/*`.
+### Stage 2 — Play / Pause / Stop lifecycle with scene snapshot *(Phase 12 · D4, D18)*
 
-### Stage K — Console (Phase 11, D27)
+**Scope.** Play becomes a real mode, not a flag.
 
-* **Native:** `clearConsole` command; timestamps in `buildConsole`; command errors written into the logger (so they are visible and exportable).
-* **Kotlin:** level filter chips, search field, clear button, copy-all, timestamp column, per-source tag filter, bounded Compose list with stable keys, no recomposition of the whole list (immutable slice).
-* **Tests:** filter/search reducer, ring drain with gaps, error routing.
-* **Exit:** a failing import appears in the console with a timestamp and the failing path.
+* `play()` serialises the scene to an in-memory snapshot (the existing JSON format), records the undo depth and the editor camera; physics handles are rebuilt from the scene.
+* `stop()` restores the snapshot exactly — transforms, hierarchy, components, materials — discards play-time spawns, restores undo depth and the editor camera, and rebuilds physics. The play camera override is dropped.
+* `pause()` freezes simulation time (physics and Lua do not step, time does not accumulate) and preserves velocities.
+* Editing commands and undo/redo are **rejected** while playing, with an explicit error that the UI surfaces; the AI tool layer gets the same guard.
+* Snapshot memory is bounded and reported in `status`.
 
-### Stage L — Play/Pause/Stop correctness (Phase 12, D4, D18)
+**Native:** `runtime/engine.cpp` (play/pause/stop, snapshot store), `editor_bridge/editor_session.cpp` (mutation guard), `physics/physics_world.cpp` (rebuild both ways).
+**Kotlin:** disable edit affordances while playing; Resume label; surface the rejection error.
+**Mandatory tests (native, ~8):** pre-play transform equals post-stop transform after physics moved the body; Lua spawn during play is discarded on stop; pause/resume preserves velocity; undo depth unchanged by a play session; mutation rejected while playing; physics stats consistent after play→stop→play; snapshot of an empty scene; snapshot memory bound. **Kotlin (~4):** playing state disables editing, resume label, rejection error surfaced.
+**Exit criteria.** Stop always returns to the exact pre-play scene; `editor_session_play_mode_runs_physics` still green; a new test fails if restoration is removed.
+**Skills:** `save-systems`, `forge-scene-renderer` (lifecycle boundaries).
 
-* **Native:** `Engine::play()` snapshots the scene (serialized JSON in memory) and the undo depth; `stop()` restores the snapshot, clears play-time mutations, and preserves the editor camera (not the play camera); `pause()` keeps simulation time frozen; edits rejected while playing (with an explicit error); physics handles rebuilt on both transitions; snapshot memory bounded.
-* **Kotlin:** clear affordance — Play disables editing controls, Stop returns to the exact pre-play scene, Resume label appears while paused.
-* **Tests:** play → move via physics → stop → transform equals pre-play; script spawn during play discarded on stop; pause/resume preserves velocities; undo depth unchanged by play; no invalid handles (physics stats consistent after transitions).
-* **Exit:** "Stop" always returns to the scene the user had before pressing Play.
+---
 
-### Stage M — Performance and measurement (Phase 13, D20, D21, D22, D23)
+### Stage 3 — Atomic, validated saving and recovery *(Phase 14 · D12)*
 
-* **Native:** frame-time p95/p99 in stats; GPU timer query behind a setting (ES 3.0 `EXT_disjoint_timer_query` if present, otherwise CPU-only); per-object inverse cached in the entity's world matrix update; transparent/opaque sort; optional instancing for repeated meshes (feature-flagged, measured); texture memory accounting + eviction of unreferenced GPU textures; `RENDERMODE_WHEN_DIRTY` interactions verified.
-* **Kotlin:** performance HUD (fps, ms p95, draws, tris, textures, entities, memory) behind a toggle; benchmark scene command; exportable report line.
-* **Numbers policy:** the report will contain **before/after measurements only if a device run is available**. I will publish the harness, the exact scene, and the raw numbers; without a device I will state "not measured" rather than claim an improvement.
-* **Skills:** `performance-optimization`, `android-profiler` (requires `.pftrace`; will document how to capture), `jetpack-compose-performance`.
+**Scope.** Saving can never destroy the last good scene.
 
-### Stage N — Persistence hardening (Phase 14, D12)
+* Write `scene.json.tmp` → flush/validate (re-parse the buffer before committing) → fsync → rename over `scene.json`, keeping `scene.json.bak`.
+* Load order: `scene.json` → on failure `scene.json.bak` → on failure quarantine the corrupt file as `scene.json.corrupt-<timestamp>` and fall back to the starter scene with a user-visible status.
+* Autosave on a timer and on `Activity.onStop`; dirty indicator in the toolbar; "Recovered from backup" banner.
+* Migration seam `migrate(v1 → vN)` wired in but unused; new fields always optional with defaults.
 
-* **Native:** atomic save (write `scene.json.tmp` → fsync → rename → keep `scene.json.bak`); autosave on a timer and on background (Kotlin lifecycle hook); quarantine of corrupt files (`scene.json.corrupt-<ts>`) with a user-visible recovery dialog; versioned migration hook (`migrate(v1→v2)` seam, unused today); load validates before replacing the live scene (already true) and surfaces the error.
-* **Kotlin:** save status (dirty indicator), "Recovered from backup" banner, save-on-exit guard.
-* **Tests:** interrupted write simulation, backup recovery, corrupt-file quarantine, migration seam, byte-for-byte determinism of serialized output.
-* **Skills:** `save-systems`.
+**Native:** `assets`/`platform/file_system.{hpp,cpp}` (atomic write, rename, remove, exists), `scene/serializer.cpp` (atomic save + validation), `runtime/engine.cpp` (save/load/recovery status), `editor_bridge` (save report).
+**Kotlin:** dirty state, autosave lifecycle hook, recovery banner, save error surfacing (from Stage 1's host).
+**Mandatory tests (native, ~8):** truncated temp file leaves the original intact; backup used when the primary is corrupt; corrupt file quarantined with a distinct name; save validates before replacing; byte-determinism of serialised output; migration seam invoked for an older version; atomic path on `MemoryFileSystem`; save failure returns a typed error. **Kotlin (~4):** autosave triggers, dirty flag transitions, recovery banner state.
+**Exit criteria.** Simulated interruption at every write step leaves a loadable scene; existing five serializer tests unchanged and green.
+**Skills:** `save-systems`.
 
-### Stage O — Test suite, CI, APK, docs (Phase 15)
+---
 
-* **Targets:** native 74 → **≈ 120**; Kotlin 2 files → **≈ 8 files / 60+ cases**; shader checks 8 → 10 (add outline/precision cases).
-* **CI:** keep native + shader + ABI + APK; add Kotlin unit test job and a `--warnings-as-errors` native build; publish APK artifact with SHA-256.
-* **Docs:** `docs/STATUS.md` rewrite, `docs/ARCHITECTURE.md` update, `docs/TESTING.md` (automated vs device), `docs/PERFORMANCE.md` (method + numbers or "not measured"), `docs/LIMITATIONS.md`, `docs/SKILLS.md` (which skill informed which subsystem and what had to be adapted for GL ES 3.0).
-* **Deliverable:** final implementation report with modified/new file lists, per-feature completion table, test/build/CI results, APK link + size + SHA-256, known issues, device results (only if actually run), perf numbers (only if measured).
+### Stage 4 — Viewport input and camera *(Phase 2 · D2, D7, D10, D11, D20)*
+
+**Scope.** Real touch control.
+
+* `ViewportGestureController` — pure Kotlin state machine: touch-slop tap detection (`ViewConfiguration`), 1-finger orbit with adjustable sensitivity, **2-finger pan (centroid) and pinch (span ratio → zoom)**, gesture cancel, and a "gizmo claimed this pointer sequence" latch so a drag never leaks into the camera and a tap never leaks into orbit.
+* Camera settings (orbit/pan/zoom sensitivity, invert Y), reset view, frame-all.
+* Grid with major and minor line sets; selection outline pass (stencil silhouette) behind a render setting; orientation indicator drawn in Compose from the `camera` payload.
+* `RENDERMODE_WHEN_DIRTY` with an explicit "needs frames" hint (renders while playing, dragging, or for 2 frames after any command).
+
+**Native:** `frameAll` and `resetView` commands, `Camera::pan` clamping, grid mesh split, outline pass, dirty-render signalling.
+**Kotlin:** gesture controller, `EngineSurfaceView` multi-pointer plumbing, camera settings screen, orientation widget.
+**Mandatory tests (Kotlin, ~20):** slop, tap vs drag, orbit sensitivity, pinch→zoom mapping, two-finger pan, pointer-id churn, cancel, gizmo latch, one pick per tap. **Native (~5):** frame-all bounds, pan clamp, outline draw-count, grid has two line sets, dirty-render flag consumed.
+**Exit criteria.** Pan and pinch both work through one unit-tested path; a 6 px jitter still selects; an idle scene renders zero frames.
+**Skills:** `forge-3d-picking`, `forge-debug-lines`, `forge-scene-renderer`.
+
+---
+
+### Stage 5 — Picking correctness and selection model *(Phase 3 · D6)*
+
+**Scope.** Tap picks what the user sees.
+
+* Triangle-accurate raycast against CPU mesh data with AABB broad phase; oriented-bounds picking for lights/cameras so every entity type is selectable; deterministic nearest-hit ordering.
+* `Scene` selection extended to a set with a primary, so the inspector and hierarchy can grow into multi-select without another rewrite; deletion clears both.
+* Inspector and hierarchy show the multi-selection state.
+
+**Mandatory tests (native, ~10):** ray-triangle unit cases, rotated object pick, nested/overlapping bounds priority, light and camera pick, selection after deleting a *different* entity, multi-select add/toggle, deselect on empty space, pick after camera orbit. **Kotlin (~4):** multi-selection display, primary-only inspector.
+**Exit criteria.** A small object in front of a large one is selected by tapping it; a regression to AABB-only picking fails a test.
+**Skills:** `forge-3d-picking`.
+
+---
+
+### Stage 6 — Gizmos: coalescing, parent space, world/local, snapping *(Phase 4 · D3, D8, D9)*
+
+**Scope.**
+
+* **One undo entry per gesture**: snapshot on axis grab, mutate without recording per move, commit once on release (no-op if unchanged). Same rule for inspector drag commits.
+* Parent-space correctness: gizmo basis from the entity's world matrix; translate converts the world delta through the inverse parent world matrix; rotate composes through the parent world rotation; scale applies along the entity's local basis. **World/local toggle** switches the basis.
+* Snapping (translate step, 15° rotate, 0.1 scale) with a toolbar toggle; live delta readout to the UI; save → load → drag correctness.
+* Touch sizing and no pick-through preserved from the existing implementation.
+
+**Mandatory tests (native, ~10):** 60-event drag produces exactly one undo entry; parent-rotated translate/rotate/scale numeric assertions; non-uniform parent scale; world vs local basis; snapping quantisation; save/load then drag; undo during drag; cancel mid-drag leaves no entry. **Kotlin (~4):** mode/snap toggle state, delta readout.
+**Exit criteria.** A long drag leaves one undo entry, and the object lands where the gizmo points under a rotated, non-uniformly scaled parent.
+**Skills:** `forge-transform-animations`, `forge-3d-picking`.
+
+---
+
+### Stage 7 — Hierarchy actions *(Phase 5 · D13)*
+
+**Scope.** Expand/collapse (persisted), rename with validation, create (empty/primitive), delete with child count in the confirmation, duplicate, **reparent** wired to the existing `reparentEntityCommand` with a tree picker that disables cycle-invalid targets, long-press context menu, component badges for all six component types, empty state.
+**Native:** `reparent`, `createEntity`, `deleteEntity`, `duplicateEntity`, `renameEntity` commands reusing the AI tool implementations (one code path).
+**Mandatory tests (native, ~8):** each command + undo, world transform preserved on reparent, cycle rejected, delete restores children, duplicate deep-copies. **Kotlin (~6):** tree flatten/expand/collapse, rename validation, reparent-target filtering.
+**Exit criteria.** Every hierarchy action is undoable, updates selection and inspector, and works without the AI panel.
+**Skills:** `disciplines/*`, `forge-scene-renderer`.
+
+---
+
+### Stage 8 — Inspector completion *(Phase 6 · D15, D16)*
+
+**Scope.** id, parent, active toggle, name; transform with inline validation and a draft-state guard so engine echoes never clobber a focused field; component add/remove/enable for mesh/camera/light/rigid body/script; light type/colour/intensity/range/spot angle/shadow hint ("point-light shadows unsupported"); camera FOV/near/far/primary; rigid-body type/mass/friction/restitution/gravity/layers; material extended fields (emissive, strength, opacity, double-sided, specular tint).
+**Native:** `setEnabled`, `addComponent`/`removeComponent`, `setCamera`, `setRigidBody`, `setMaterialExtended`; light routed through the existing `set_light_property` implementation; all undoable, all with typed errors.
+**Mandatory tests (native, ~12):** one per command + undo + invalid-input rejection; component add/remove round-trip through save/load. **Kotlin (~6):** field draft/commit/validation reducer, echo-does-not-clobber.
+**Exit criteria.** Every control maps to a real native field; nothing claims a capability the renderer lacks.
+**Skills:** `jetpack-compose-performance`, `shader-programming`.
+
+---
+
+### Stage 9 — Materials and textures *(Phase 7)*
+
+**Scope.** Material picker, swatch, four texture slots (assign/replace/remove/inspect), colour picker, opacity/double-sided; texture import into the asset DB with validation (dimensions, format, upload failure), reference counting, GPU release on removal; typed import results (success / unsupported / corrupt / missing texture / failure) shown in the console and as a snackbar.
+**Native:** `assignTexture`, `clearTexture`, texture import + validation, `createMaterial`/`assignMaterial`/`deleteMaterial`/`listMaterials`.
+**Mandatory tests (native, ~10):** assign/clear/replace with undo, delete-refusal while referenced, missing texture fallback, corrupt image rejection, serialisation of texture slots, GPU release on removal. **Kotlin (~4):** slot state, typed error rendering.
+**Exit criteria.** Import a PNG from SAF and see it on the selected object in ≤ 3 taps, with a clear error for an unsupported format.
+**Skills:** `forge-asset-pipeline`, `forge-mesh-loading`, `shader-programming`.
+
+---
+
+### Stage 10 — Asset browser *(Phase 8 · D14)*
+
+**Scope.** Categories, search (debounced), grid/list, thumbnails with cache and missing badge, info sheet (path, size, type, references, hash), rename/delete/duplicate/refresh, reference-check before delete with the referencing entities listed, empty state.
+
+**Native:** asset commands + offscreen thumbnail render + cache keyed by content hash.
+**Mandatory tests (native, ~8):** rename/delete/duplicate, reference query, thumbnail cache invalidation, missing-file handling. **Kotlin (~6):** search filter, category grouping, thumbnail state.
+**Exit criteria.** Deleting a referenced asset warns with the exact referencing entities and offers to re-point them.
+**Skills:** `forge-asset-pipeline`.
+
+---
+
+### Stage 11 — Undo/redo hardening *(Phase 9)*
+
+**Scope.** The remainder after Stage 2 (play guard) and Stage 6 (gesture coalescing): human-readable undo labels, history integrity after deletion of a referenced entity, material/component/reparent commands verified for dangling references, redo invalidation on new edit, capacity behaviour under long drags, undo across save/load boundaries per the documented policy (history cleared on load — stated explicitly in the UI).
+**Mandatory tests (native, ~8):** every command type, ordering, redo invalidation, dangling reference safety, capacity under a long drag, undo label correctness.
+**Exit criteria.** Each edit type is undoable in one step with a label that matches what happened.
+**Skills:** `disciplines/*`.
+
+---
+
+### Stage 12 — AI editor completion *(Phase 10 · D17)*
+
+**Scope.** New tools (`reparent_object`, `set_enabled`, `add_component`, `remove_component`, `set_camera`, `select_object`, `focus_selection`, `assign_texture`, `clear_texture`, `delete_material`, `set_material_extended`, `explain_script`, `validate_script`, `save_scene`), each declaring its capability bit; confirmation dialog for destructive tools in Scene/Full modes; "no success without engine confirmation" policy in `AiAgent`; typed error rendering with retry; per-project conversation history persistence; capability-aware refusal when the renderer cannot honour a request.
+**Mandatory tests (native, ~10):** schema snapshots, capability gating per mode for every new tool, failure propagation. **Kotlin (~8):** confirmation required, success-suppression policy, history persistence, mode changes.
+**Exit criteria.** "Delete the red cube and put a light inside the torus" performs exactly those operations, asks before deleting, and reports failure honestly.
+**Skills:** `android-jni-security`, `forge-3d-picking`, `disciplines/*`.
+
+---
+
+### Stage 13 — Console *(Phase 11 · D27)*
+
+**Scope.** Level filter chips, search, clear (`Logger::clear` command), copy-all, timestamps, source tags, command errors written into the logger, bounded list rendering.
+**Mandatory tests (native ~3):** clear command, timestamps present, error routing. **Kotlin (~6):** filter/search reducer, incremental drain with gaps, bounded list.
+**Exit criteria.** A failing import appears with a timestamp, its path, and a level filter that can isolate it.
+**Skills:** `disciplines/*`.
+
+---
+
+### Stage 14 — Performance and measurement *(Phase 13 · D21, D22, D23)*
+
+**Scope.** p95/p99 frame time, optional GPU timer query, cached inverse matrices, opaque/transparent sorting, feature-flagged instancing for repeated meshes, texture memory accounting + eviction, verified dirty rendering, and a benchmark scene + HUD toggle. Budgets are the ones in §7.1.
+**Mandatory tests (native, ~5):** stats fields present and monotonic where expected, inverse-cache correctness, sort determinism, eviction frees reported bytes, dirty flag behaviour.
+**Exit criteria.** Budget table computed for every metric: value **or** "not measured on device"; no improvement claimed without numbers.
+**Skills:** `performance-optimization`, `android-profiler`, `jetpack-compose-performance`.
+
+---
+
+### Stage 15 — Test suite, CI, APK, documentation *(Phase 15)*
+
+**Scope.** Raise the native suite to ≈ 120 and the Kotlin suite to ≈ 8 files / 60+ cases; shader checks 8 → 10; CI keeps native + shader + ABI + APK and adds Kotlin unit tests; documented APK artifact with SHA-256; docs: `STATUS.md`, `ARCHITECTURE.md`, `TESTING.md` (automated vs device), `PERFORMANCE.md` (method + numbers or "not measured"), `LIMITATIONS.md`, `SKILLS.md`.
+**Exit criteria.** Final implementation report with per-feature status, file lists, architecture changes, skills per subsystem, test/build/CI results, APK link + size + SHA-256, known issues, device results (only if actually run), performance numbers (only if measured).
+**Skills:** all, consolidated.
 
 ---
 
@@ -497,19 +626,21 @@ Twelve stages. Each stage ends with: green native tests, green Kotlin tests, CI 
 
 | Stage | Skills to read (full `SKILL.md` + references) | Known adaptation needed |
 | --- | --- | --- |
-| A | `jetpack-compose-performance`, `android-profiler` | Compose guidance assumes Material3 defaults and `LazyColumn` keys; adapt to a 1 Hz state stream (avoid whole-screen recomposition) |
-| B | `forge-3d-picking`, `forge-debug-lines`, `forge-scene-renderer` | forge skills assume SDL3 GPU + Vulkan/D3D12; keep the pass structure, discard the API surface |
-| C | `forge-3d-picking` | Triangle picking skill assumes a BVH; start with AABB broad phase + per-mesh triangles, no BVH |
-| D | `forge-transform-animations` | Skill animates transforms over time; reuse the parent-space composition math only |
-| E–F | `disciplines/*` (editor architecture), `forge-scene-renderer` | Engine-neutral; keep |
-| G–H | `forge-asset-pipeline`, `forge-mesh-loading` | Skill assumes `.forgepak` derived caches and SHA-256 content addressing; adapt to the existing JSON asset index and sub-asset ids |
-| I | `forge-scene-renderer`, `disciplines/*` | Undo semantics are engine-specific; skills only inform the boundaries |
-| J | `android-jni-security`, `forge-3d-picking` | JNI guidance is directly applicable (ExceptionCheck, `@Keep`, no C++ exceptions across JNI) |
-| K–L | `disciplines/*`, `save-systems` | Bounded console + snapshot/restore guidance is portable |
-| M | `performance-optimization`, `android-profiler`, `jetpack-compose-performance` | Profiler requires a `.pftrace`; will document the capture recipe |
-| N | `save-systems` | Skill favours append-only journals; adapt to atomic rename + backup, matching the existing JSON schema |
+| 1 | `jetpack-compose-performance`, `android-profiler` | Compose guidance assumes Material3 defaults; adapt to a 1 Hz state stream and 3 breakpoints without whole-screen recomposition |
+| 2 | `save-systems`, `forge-scene-renderer` | Skill assumes append-only journals; here the snapshot is an in-memory copy of the existing JSON scene format |
+| 3 | `save-systems` | Atomic rename + backup instead of a journal; keep the skill's "validate before commit" discipline |
+| 4 | `forge-3d-picking`, `forge-debug-lines`, `forge-scene-renderer` | forge skills assume SDL3 GPU; keep the pass structure, discard the API |
+| 5 | `forge-3d-picking` | Skill assumes a BVH; AABB broad phase + per-mesh triangles first |
+| 6 | `forge-transform-animations` | Reuse only the parent-space composition math |
+| 7–8 | `disciplines/*`, `forge-scene-renderer`, `jetpack-compose-performance` | Engine-neutral; keep |
+| 9–10 | `forge-asset-pipeline`, `forge-mesh-loading`, `shader-programming` | Skill assumes `.forgepak` content-addressed caches; adapt to the JSON asset index and sub-asset ids |
+| 11 | `disciplines/*` | Undo semantics are engine-specific; skills inform boundaries only |
+| 12 | `android-jni-security`, `forge-3d-picking` | Directly applicable (ExceptionCheck, `@Keep`, no C++ exceptions across JNI) |
+| 13 | `disciplines/*` | Portable |
+| 14 | `performance-optimization`, `android-profiler`, `jetpack-compose-performance` | Profiler requires a `.pftrace`; capture recipe documented, numbers only from a real device |
+| 15 | all | — |
 
-Skills that turned out **not** to apply and will not be used as code sources: SDL3 GPU program/instancing skills (API-incompatible), the 53 upstream-only forge links (not installed), `collision-layers` (physics already has layers).
+Not used as code sources: SDL3-GPU instancing/program skills (API-incompatible), the 53 upstream-only forge links (not installed), `collision-layers` (already implemented).
 
 ---
 
@@ -517,38 +648,41 @@ Skills that turned out **not** to apply and will not be used as code sources: SD
 
 | # | Risk | Mitigation |
 | --- | --- | --- |
-| R1 | Outline pass costs a draw call per selected object and may need stencil state that interacts with the shadow pass | Prototype in Stage B behind a flag; measure with the HUD; fall back to a projected-bounds highlight |
+| R1 | Outline pass costs a draw call per selected object and may need stencil state that interacts with the shadow pass | Prototype in Stage 4 behind a flag; measure with the HUD; fall back to a projected-bounds highlight |
 | R2 | Selection multi-select changes a core type (`Scene::selected_`) touched by many tests | Keep `selected()` as primary; add `selection()` alongside; migrate call sites incrementally |
 | R3 | Play snapshot doubles scene memory for large scenes | Serialize to a compact JSON in memory (already the serializer format), cap by entity count, and document the bound |
 | R4 | Coalescing changes undo semantics that existing tests assert | New tests assert "one entry per gesture"; keep per-command `editEntityCommand` for non-gesture edits so old tests stay valid |
-| R5 | Compose recomposition at 1 Hz over a large hierarchy can stutter | Immutable state slices + `key`s + `derivedStateOf`; measure with the profiler in Stage M |
+| R5 | Compose recomposition at 1 Hz over a large hierarchy can stutter | Immutable state slices + `key`s + `derivedStateOf`; measure with the profiler in Stage 14 |
 | R6 | No local Gradle/SDK/NDK in the sandbox — every stage is validated by CI, which adds latency | Keep stages small, one commit each, watch CI before proceeding |
 | R7 | Device verification cannot be done by me | I will provide the APK + a scripted checklist; device results will be labelled "user-reported" or omitted |
 | R8 | Texture assignment needs sampler binding checks on Mali-G68 | Validate with the existing `texture_loader` round-trip test plus a new material texture test; flag device-only risk |
 | R9 | Adding fields to scene JSON can break v1 files | All new fields optional with defaults; serializer tests assert v1 load |
+| R10 | Moving play/stop and save early touches code that existing tests already cover | Extend, never weaken: `editor_session_play_mode_runs_physics` and the five serializer tests stay untouched in intent; new tests are additive |
+| R11 | Atomic save adds flash writes on a mid-range device | Temp + rename only on explicit save and autosave (≥ 60 s apart), never per frame; measured in Stage 14 |
+| R12 | Snapshot memory for large scenes on an 8 GB device | JSON snapshot reuse of the existing format, entity-count cap documented, memory reported in `status` |
 
 ---
 
-## 11. Acceptance-criteria → stage traceability
+## 11. Acceptance-criteria → stage traceability (revised)
 
-| User acceptance area | Stage |
+| User acceptance area | Stages |
 | --- | --- |
-| Dark phone-first toolbar + collapsible panels + AI dock + console | A, K |
-| 1-finger select, 2-finger pan/pinch, orbit, sensitivity, clamps, reset, focus, frame-all, grid, axes, outline, gizmos, orientation indicator | B, C, D |
-| Picking correctness, screen↔world, hierarchy/inspector sync, deletion safety, no camera leakage, multi-select-ready | B, C |
-| Gizmos: modes, world/local, snapping, numeric, touch-sized, no pick-through, parent transforms, save/load | D, F |
-| Hierarchy: tree, expand, select, rename, create, delete + children + undo, reparent, badges, context menu, empty state, confirm | E |
-| Inspector: id/parent/active, transform validation, immediate update, undo, no clobbering, components add/remove/enable, light/camera props | F |
-| Materials: colour/metallic/roughness/maps/emission, texture import/assign/replace/remove/inspect, validation, immediate update, lights within limits | G |
-| Assets: categories, SAF import, typed feedback, glTF fidelity, rename/delete/duplicate/refresh/search/info, reference warnings, thumbnails | H |
-| Undo/redo: all ops, ordering, no duplicates, no dangling, redo-clear semantics | D, E, I |
-| AI editor: tools, scene understanding, Lua, history, tool status, errors, confirmations, permissions, no false success | J |
-| Console: levels, sources, filter/search, clear, timestamps, bounded, non-blocking | A, K |
-| Play/Pause/Stop: separation, simulation, pause preserves, stop restores, no invalid handles | L |
-| Performance: draw calls, overlays, no redundant uploads, no main-thread blocking, bounded allocations, texture/mesh memory, no background rendering, measured | B, M |
-| Persistence: save/load all state, recovery, schema + migration, interrupted-save protection, backward compatibility | N |
-| Testing: 74+8 baseline kept, new tests, CI APK, automated vs device distinction | O (and every stage) |
-| Deliverables: report, file lists, architecture changes, skills per subsystem, feature status, test/build/CI, APK + SHA-256, known issues, device + perf numbers, docs | O |
+| Dark phone-first shell, adaptive panels, toolbar, AI dock, console | 1, 13 |
+| 1-finger select, 2-finger pan/pinch, orbit, sensitivity, clamps, reset, focus, frame-all, grid, axes, outline, gizmos, orientation indicator | 4, 5, 6 |
+| Picking correctness, screen↔world, hierarchy/inspector sync, deletion safety, no camera leakage, multi-select-ready | 4, 5 |
+| Gizmos: modes, world/local, snapping, numeric, touch-sized, no pick-through, parent transforms, save/load, one undo per gesture | 6 |
+| Hierarchy: tree, expand, select, rename, create, delete + children + undo, reparent, badges, context menu, empty state, confirm | 7 |
+| Inspector: id/parent/active, transform validation, immediate update, undo, no clobbering, components add/remove/enable, light/camera props | 8 |
+| Materials: colour/metallic/roughness/maps/emission, texture import/assign/replace/remove/inspect, validation, immediate update, lights within limits | 9 |
+| Assets: categories, SAF import, typed feedback, glTF fidelity, rename/delete/duplicate/refresh/search/info, reference warnings, thumbnails | 10 |
+| Undo/redo: all ops, ordering, no duplicates, no dangling, redo-clear semantics, no edit during play | 2, 6, 11 |
+| AI editor: tools, scene understanding, Lua, history, tool status, errors, confirmations, permissions, no false success | 12 |
+| Console: levels, sources, filter/search, clear, timestamps, bounded, non-blocking | 1, 13 |
+| Play/Pause/Stop: separation, simulation, pause preserves, **stop restores**, no invalid handles | 2 |
+| Persistence: save/load all state, recovery, schema + migration, **interrupted-save protection**, backward compatibility | 3 |
+| Performance: draw calls, overlays, no redundant uploads, no main-thread blocking, bounded allocations, texture/mesh memory, no background rendering, measured | 4, 14 |
+| Testing: 74+8 baseline kept, new tests per stage, CI APK, automated vs device distinction | every stage, 15 |
+| Deliverables: report, file lists, architecture changes, skills per subsystem, feature status, test/build/CI, APK + SHA-256, known issues, device + perf numbers, docs | 15 |
 
 ---
 
@@ -557,14 +691,18 @@ Skills that turned out **not** to apply and will not be used as code sources: SD
 * No device testing was performed. FPS, thermal behaviour, touch feel, and Mali-G68-specific texture behaviour are unknown.
 * No performance improvement is claimed; there is no baseline yet.
 * No feature is called complete merely because a control exists — §4 marks UI-only and partial states explicitly.
-* The 74 native tests are the current baseline; they will not be reduced. Shader checks stay at 8 until Stage O raises them to 10.
+* The 74 native tests are the current baseline; they will not be reduced. Shader checks stay at 8 until Stage 15 raises them to 10.
 * Milestone 3 is not started and is not planned here.
 
 ---
 
-## 13. Approval gate
+## 13. Approval status
 
-Work on source code begins only after this audit and the implementation plan are approved. Two decisions are worth confirming before Stage A:
+**Approved with revisions on 2026-11-29.** Binding changes are recorded in §0.1; the revised stage order is in §8.
 
-1. **Layout approach:** overlay drawers + collapsible console for phones (keeps landscape as today) versus making the editor adapt between landscape/portrait. My recommendation: drawers, landscape-first, with portrait supported by stacking (tablet stays side-by-side).
-2. **Order confirmation:** A → B → C → D → E → F → G → H → I → J → K → L → M → N → O, each with its own commit and CI run.
+Still open, to be decided before Stage 1 lands its first commit (neither blocks starting):
+
+1. **Console default position on a compact phone** — collapsed sheet (my recommendation) or always-visible strip. A collapsed sheet keeps the viewport at ≥ 70 % width/height; a strip costs ~132 dp.
+2. **Undo policy across scene load** — history cleared on load (my recommendation, matches today's behaviour) versus persisted per scene. Clearing is simpler and already what the engine does.
+
+Starting point: **Stage 1**, gate report for review before Stage 2.
