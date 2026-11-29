@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Engine mark: a hexagonal frame around a lit cube silhouette. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#4C8DFF"
+        android:pathData="M54,18 L85,35 L85,69 L54,86 L23,69 L23,35 Z"
+        android:strokeWidth="0" />
+    <path
+        android:fillColor="#0B0D11"
+        android:pathData="M54,34 L72,44 L72,64 L54,74 L36,64 L36,44 Z" />
+    <path
+        android:fillColor="#C9DAFF"
+        android:pathData="M54,34 L72,44 L54,54 L36,44 Z" />
+</vector>

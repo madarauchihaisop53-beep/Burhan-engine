@@ -1,0 +1,30 @@
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.iml
+.idea/
+.cxx/
+captures/
+.externalNativeBuild/
+
+# Native / CMake host builds
+build-host/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.so
+*.a
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets - never commit credentials
+*.keystore
+*.jks
+secrets.properties
+ai-credentials*

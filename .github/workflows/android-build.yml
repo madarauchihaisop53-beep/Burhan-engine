@@ -1,0 +1,219 @@
+# BURHAN Engine — Android build.
+#
+# Builds the debug APK on a clean Ubuntu runner, runs the host native test suite and the Kotlin
+# unit tests, verifies what is inside the APK, and uploads it as an artifact.
+#
+# Local equivalent: see README.md "Build" and docs/CI.md.
+name: android-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "arena/**"]
+    # Documentation changes do not alter the APK, so they do not trigger a rebuild.
+    paths-ignore: ["docs/**", "**.md", "LICENSE*", "LICENSES.md"]
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
+  NDK_VERSION: "27.0.12077973"
+  CMAKE_VERSION: "3.22.1"
+  BUILD_TOOLS: "35.0.0"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euxo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            echo "cmdline-tools missing, installing them"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+            mv /tmp/cmdline-tools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+          fi
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-35" "build-tools;$BUILD_TOOLS" \
+            "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+          "$SDKMGR" --sdk_root="$SDK_ROOT" --list_installed
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Native tests (host, no device needed)
+        run: |
+          cmake -S app/src/main/cpp -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBURHAN_BUILD_TESTS=ON \
+            -DBURHAN_ANDROID_COMPILE_CHECK=ON
+          cmake --build build-host -j"$(nproc)"
+          ./build-host/tests/burhan_tests
+
+      - name: Build APK and run JVM unit tests
+        run: |
+          set -o pipefail
+          # --continue keeps going after a failing unit test so the APK is still packaged.
+          gradle --no-daemon --stacktrace --warning-mode all \
+            assembleDebug testDebugUnitTest --continue 2>&1 | tee gradle-build.log
+
+      # The steps below run even when the unit-test task failed: a packaged APK is still useful.
+      - name: Verify APK contents
+        if: always()
+        run: |
+          set -eu
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$APK" ]; then echo "APK was not produced"; exit 0; fi
+          ls -l "$APK"
+          echo "--- launchable activity ---"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" \
+            | grep -E "^(launchable-activity|native-code|application-label)" | tee apk-facts.txt || true
+          echo "--- packaged engine library ---"
+          rm -rf apk-extract && mkdir -p apk-extract
+          unzip -o -q "$APK" lib/arm64-v8a/libburhan_engine.so -d apk-extract
+          file apk-extract/lib/arm64-v8a/libburhan_engine.so | tee -a apk-facts.txt
+          ls -l apk-extract/lib/arm64-v8a/libburhan_engine.so | tee -a apk-facts.txt
+          echo "shaders packaged: $(unzip -l "$APK" | grep -c 'assets/shaders/.*\.\(vert\|frag\)')" | tee -a apk-facts.txt
+          echo "--- badging ---"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK"
+          echo "--- native libraries ---"
+          unzip -l "$APK" | grep -E "lib/" || (echo "no native libraries in APK" && exit 1)
+          echo "--- packaged assets ---"
+          unzip -l "$APK" | grep -E "assets/shaders/" | head -20
+
+      - name: Upload APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burhan-engine-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      # Publishes the built APK where anyone can download it, and reports the facts about the
+      # package (size, checksum, badging) back on the pull request.
+      - name: Publish APK release and report
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$APK" ]; then echo "APK was not produced; nothing to publish"; exit 0; fi
+          # One rolling release keeps the download link stable across builds.
+          TAG=debug-latest
+          NOTES="Debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
+          Install with: adb install -r app-debug.apk
+          Requires Android 8.0+ (arm64-v8a)."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Debug APK (latest build)" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+              --title "Debug APK (latest build)" --notes "$NOTES"
+          fi
+          BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 12)
+          SIZE=$(stat -c %s "$APK")
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          LIBS=$(unzip -l "$APK" | grep -E "lib/" | awk '{print $4}' | tr '\n' ' ')
+          SHADERS=$(unzip -c "$APK" 'assets/shaders/*' 2>/dev/null | grep -c . || true)
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          {
+            echo "### Debug APK built"
+            echo ""
+            echo "Download: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/app-debug.apk"
+            echo "(stable link, refreshed on every build)"
+            echo ""
+            echo "- size: $SIZE bytes"
+            echo "- sha256: \`$SHA\`"
+            echo "- native libraries: \`$LIBS\`"
+            echo '```'
+            echo "$BADGING"
+            echo '```'
+            echo ""
+            echo "#### package facts"
+            echo '```'
+            cat apk-facts.txt 2>/dev/null || echo "(none)"
+            echo '```'
+          } > /tmp/success.md
+          if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/success.md
+          fi
+
+      # Informational: proves the wrapper bootstrap shipped in the repository works even though
+      # the build above uses the runner's Gradle installation.
+      - name: Wrapper bootstrap smoke test
+        continue-on-error: true
+        run: ./gradlew --no-daemon --version
+
+      # Build logs are not reachable from every environment, so the failure excerpt is published
+      # where it can always be read: a comment on the pull request, plus annotations.
+      - name: Publish failure diagnostics
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          LOG=gradle-build.log
+          {
+            echo "### android-build diagnostics"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo ""
+            echo '```'
+            if [ -f "$LOG" ]; then tail -n 150 "$LOG"; else echo "(no gradle log captured)"; fi
+            echo '```'
+          } > /tmp/report.md
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
+          fi
+          {
+            echo ""
+            echo "#### failing unit tests"
+            echo '```'
+            grep -h -A 6 "<failure" app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | head -n 60 \
+              || echo "(no unit-test results)"
+            echo '```'
+          } >> /tmp/report.md
+          if [ -f "$LOG" ]; then
+            grep -E "^e: |What went wrong|Could not |FAILURE:" "$LOG" | head -n 6 | cut -c1-900 | \
+              sed 's/^/::error::/'
+          fi
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md || true
+          exit 0
+
+      - name: Upload test and build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: burhan-engine-reports
+          path: |
+            app/build/reports/tests/**
+            app/build/outputs/logs/**
+            app/build/intermediates/cmake/debug/obj/**
+          if-no-files-found: warn
+          retention-days: 7
