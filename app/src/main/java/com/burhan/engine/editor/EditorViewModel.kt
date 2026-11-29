@@ -7,11 +7,18 @@ import com.burhan.engine.ai.AiAgent
 import com.burhan.engine.ai.AiAgentConfig
 import com.burhan.engine.ai.AiMessage
 import com.burhan.engine.ai.AiRole
+import com.burhan.engine.editor.shell.EditorEvent
+import com.burhan.engine.editor.shell.EventLevel
+import com.burhan.engine.editor.shell.MessageLedger
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -36,6 +43,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _aiBusy = MutableStateFlow(false)
     val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
+
+    /**
+     * One-shot notifications for the shell's snackbar. Kept separate from [state] so a message
+     * is shown once and never replayed after a recomposition or a rotation.
+     */
+    private val _events = MutableSharedFlow<EditorEvent>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+
+    private val ledger = MessageLedger()
+    private var localConsoleSeq: Long = 0L
 
     var surface: EngineSurfaceView? = null
         private set
@@ -100,8 +120,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     /** Called by [EngineSurfaceView] when a command reply arrives. */
     fun onCommandResult(request: JSONObject, response: JSONObject) {
         if (!response.optBoolean("ok", false)) {
+            val command = request.optString("cmd")
             val error = response.optString("error", "command failed")
-            _state.update { it.copy(message = error) }
+            reportError(if (command.isEmpty()) error else "$command: $error")
             return
         }
         when (request.optString("cmd")) {
@@ -199,6 +220,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 culled = document.optInt("culled", 0),
                 entityCount = document.optInt("entities", 0),
                 playing = document.optBoolean("playing"),
+                paused = document.optBoolean("paused", it.paused),
                 undoDepth = document.optInt("undoDepth", 0),
                 redoDepth = document.optInt("redoDepth", 0),
                 deviceSummary = if (gpu != null) {
@@ -287,6 +309,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (ok) {
             send("tools")
             refreshAll()
+        } else {
+            emit(info.optString("error", "graphics initialisation failed"), EventLevel.Error)
         }
     }
 
@@ -359,6 +383,40 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun notify(text: String) {
         _state.update { it.copy(message = text) }
+        emit(text, EventLevel.Info)
+    }
+
+    /** A failed command: visible in the overlay, as a transient message, and in the console. */
+    private fun reportError(text: String) {
+        _state.update { it.copy(message = text) }
+        emit(text, EventLevel.Error)
+    }
+
+    /**
+     * Emits a notification once per [MessageLedger] window and mirrors it into the console, so
+     * engine failures leave a trail even after the snackbar is gone.
+     */
+    private fun emit(text: String, level: EventLevel) {
+        if (text.isBlank()) return
+        val now = System.currentTimeMillis()
+        if (!ledger.shouldEmit(text, now)) return
+        appendConsoleLine(level, text)
+        _events.tryEmit(EditorEvent(message = text, level = level, atMillis = now))
+    }
+
+    private fun appendConsoleLine(level: EventLevel, text: String) {
+        localConsoleSeq += 1
+        val line = ConsoleLine(
+            seq = -localConsoleSeq,
+            level = when (level) {
+                EventLevel.Info -> "INFO"
+                EventLevel.Warning -> "WARN"
+                EventLevel.Error -> "ERROR"
+            },
+            tag = "Editor",
+            message = text
+        )
+        _state.update { current -> current.copy(console = (current.console + line).takeLast(400)) }
     }
 
     fun consumeMessage() = _state.update { it.copy(message = null) }

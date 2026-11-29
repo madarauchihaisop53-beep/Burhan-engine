@@ -36,7 +36,7 @@
             android:name=".editor.EditorActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="user"
             android:theme="@style/Theme.Burhan.Editor"
             android:windowSoftInputMode="adjustResize" />
     </application>

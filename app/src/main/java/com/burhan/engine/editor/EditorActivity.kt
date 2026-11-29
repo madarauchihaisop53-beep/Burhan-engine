@@ -5,48 +5,59 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.burhan.engine.project.ProjectStore
-import com.burhan.engine.settings.AiSettings
+import com.burhan.engine.ai.AiProvider
 import com.burhan.engine.editor.panels.AiPanel
 import com.burhan.engine.editor.panels.AssetPanel
 import com.burhan.engine.editor.panels.ConsolePanel
 import com.burhan.engine.editor.panels.HierarchyPanel
 import com.burhan.engine.editor.panels.InspectorPanel
-import com.burhan.engine.editor.panels.PanelChip
-import com.burhan.engine.editor.panels.PanelHeader
+import com.burhan.engine.editor.shell.EditorShell
+import com.burhan.engine.editor.shell.EditorToolbar
+import com.burhan.engine.editor.shell.EventLevel
+import com.burhan.engine.editor.shell.LayoutBreakpoint
+import com.burhan.engine.editor.shell.LeftDockTab
+import com.burhan.engine.editor.shell.RightDockTab
+import com.burhan.engine.editor.shell.ShellLayout
+import com.burhan.engine.editor.shell.ShellPanelsSaver
+import com.burhan.engine.editor.shell.defaultPanels
+import com.burhan.engine.project.ProjectStore
+import com.burhan.engine.settings.AiSettings
+import kotlinx.coroutines.flow.collect
 import java.io.File
+import org.json.JSONObject
 
 /**
- * The editor: a live 3D viewport with docked panels, a console, the AI dock, and the
- * play/pause/stop controls. Landscape only, always dark.
+ * The editor: a live 3D viewport with adaptive panels, a collapsible console, the AI dock and
+ * the play/pause/stop controls. Always dark.
+ *
+ * The activity owns project/AI wiring; [EditorShell] owns the layout so the same screen works as
+ * a phone (panels slide over the viewport) and as a tablet (docks sit beside it).
  */
 class EditorActivity : ComponentActivity() {
 
@@ -169,10 +180,6 @@ class EditorActivity : ComponentActivity() {
     }
 }
 
-private enum class LeftTab(val label: String) { Hierarchy("Hierarchy"), Assets("Assets") }
-
-private enum class RightTab(val label: String) { Inspector("Inspector"), Ai("AI") }
-
 @Composable
 private fun EditorScreen(
     viewModel: EditorViewModel,
@@ -180,123 +187,109 @@ private fun EditorScreen(
     aiSettings: AiSettings,
     onExit: () -> Unit,
     onImport: () -> Unit,
-    onSaveAiSettings: (com.burhan.engine.ai.AiProvider, String, String, String, String) -> Unit,
+    onSaveAiSettings: (AiProvider, String, String, String, String) -> Unit,
     onClearApiKey: () -> Unit
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val aiMessages by viewModel.aiLog.collectAsStateWithLifecycle()
-
-    var leftTab by remember { mutableStateOf(LeftTab.Hierarchy) }
-    var rightTab by remember { mutableStateOf(RightTab.Inspector) }
-    var showSettings by remember { mutableStateOf(false) }
     val aiBusy by viewModel.aiBusy.collectAsStateWithLifecycle()
-    var mode by remember { mutableStateOf(aiSettings.permissionMode) }
 
-    Row(modifier = Modifier.fillMaxSize().background(BurhanBackground)) {
-        // ------------------------------------------------------------ viewport
-        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            EditorToolbar(
-                state = state,
-                onExit = onExit,
-                onSave = viewModel::save,
-                onUndo = viewModel::undo,
-                onRedo = viewModel::redo,
-                onPlay = viewModel::play,
-                onPause = viewModel::pause,
-                onStop = viewModel::stop
+    val configuration = LocalConfiguration.current
+    val layout = remember(configuration.screenWidthDp) {
+        ShellLayout.forWidth(configuration.screenWidthDp)
+    }
+
+    var panels by rememberSaveable(stateSaver = ShellPanelsSaver) {
+        mutableStateOf(defaultPanels(layout))
+    }
+    var appliedBreakpoint by rememberSaveable { mutableStateOf(layout.breakpoint.name) }
+    LaunchedEffect(layout.breakpoint) {
+        if (appliedBreakpoint != layout.breakpoint.name) {
+            val previous = runCatching { LayoutBreakpoint.valueOf(appliedBreakpoint) }.getOrNull()
+            if (previous != null) panels = panels.adaptTo(layout, previous)
+            appliedBreakpoint = layout.breakpoint.name
+        }
+    }
+
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var mode by rememberSaveable { mutableStateOf(aiSettings.permissionMode) }
+
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            snackbar.showSnackbar(
+                message = event.message,
+                duration = if (event.level == EventLevel.Error) {
+                    SnackbarDuration.Long
+                } else {
+                    SnackbarDuration.Short
+                }
             )
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { context ->
-                        EngineSurfaceView(context).also { view ->
-                            onSurfaceReady(view)
-                            viewModel.attachSurface(view)
-                            view.listener = object : EngineSurfaceView.Listener {
-                                override fun onGraphicsReady(deviceInfo: org.json.JSONObject) =
-                                    viewModel.onGraphicsReady(deviceInfo)
-
-                                override fun onFrameStats(stats: org.json.JSONObject) =
-                                    viewModel.onFrameStats(stats)
-
-                                override fun onLogs(document: org.json.JSONObject) = Unit
-
-                                override fun onCommandResult(
-                                    request: org.json.JSONObject,
-                                    response: org.json.JSONObject
-                                ) = viewModel.onCommandResult(request, response)
-                            }
-                        }
-                    }
-                )
-                if (!state.graphicsReady) {
-                    Box(
-                        modifier = Modifier.fillMaxSize().background(BurhanBackground.copy(alpha = 0.85f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = state.message ?: "Initialising OpenGL ES 3.0…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = BurhanTextDim
-                        )
-                    }
-                }
-                Text(
-                    text = "fps ${state.fps.toInt()} · ${state.drawCalls} draws · ${state.triangles} tris" +
-                        " · ${state.entityCount} objects · undo ${state.undoDepth}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = BurhanTextDim,
-                    modifier = Modifier.align(Alignment.BottomStart).padding(8.dp)
-                )
-            }
-            HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
-            Column(modifier = Modifier.fillMaxWidth().height(132.dp)) {
-                PanelHeader("Console")
-                ConsolePanel(lines = state.console, modifier = Modifier.weight(1f))
-            }
         }
+    }
 
-        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(BurhanDivider))
+    // Back closes whatever is open before it leaves the editor.
+    BackHandler(enabled = panels.anyOpen) { panels = panels.closeAll() }
 
-        // -------------------------------------------------------- left dock
-        Column(modifier = Modifier.width(212.dp).fillMaxHeight().background(BurhanPanel)) {
-            Row(modifier = Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                LeftTab.entries.forEach { tab ->
-                    PanelChip(label = tab.label, selected = leftTab == tab, onClick = { leftTab = tab })
+    Box(modifier = Modifier.fillMaxSize()) {
+        EditorShell(
+            layout = layout,
+            panels = panels,
+            onPanelsChange = { panels = it },
+            toolbar = {
+                EditorToolbar(
+                    state = state,
+                    layout = layout,
+                    panels = panels,
+                    onSave = viewModel::save,
+                    onUndo = viewModel::undo,
+                    onRedo = viewModel::redo,
+                    onGizmoMode = viewModel::setGizmoMode,
+                    onPlay = viewModel::play,
+                    onPause = viewModel::pause,
+                    onStop = viewModel::stop,
+                    onSettings = { showSettings = true },
+                    onExit = onExit,
+                    onToggleLeft = { tab ->
+                        panels = panels.toggleLeft(tab, exclusive = layout.usesLeftDrawer)
+                    },
+                    onToggleRight = { tab ->
+                        panels = panels.toggleRight(tab, exclusive = layout.usesRightDrawer)
+                    },
+                    onToggleConsole = { panels = panels.toggleConsole() }
+                )
+            },
+            viewport = { modifier ->
+                ViewportSurface(
+                    modifier = modifier,
+                    state = state,
+                    viewModel = viewModel,
+                    onSurfaceReady = onSurfaceReady
+                )
+            },
+            leftContent = { tab ->
+                when (tab) {
+                    LeftDockTab.Hierarchy -> HierarchyPanel(state) { viewModel.select(it) }
+                    LeftDockTab.Assets -> AssetPanel(state, onImport)
                 }
-            }
-            HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
-            Box(modifier = Modifier.weight(1f)) {
-                when (leftTab) {
-                    LeftTab.Hierarchy -> HierarchyPanel(state) { viewModel.select(it) }
-                    LeftTab.Assets -> AssetPanel(state, onImport)
-                }
-            }
-        }
-
-        Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(BurhanDivider))
-
-        // ------------------------------------------------------- right dock
-        Column(modifier = Modifier.width(286.dp).fillMaxHeight().background(BurhanPanel)) {
-            Row(modifier = Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                RightTab.entries.forEach { tab ->
-                    PanelChip(label = tab.label, selected = rightTab == tab, onClick = { rightTab = tab })
-                }
-            }
-            HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
-            Box(modifier = Modifier.weight(1f)) {
-                when (rightTab) {
-                    RightTab.Inspector -> InspectorPanel(
+            },
+            rightContent = { tab ->
+                when (tab) {
+                    RightDockTab.Inspector -> InspectorPanel(
                         state = state,
                         onGizmoMode = viewModel::setGizmoMode,
                         onFocus = { viewModel.send("focusSelection") },
                         onTransform = viewModel::setTransform,
                         onMaterial = { baseColor, metallic, roughness ->
-                            viewModel.setMaterial(baseColor = baseColor, metallic = metallic, roughness = roughness)
+                            viewModel.setMaterial(
+                                baseColor = baseColor,
+                                metallic = metallic,
+                                roughness = roughness
+                            )
                         }
                     )
 
-                    RightTab.Ai -> AiPanel(
+                    RightDockTab.Ai -> AiPanel(
                         messages = aiMessages,
                         providerSummary = aiSettings.describe(),
                         mode = mode,
@@ -310,8 +303,14 @@ private fun EditorScreen(
                         onOpenSettings = { showSettings = true }
                     )
                 }
-            }
-        }
+            },
+            consoleContent = { ConsolePanel(lines = state.console, modifier = Modifier.fillMaxSize()) }
+        )
+
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 44.dp)
+        )
     }
 
     if (showSettings) {
@@ -331,41 +330,65 @@ private fun EditorScreen(
     }
 }
 
+/**
+ * The GL surface plus the two overlays that belong to the viewport itself: the initialisation
+ * veil and the statistics line. Kept in one composable so it survives panel changes untouched.
+ */
 @Composable
-private fun EditorToolbar(
+private fun ViewportSurface(
+    modifier: Modifier,
     state: EditorState,
-    onExit: () -> Unit,
-    onSave: () -> Unit,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onPlay: () -> Unit,
-    onPause: () -> Unit,
-    onStop: () -> Unit
+    viewModel: EditorViewModel,
+    onSurfaceReady: (EngineSurfaceView) -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxWidth().background(BurhanPanel)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(text = state.projectName, style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = state.sceneName,
-                style = MaterialTheme.typography.bodySmall,
-                color = BurhanTextDim
-            )
-            Spacer(Modifier.weight(1f))
-            PanelChip(label = "Save", selected = false, onClick = onSave)
-            PanelChip(label = "Undo", selected = state.undoDepth > 0, onClick = onUndo)
-            PanelChip(label = "Redo", selected = state.redoDepth > 0, onClick = onRedo)
-            if (state.playing) {
-                PanelChip(label = "Pause", selected = true, onClick = onPause)
-                PanelChip(label = "Stop", selected = false, onClick = onStop)
-            } else {
-                PanelChip(label = "Play", selected = false, onClick = onPlay)
+    Box(modifier = modifier) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                EngineSurfaceView(context).also { view ->
+                    onSurfaceReady(view)
+                    viewModel.attachSurface(view)
+                    view.listener = object : EngineSurfaceView.Listener {
+                        override fun onGraphicsReady(deviceInfo: JSONObject) =
+                            viewModel.onGraphicsReady(deviceInfo)
+
+                        override fun onFrameStats(stats: JSONObject) =
+                            viewModel.onFrameStats(stats)
+
+                        override fun onLogs(document: JSONObject) = Unit
+
+                        override fun onCommandResult(
+                            request: JSONObject,
+                            response: JSONObject
+                        ) = viewModel.onCommandResult(request, response)
+                    }
+                }
             }
-            PanelChip(label = "Close", selected = false, onClick = onExit)
+        )
+
+        if (!state.graphicsReady) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(BurhanBackground.copy(alpha = 0.85f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = state.message ?: "Initialising OpenGL ES 3.0…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BurhanTextDim
+                )
+            }
         }
-        HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
+
+        Text(
+            text = "fps ${state.fps.toInt()} · ${state.drawCalls} draws · ${state.triangles} tris" +
+                " · ${state.entityCount} objects · undo ${state.undoDepth}",
+            style = MaterialTheme.typography.bodySmall,
+            color = BurhanTextDim,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 8.dp, bottom = 40.dp)
+        )
     }
 }
