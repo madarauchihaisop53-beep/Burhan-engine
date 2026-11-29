@@ -13,6 +13,7 @@ dependency is added and keep the upstream licence text next to the code.
 | stb_truetype | master (vendored) | `third_party/stb` | MIT or Public Domain (dual) | Future UI text atlas |
 | Lua | 5.4.7 | `third_party/lua` | MIT | Gameplay scripting |
 | glslang | 14.3.0 (**build-time only, not vendored**) | — | BSD-3-Clause / Khronos | Offline GLSL ES validation of `app/src/main/assets/shaders` |
+| Khronos GLES 3.0 headers | OpenGL-Registry / EGL-Registry main | `third_party/khronos` | MIT (Khronos) | Host-side verification of the engine's GL constants (`BURHAN_VERIFY_GL_CONSTANTS`) |
 
 ## Notes
 

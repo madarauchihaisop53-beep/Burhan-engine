@@ -122,8 +122,13 @@ if(BURHAN_ANDROID_COMPILE_CHECK AND NOT ANDROID)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_shim"
         "${BURHAN_THIRD_PARTY}"
         "${BURHAN_THIRD_PARTY}/glm"
+        # Real Khronos headers: the GL constant static_asserts now run on the host too.
+        "${BURHAN_THIRD_PARTY}/khronos"
     )
-    target_compile_definitions(burhan_android_compile_check PRIVATE __ANDROID__)
+    target_compile_definitions(burhan_android_compile_check PRIVATE
+        __ANDROID__
+        BURHAN_VERIFY_GL_CONSTANTS
+    )
     target_link_libraries(burhan_android_compile_check PRIVATE burhan_engine_core)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(burhan_android_compile_check PRIVATE -Wall -Wextra)

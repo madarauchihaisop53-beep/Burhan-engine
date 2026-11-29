@@ -14,6 +14,7 @@ _Last updated: milestone 1._
 | Physics | Free fall and rest, static bodies, raycasts, swept character controller, impulses |
 | AI tools | 23 tools registered, provider schemas generated, permission matrix, undoability, sandboxed paths |
 | JNI contract | `NativeBridge` (host) exercises create → surface created → command → render → logs with the mock GL loader |
+| GL constants | `BURHAN_VERIFY_GL_CONSTANTS` static_asserts now run on the host against the real Khronos `GLES3/gl3.h` (vendored in `third_party/khronos`). This caught two constants that do not exist in ES 3.0 (`GL_MULTISAMPLE`, `GL_FRAMEBUFFER_SRGB`) — removed before any device build |
 | Android sources | `burhan_android_compile_check` type-checks `jni_bridge.cpp` and `android_platform.cpp` with `-D__ANDROID__` against a documented API shim (catches missing includes/JNI arity; **not** a device test). It found two real build breakers, both fixed: `<egl/egl.h>` → `<EGL/egl.h>` and a missing `android/asset_manager_jni.h` include |
 | C++ warnings | Clean under `-Wall -Wextra` (one linker note about Lua's `tmpnam`, third-party) |
 

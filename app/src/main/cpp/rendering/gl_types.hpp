@@ -39,9 +39,7 @@ constexpr Enum kCullFace = 0x0B44;
 constexpr Enum kBlend = 0x0BE2;
 constexpr Enum kScissorTest = 0x0C11;
 constexpr Enum kPolygonOffsetFill = 0x8037;
-constexpr Enum kMultisample = 0x809D;
 constexpr Enum kSampleAlphaToCoverage = 0x809E;
-constexpr Enum kFramebufferSrgb = 0x8DB9;
 
 // --- faces / winding ----------------------------------------------------------
 constexpr Enum kFront = 0x0404;
@@ -162,9 +160,7 @@ BURHAN_GL_CHECK(kCullFace, GL_CULL_FACE);
 BURHAN_GL_CHECK(kBlend, GL_BLEND);
 BURHAN_GL_CHECK(kScissorTest, GL_SCISSOR_TEST);
 BURHAN_GL_CHECK(kPolygonOffsetFill, GL_POLYGON_OFFSET_FILL);
-BURHAN_GL_CHECK(kMultisample, GL_MULTISAMPLE);
 BURHAN_GL_CHECK(kSampleAlphaToCoverage, GL_SAMPLE_ALPHA_TO_COVERAGE);
-BURHAN_GL_CHECK(kFramebufferSrgb, GL_FRAMEBUFFER_SRGB);
 BURHAN_GL_CHECK(kFront, GL_FRONT);
 BURHAN_GL_CHECK(kBack, GL_BACK);
 BURHAN_GL_CHECK(kCcw, GL_CCW);
