@@ -13,7 +13,7 @@ what can be tested here, and records honestly what could not be verified.
 | 6 | Lua scripting integration | **done** |
 | 7 | AI agent: tool registry, permission modes, provider-independent loop | **done** (native + Kotlin agent loop; live provider calls need a device) |
 | 8 | Editor UI: viewport, hierarchy, inspector, console, asset browser, AI dock | **implemented**, not yet compiled (no Kotlin toolchain here) |
-| 9 | Transform editing from the inspector, gizmo polish, multi-select | next |
+| 9 | Transform + material editing from the inspector (done), gizmo polish, multi-select | in progress |
 | 10 | Animation (glTF skins/clips), audio (WAV/OGG), navigation | planned |
 | 11 | Project export: cooked asset bundle, APK packaging, signing | planned |
 | 12 | Performance, ES 3.1/3.2 features, Vulkan backend behind `GlApi` | planned |

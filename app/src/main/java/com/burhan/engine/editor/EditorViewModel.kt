@@ -117,6 +117,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 notify("Imported ${response.optInt("entities", 0)} objects")
                 send("assets")
             }
+            "setTransform", "setMaterial" -> refreshAll()
             "undo", "redo" -> refreshAll()
             else -> Unit
         }
@@ -288,6 +289,40 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     // ---------------------------------------------------------------- actions
 
     fun select(id: String) = send("select", "entity" to id)
+
+    /** Commits one transform row; the engine applies only the keys present and undoes as one step. */
+    fun setTransform(position: List<Float>? = null, rotation: List<Float>? = null, scale: List<Float>? = null) {
+        val entity = _state.value.selectedId ?: return
+        val request = JSONObject().put("cmd", "setTransform").put("entity", entity)
+        position?.let { request.put("position", JSONArray(it)) }
+        rotation?.let { request.put("rotation", JSONArray(it)) }
+        scale?.let { request.put("scale", JSONArray(it)) }
+        send(request)
+        refreshSelection()
+    }
+
+    /** Material edits go to the scene material the entity references. */
+    fun setMaterial(
+        baseColor: List<Float>? = null,
+        metallic: Float? = null,
+        roughness: Float? = null,
+        emissive: List<Float>? = null
+    ) {
+        val material = _state.value.inspector?.materialId ?: return
+        val request = JSONObject().put("cmd", "setMaterial").put("material", material)
+        baseColor?.let { request.put("baseColor", JSONArray(it)) }
+        metallic?.let { request.put("metallic", it) }
+        roughness?.let { request.put("roughness", it) }
+        emissive?.let { request.put("emissive", JSONArray(it)) }
+        send(request)
+        refreshSelection()
+    }
+
+    private fun refreshSelection() {
+        val selected = _state.value.selectedId ?: return
+        send("inspector", "entity" to selected)
+        send("status")
+    }
 
     fun setGizmoMode(mode: String) {
         send("setGizmoMode", "mode" to mode)

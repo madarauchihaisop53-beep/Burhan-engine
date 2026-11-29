@@ -23,6 +23,8 @@ and exercised by `tests/test_editor_session.cpp`; the JNI surface is `nativeComm
 | `undo` / `redo` | — | `label` |
 | `saveScene` | — | `path` |
 | `reloadScene` | — | — |
+| `setTransform` | `entity`, optional `position`/`rotation`(degrees)/`scale` arrays | `entity`, `position`, `rotation`, `scale` |
+| `setMaterial` | `material`, optional `baseColor`/`metallic`/`roughness`/`emissive` | `material`, `value` |
 | `setGizmoMode` | `mode`: `select`/`translate`/`rotate`/`scale` | `mode` |
 | `focusSelection` | — | `target` |
 | `camera` | — | orbit camera state |

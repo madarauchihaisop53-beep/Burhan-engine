@@ -53,6 +53,7 @@ class EditorActivity : ComponentActivity() {
     private val viewModel: EditorViewModel by viewModels()
     private lateinit var aiSettings: AiSettings
     private lateinit var project: ProjectStore.Project
+    private var surfaceView: EngineSurfaceView? = null
 
     private val importModel =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -84,6 +85,7 @@ class EditorActivity : ComponentActivity() {
             BurhanTheme {
                 EditorScreen(
                     viewModel = viewModel,
+                    onSurfaceReady = { surfaceView = it },
                     project = project,
                     aiSettings = aiSettings,
                     onExit = { finish() },
@@ -144,6 +146,17 @@ class EditorActivity : ComponentActivity() {
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             }
 
+    override fun onResume() {
+        super.onResume()
+        // The GL context is preserved across pause/resume, so the scene keeps its GPU state.
+        surfaceView?.onResume()
+    }
+
+    override fun onPause() {
+        surfaceView?.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         viewModel.release()
         super.onDestroy()
@@ -164,6 +177,7 @@ private enum class RightTab(val label: String) { Inspector("Inspector"), Ai("AI"
 @Composable
 private fun EditorScreen(
     viewModel: EditorViewModel,
+    onSurfaceReady: (EngineSurfaceView) -> Unit,
     project: ProjectStore.Project,
     aiSettings: AiSettings,
     onExit: () -> Unit,
@@ -198,6 +212,7 @@ private fun EditorScreen(
                     modifier = Modifier.fillMaxSize(),
                     factory = { context ->
                         EngineSurfaceView(context).also { view ->
+                            onSurfaceReady(view)
                             viewModel.attachSurface(view)
                             view.listener = object : EngineSurfaceView.Listener {
                                 override fun onGraphicsReady(deviceInfo: org.json.JSONObject) =
@@ -277,7 +292,11 @@ private fun EditorScreen(
                     RightTab.Inspector -> InspectorPanel(
                         state = state,
                         onGizmoMode = viewModel::setGizmoMode,
-                        onFocus = { viewModel.send("focusSelection") }
+                        onFocus = { viewModel.send("focusSelection") },
+                        onTransform = viewModel::setTransform,
+                        onMaterial = { baseColor, metallic, roughness ->
+                            viewModel.setMaterial(baseColor = baseColor, metallic = metallic, roughness = roughness)
+                        }
                     )
 
                     RightTab.Ai -> AiPanel(

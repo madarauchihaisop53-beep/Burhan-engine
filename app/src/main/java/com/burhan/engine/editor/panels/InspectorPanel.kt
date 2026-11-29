@@ -18,6 +18,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,7 +51,9 @@ import java.util.Locale
 fun InspectorPanel(
     state: EditorState,
     onGizmoMode: (String) -> Unit,
-    onFocus: () -> Unit
+    onFocus: () -> Unit,
+    onTransform: (position: List<Float>?, rotation: List<Float>?, scale: List<Float>?) -> Unit,
+    onMaterial: (baseColor: List<Float>?, metallic: Float?, roughness: Float?) -> Unit
 ) {
     val inspector = state.inspector
     if (inspector == null) {
@@ -81,17 +87,23 @@ fun InspectorPanel(
         }
 
         Section("Transform")
-        VectorRow("Position", inspector.position)
-        VectorRow("Rotation", inspector.rotation)
-        VectorRow("Scale", inspector.scale)
+        EditableVectorRow("Position", inspector.position) { onTransform(it, null, null) }
+        EditableVectorRow("Rotation (°)", inspector.rotation) { onTransform(null, it, null) }
+        EditableVectorRow("Scale", inspector.scale) { onTransform(null, null, it) }
+        PanelChip(
+            label = "Reset rotation",
+            selected = false,
+            onClick = { onTransform(null, listOf(0f, 0f, 0f), null) }
+        )
 
         Section("Rendering")
         if (inspector.hasMesh) {
             InfoRow("Mesh", inspector.meshAsset ?: "—")
             InfoRow("Material", inspector.materialName ?: "—")
             SwatchRow(inspector.baseColor)
-            InfoRow("Metallic", format(inspector.metallic))
-            InfoRow("Roughness", format(inspector.roughness))
+            EditableVectorRow("Base colour", inspector.baseColor) { onMaterial(it, null, null) }
+            NumberRow("Metallic", inspector.metallic) { onMaterial(null, it, null) }
+            NumberRow("Roughness", inspector.roughness) { onMaterial(null, null, it) }
             if (inspector.emissive.any { it > 0.001f }) {
                 InfoRow("Emissive", inspector.emissive.joinToString { format(it) })
             }
@@ -148,6 +160,23 @@ private fun InfoRow(label: String, value: String) {
             modifier = Modifier.weight(1f)
         )
         Text(text = value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun NumberRow(label: String, value: Float, onCommit: (Float) -> Unit) {
+    var text by remember(value) { mutableStateOf(format(value)) }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = BurhanTextDim,
+            modifier = Modifier.weight(1f)
+        )
+        NumberField(value = text, onValueChange = { text = it }, onCommit = { text.toFloatOrNull()?.let(onCommit) })
     }
 }
 

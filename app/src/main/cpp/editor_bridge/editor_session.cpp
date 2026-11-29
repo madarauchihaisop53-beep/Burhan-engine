@@ -294,6 +294,63 @@ Json EditorSession::handleCommand(const Json& command) {
         }
         return okJson(Json{{"gizmo", mode}});
     }
+    if (cmd == "setTransform") {
+        const EntityId id = readEntity(command);
+        Entity* entity = scene.find(id);
+        if (entity == nullptr) {
+            return errorJson("entity not found");
+        }
+        const Json before = entity->toJson();
+        // Partial updates: only the keys present are applied, so the UI can commit one row
+        // without clobbering the others.
+        if (command.contains("position")) {
+            entity->transform.position = readVec3(command.at("position"), entity->transform.position);
+        }
+        if (command.contains("rotation")) {
+            entity->transform.setEulerDegrees(readVec3(command.at("rotation"), entity->transform.eulerDegrees()));
+        }
+        if (command.contains("scale")) {
+            const glm::vec3 scale = readVec3(command.at("scale"), entity->transform.scale);
+            entity->transform.scale = glm::max(scale, glm::vec3(0.001f));
+        }
+        scene.bumpRevision();
+        engine_.undoStack().record(editEntityCommand(scene, id, before, "Set transform"));
+        return okJson(Json{{"entity", idToHex(id)},
+                           {"position", Json::array({entity->transform.position.x, entity->transform.position.y,
+                                                     entity->transform.position.z})},
+                           {"rotation", Json::array({entity->transform.eulerDegrees().x,
+                                                     entity->transform.eulerDegrees().y,
+                                                     entity->transform.eulerDegrees().z})},
+                           {"scale", Json::array({entity->transform.scale.x, entity->transform.scale.y,
+                                                  entity->transform.scale.z})}});
+    }
+
+    if (cmd == "setMaterial") {
+        const AssetId materialId = readEntity(command, "material");
+        PbrMaterial* material = scene.material(materialId);
+        if (material == nullptr) {
+            return errorJson("material not found");
+        }
+        const Json before = material->toJson();
+        if (command.contains("baseColor")) {
+            const glm::vec3 color = readVec3(command.at("baseColor"), material->baseColor);
+            material->baseColor = glm::clamp(color, glm::vec3(0.0f), glm::vec3(1.0f));
+        }
+        if (command.contains("metallic")) {
+            material->metallic = clampf(command.at("metallic").get<float>(), 0.0f, 1.0f);
+        }
+        if (command.contains("roughness")) {
+            material->roughness = clampf(command.at("roughness").get<float>(), 0.02f, 1.0f);
+        }
+        if (command.contains("emissive")) {
+            material->emissive = glm::clamp(readVec3(command.at("emissive"), material->emissive),
+                                            glm::vec3(0.0f), glm::vec3(1.0f));
+        }
+        scene.bumpRevision();
+        engine_.undoStack().record(editSceneMaterialCommand(scene, materialId, before, "Set material"));
+        return okJson(Json{{"material", idToHex(materialId)}, {"value", material->toJson()}});
+    }
+
     if (cmd == "focusSelection") {
         const EntityId selected = scene.selected();
         if (selected == kInvalidEntity) {

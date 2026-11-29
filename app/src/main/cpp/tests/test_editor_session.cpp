@@ -162,3 +162,60 @@ TEST(editor_session_reports_gl_statistics) {
     EXPECT_EQ(0, status["gpuMeshes"].get<int>());
     EXPECT_TRUE(status["triangles"].get<int>() > 0);
 }
+
+TEST(editor_session_transform_edit_is_undoable) {
+    EditorFixture fixture;
+    const Json hierarchy = fixture.command("hierarchy");
+    const std::string id = hierarchy["nodes"][1]["id"].get<std::string>();
+    EXPECT_TRUE(fixture.command("select", Json{{"entity", id}})["ok"].get<bool>());
+
+    const Json moved = fixture.session.handleCommand(
+        Json{{"cmd", "setTransform"}, {"entity", id}, {"position", Json::array({3.0f, 2.0f, -1.0f})}});
+    EXPECT_TRUE(moved["ok"].get<bool>());
+    EXPECT_NEAR(3.0, moved["position"][0].get<float>(), 1e-4);
+
+    const Json inspector = fixture.command("inspector", Json{{"entity", id}});
+    EXPECT_NEAR(3.0, inspector["entity"]["position"][0].get<float>(), 1e-4);
+    EXPECT_NEAR(2.0, inspector["entity"]["position"][1].get<float>(), 1e-4);
+
+    // Rotating in degrees must round-trip through the quaternion representation.
+    const Json rotated = fixture.session.handleCommand(
+        Json{{"cmd", "setTransform"}, {"entity", id}, {"rotation", Json::array({0.0f, 90.0f, 0.0f})}});
+    EXPECT_TRUE(rotated["ok"].get<bool>());
+    // Euler angles go through a quaternion, so allow float round-off (not a logic error).
+    EXPECT_NEAR(90.0, rotated["rotation"][1].get<float>(), 0.1);
+
+    EXPECT_TRUE(fixture.command("undo")["ok"].get<bool>());
+    const Json restored = fixture.command("inspector", Json{{"entity", id}});
+    EXPECT_NEAR(0.0, restored["entity"]["rotation"][1].get<float>(), 0.1);
+    EXPECT_NEAR(3.0, restored["entity"]["position"][0].get<float>(), 1e-4);
+
+    // Unknown entities are an error, not a crash.
+    EXPECT_FALSE(fixture.session.handleCommand(
+        Json{{"cmd", "setTransform"}, {"entity", "ffffffffffffffff"}, {"position", Json::array({1, 1, 1})}})
+        ["ok"].get<bool>());
+}
+
+TEST(editor_session_material_edit_is_clamped_and_undoable) {
+    EditorFixture fixture;
+    const Json hierarchy = fixture.command("hierarchy");
+    const std::string id = hierarchy["nodes"][1]["id"].get<std::string>();
+    const Json inspector = fixture.command("inspector", Json{{"entity", id}});
+    const std::string materialId = inspector["materialId"].get<std::string>();
+    const float original = inspector["material"]["roughness"].get<float>();
+
+    const Json edited = fixture.session.handleCommand(
+        Json{{"cmd", "setMaterial"},
+             {"material", materialId},
+             {"roughness", 2.5f},
+             {"metallic", -1.0f},
+             {"baseColor", Json::array({0.9f, 0.1f, 0.05f})}});
+    EXPECT_TRUE(edited["ok"].get<bool>());
+    // Out-of-range input is clamped rather than accepted.
+    EXPECT_NEAR(1.0, edited["value"]["roughness"].get<float>(), 1e-4);
+    EXPECT_NEAR(0.0, edited["value"]["metallic"].get<float>(), 1e-4);
+
+    EXPECT_TRUE(fixture.command("undo")["ok"].get<bool>());
+    const Json afterUndo = fixture.command("inspector", Json{{"entity", id}});
+    EXPECT_NEAR(original, afterUndo["material"]["roughness"].get<float>(), 1e-4);
+}
