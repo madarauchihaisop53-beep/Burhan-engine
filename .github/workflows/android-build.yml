@@ -112,13 +112,20 @@ jobs:
           set -euxo pipefail
           APK=app/build/outputs/apk/debug/app-debug.apk
           if [ ! -f "$APK" ]; then echo "APK was not produced; nothing to publish"; exit 0; fi
-          TAG="debug-apk-$(date -u +%Y%m%d-%H%M%S)"
-          gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
-            --title "Debug APK $TAG" \
-            --notes "Automated debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
+          # One rolling release keeps the download link stable across builds.
+          TAG=debug-latest
+          NOTES="Debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
           Install with: adb install -r app-debug.apk
           Requires Android 8.0+ (arm64-v8a)."
-          BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 5)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Debug APK (latest build)" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+              --title "Debug APK (latest build)" --notes "$NOTES"
+          fi
+          BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 12)
           SIZE=$(stat -c %s "$APK")
           SHA=$(sha256sum "$APK" | cut -d' ' -f1)
           LIBS=$(unzip -l "$APK" | grep -E "lib/" | awk '{print $4}' | tr '\n' ' ')
@@ -128,6 +135,7 @@ jobs:
             echo "### Debug APK built"
             echo ""
             echo "Download: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/app-debug.apk"
+            echo "(stable link, refreshed on every build)"
             echo ""
             echo "- size: $SIZE bytes"
             echo "- sha256: \`$SHA\`"

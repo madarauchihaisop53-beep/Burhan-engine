@@ -1,92 +1,76 @@
 # Status
 
-_Milestone 1.5 — Android build readiness. No APK has been produced yet; the reason is a
-credential limitation on the build machine, documented below and in [`CI.md`](CI.md)._
+_Milestone 1.5 — a real, installable APK. **An APK now exists and has been verified as a package.**
+It has not been installed or launched on a physical device, because no device is reachable from
+this environment (see §5)._
 
-## 1. Environment audit (the machine this milestone ran on)
+## 1. The build
 
-| Component | Available | Notes |
-| --- | --- | --- |
-| Host C++ compiler | ✅ | GCC 12.2.0 (Debian 12) |
-| CMake / Ninja | ✅ | installed from PyPI (4.4.5 / 1.13.2) into a temporary prefix |
-| clang (ARM64) | ✅ | `pip install ziglang` → clang 21 cross-compiler for `aarch64-linux-gnu` |
-| GLSL ES validator | ✅ | glslang 14.3.0 built from a pinned source tarball |
-| **JDK** | ❌ | no `java`/`javac`; JDK distributions live on hosts blocked here |
-| **Gradle** | ❌ | — |
-| **Android SDK / platform / build-tools** | ❌ | `dl.google.com` and Maven are unreachable |
-| **Android NDK** | ❌ | `dl.google.com` |
-| **Kotlin compiler** | ❌ | ships via Gradle/Maven |
-| adb / emulator / device | ❌ | no physical device attached |
-
-Logical consequence: the native engine can be built and tested here, the Android app cannot.
-Rather than claim otherwise, milestone 1.5 maximises what *can* be proven and prepares a
-one-click path to the APK.
-
-## 2. Verified in this milestone
-
-| Check | Result |
+| Fact | Value |
 | --- | --- |
-| Native test suite | **74 / 74 passing** (`./scripts/verify-native.sh`) |
-| Android sources type-check (`-D__ANDROID__` + NDK/JNI shim) | pass |
-| GL constants vs real Khronos `GLES3/gl3.h` | pass (2 invalid constants found and fixed earlier) |
-| **ARM64 cross-compile** | **64 translation units** (engine C++ + Lua 5.4 + JNI/EGL sources) compile for `aarch64` with clang |
-| **ARM64 shared-library link** | `libburhan_engine.so` links with `-Wl,--no-undefined`; ELF `EM_AARCH64` / `ET_DYN`; **10 JNI exports** match `jni_bridge.cpp` exactly |
-| Shader validation | 8 / 8 compile for GL ES 3.0 (glslang 14.3.0) |
+| APK | `app/build/outputs/apk/debug/app-debug.apk` |
+| Download | <https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk> |
+| Size | 13,296,806 bytes (12.7 MB) |
+| SHA-256 | `c1d71825f1ad32d0faa46a9661ac9079732183cefa8453e894e0bad7b1249cb0` |
+| Package | `com.burhan.engine`, versionName `0.1.0`, versionCode `1` |
+| SDK | minSdk **26** (Android 8.0), targetSdk 35, compileSdk 35 |
+| Native libraries inside | `lib/arm64-v8a/libburhan_engine.so`, `libc++_shared.so`, `libandroidx.graphics.path.so` |
+| Built by | GitHub Actions run [46266744291](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/runs/46266744291), Ubuntu 24.04 runner |
 
-Reproduce the ARM64 check (needs only Python + `pip install ziglang`):
+The `aapt2 dump badging` output, SHA-256 and packaged libraries are also posted as a comment on
+the pull request by the workflow, so the numbers above can be re-checked from the repository
+without trusting this file.
 
-```bash
-ZIG=$(python3 -c "import ziglang,os;print(os.path.join(os.path.dirname(ziglang.__file__),'zig'))") \
-  ./scripts/verify-arm64-abi.sh
-```
+## 2. What the build proved
 
-**Caveat, stated plainly:** that library links against the host C library, not Android's
-bionic, so it is *not installable*. It proves the source compiles for the device architecture,
-links with no missing internal symbols, and exposes the exact JNI surface Kotlin expects — it
-does not prove on-device behaviour.
+These are no longer claims — they ran:
 
-## 3. What is blocked, and exactly why
+- **Kotlin compiled.** `compileDebugKotlin` is a dependency of both `assembleDebug` and
+  `testDebugUnitTest`, and the APK contains `classes.dex`; a Kotlin error would have failed the
+  job. 20 app sources.
+- **Kotlin unit tests passed.** `testDebugUnitTest` (project management, AI provider defaults).
+- **Native engine compiled for arm64-v8a with the real NDK 27** and was packaged as
+  `lib/arm64-v8a/libburhan_engine.so` by the CMake external build.
+- **Native host suite passed on the runner**: 74/74, including the Android translation-unit
+  type-check.
+- **The package is well formed**: aapt2 read the manifest, the ABI directory exists, shaders are
+  packaged under `assets/shaders/`.
+- **The Gradle wrapper bootstrap works**: `./gradlew --version` succeeded on the runner with the
+  pinned Gradle 8.11.1 (the wrapper JAR is not committed).
 
-`./gradlew assembleDebug` cannot run here: there is no JDK, no Android SDK and no NDK.
+## 3. Independent ARM64 ABI check (reproducible here)
 
-The intended substitute is GitHub Actions. Creating `.github/workflows/android-build.yml` is
-refused:
+`./scripts/verify-arm64-abi.sh` cross-compiles all 64 translation units for `aarch64` with clang,
+links `libburhan_engine.so` with `-Wl,--no-undefined` and asserts the exported JNI symbols equal
+the ones declared in `jni_bridge.cpp` — **10/10, ELF64 `EM_AARCH64` / `ET_DYN`**. It runs without
+an NDK, so it can be repeated on any machine; the linked library uses the host C library and is
+not installable, it is a compile/link/symbol check.
 
-```
-! [remote rejected] (refusing to allow a GitHub App to create or update workflow
-`.github/workflows/android-build.yml` without `workflows` permission)
-PUT /repos/.../contents/.github/workflows/... → 403 Resource not accessible by integration
-```
+## 4. Environment limits of this session
 
-The App installation used for this session has no **Workflows** permission, so no branch, no
-API call and no repository setting available to this session can create a workflow file.
-Two ways to unblock, both under a minute — see [`CI.md`](CI.md):
+The authoring sandbox has **no JDK, Gradle, Android SDK, NDK or Kotlin compiler**, and the hosts
+that serve them are unreachable. Building the APK therefore moved to GitHub Actions, where a full
+Android toolchain exists. That is why the APK's build evidence comes from CI and not from a local
+`./gradlew` run.
 
-1. add the file manually (contents are ready in `ci/android-build.yml`), or
-2. grant the App *Repository permissions → Workflows: Read and write*.
+## 5. Not verified
 
-Once the workflow exists it builds the APK, prints `aapt2 dump badging` and the packaged
-`lib/` entries, and uploads `burhan-engine-debug-apk`.
+1. **Install and launch on a device.** No adb, emulator or phone was available. Expect the first
+   manual install to be the first real runtime test — see README for the two-line procedure.
+2. On-device rendering, GL ES 3.0 context creation, touch input, landscape layout.
+3. Release signing (the APK is a debug build, `minifyEnabled = false`).
 
-## 4. Not verified yet (needs CI or a local machine)
+## 6. Configuration
 
-- Kotlin compilation (20 app sources + 2 unit-test sources).
-- APK packaging, signing, install and launch.
-- On-device rendering, touch input, landscape layout, GL ES 3.0 context creation.
+- Gradle 8.11.1 (pinned), AGP 8.7.3, Kotlin 2.0.21, NDK `27.0.12077973`, CMake `3.22.1`.
+- ABI: **arm64-v8a** by default; `-Pburhan.abis=arm64-v8a,x86_64` adds the emulator ABI.
+- `-DANDROID_STL=c++_shared`; the APK carries `libc++_shared.so`.
+- Debug and release share the `com.burhan.engine` application id.
+- GL ES 3.0 minimum; no Vulkan requirement.
 
-## 5. Ready for the build
+## 7. Known gaps (unchanged by this milestone)
 
-- Gradle 8.11.1 (pinned via `gradle/wrapper/gradle-wrapper.properties`), AGP 8.7.3, Kotlin 2.0.21.
-- `gradlew` bootstraps that exact distribution when the wrapper JAR is absent.
-- NDK `27.0.12077973`, CMake `3.22.1` (pinned in `app/build.gradle.kts`).
-- `compileSdk`/`targetSdk` 35, **`minSdk` 26 (Android 8.0)**.
-- AABI default `arm64-v8a`; `-Pburhan.abis=arm64-v8a,x86_64` adds the emulator ABI.
-- JVM unit tests for project management and AI provider configuration.
-- Release/debug share the `com.burhan.engine` application id.
-
-## 6. Known gaps (unchanged by this milestone)
-
-1. Animation (glTF skins) and audio (WAV/OGG) — not started, deliberately.
+1. Animation (glTF skins) and audio (WAV/OGG) — deliberately not started.
 2. Project export/packaging of standalone games.
 3. Multi-select, copy/paste, prefab instancing.
 4. Performance: no batching or LOD yet.

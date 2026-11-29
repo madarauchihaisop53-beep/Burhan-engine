@@ -1,58 +1,59 @@
-# Building the APK in CI (and what is blocked today)
+# Building the APK in CI
 
-## The blocker, precisely
+The APK is built by GitHub Actions on a clean Ubuntu runner. This file explains what the
+workflow does, how to read a failure, and why the build cannot run on every machine.
 
-Pushing `.github/workflows/android-build.yml` from this session fails with:
+Workflow: [`.github/workflows/android-build.yml`](../.github/workflows/android-build.yml)
+Runs: [Actions → android-build](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/workflows/android-build.yml)
 
-```
-! [remote rejected] ... (refusing to allow a GitHub App to create or update workflow
-`.github/workflows/android-build.yml` without `workflows` permission)
-```
+## Download the built APK
 
-The same operation through the REST API (`PUT /repos/:owner/:repo/contents/.github/workflows/...`)
-returns `403 Resource not accessible by integration`.
+Every successful build refreshes one rolling release:
 
-That is not a rate limit or a misconfiguration of this repository: the **GitHub App installation
-used for this session was granted repository permissions without `Workflows`**. GitHub refuses
-any write to `.github/workflows/**` from such a token, on every branch, including the default
-branch. No repository setting can lift it, and changing account-level App permissions is
-something this session must not do without the owner's authorisation.
+**https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk**
 
-## What is needed
+The same file is attached to the run as the artifact `burhan-engine-debug-apk`. The pull
+request receives a comment with its size, SHA-256, `aapt2 dump badging` output and the list of
+packaged native libraries, so a build can be audited without downloading anything.
 
-Either of these unblocks the build, both are one-time and take under a minute:
+## What the job does
 
-1. **Add the file manually (fastest, no permission changes).**
-   GitHub → repository → *Add file* → *Create new file* → set the path to
-   `.github/workflows/android-build.yml` → paste the contents of `ci/android-build.yml`
-   → commit.
-   Any push after that (or *Actions → android-build → Run workflow*) builds the APK.
+| Step | Purpose |
+| --- | --- |
+| Checkout, JDK 17 | Ubuntu 24.04 image, Temurin 17 |
+| Install pinned Android SDK packages | `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.0.12077973`, `cmake;3.22.1` — installed explicitly with `sdkmanager --sdk_root`, with a fallback download of the official command-line tools |
+| Set up Gradle | `gradle/actions/setup-gradle` pinned to Gradle 8.11.1 |
+| Native tests | CMake + Ninja host build of the engine, then the 74-case test binary (also type-checks the Android translation units) |
+| Build APK | `gradle assembleDebug testDebugUnitTest --continue` |
+| Verify APK contents | asserts the file exists, prints badging, native libraries and packaged shaders |
+| Upload APK / publish release | artifact + rolling `debug-latest` release |
+| Wrapper bootstrap smoke test | `./gradlew --version` — covers the wrapper bootstrap that ships in the repo (non-blocking) |
+| Publish failure diagnostics | on failure, posts the Gradle excerpt and failing test assertions as a pull-request comment and as annotations |
 
-2. **Grant the App the permission.**
-   GitHub → *Settings* → *Applications* → *Installed GitHub Apps* → the App used by this
-   session → *Configure* → *Repository permissions* → set **Workflows: Read and write** → save.
-   Then this session can push the workflow itself.
+`--continue` means a failing unit test does not prevent the APK from being packaged; the run
+still turns red so the failure is not ignored.
 
-## What the workflow does
+## Why not build locally here?
 
-1. `actions/checkout`, JDK 17 (Temurin), `android-actions/setup-android`.
-2. Installs the pinned toolchain from `sdkmanager`: `platforms;android-35`,
-   `build-tools;35.0.0`, `ndk;27.0.12077973`, `cmake;3.22.1`.
-3. Builds and runs the native suite on the runner (74 cases) — the Android sources are also
-   type-checked here against the shim and the real Khronos GL headers.
-4. `./gradlew assembleDebug testDebugUnitTest`.
-5. Prints `aapt2 dump badging`, the packaged `lib/` entries and the shader assets.
-6. Uploads `app-debug.apk` as the artifact `burhan-engine-debug-apk`.
+The authoring environment has no JDK, Android SDK, NDK or Kotlin compiler, and the hosts that
+serve them (`dl.google.com`, Maven Central) are unreachable. CI is the only Android toolchain
+available, so the workflow is also the reference for "what a correct build looks like".
 
-Artifact download: *Actions → android-build → (latest run) → Artifacts →
-burhan-engine-debug-apk*.
+## Reading a failure
 
-## Building locally instead
+The run log itself is served from a host that is not reachable from every environment, so the
+workflow republishes what matters: the failing pull-request comment contains the last 150 lines
+of Gradle output and every failing test assertion, and the check run carries error annotations.
 
-```
-./gradlew assembleDebug          # gradlew bootstraps Gradle 8.11.1 if the wrapper JAR is absent
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+## Local equivalent
+
+```bash
+./gradlew assembleDebug testDebugUnitTest      # needs JDK 17 + SDK 35 + NDK 27 + CMake 3.22.1
+./gradlew assembleDebug -Pburhan.abis=arm64-v8a,x86_64   # extra ABI for the emulator
 ```
 
-Requires JDK 17, Android SDK 35, NDK 27.0.12077973 and CMake 3.22.1, or simply open the project
-in Android Studio.
+## Permissions
+
+The workflow declares `contents: write` (to publish the release) and `pull-requests: write`
+(to post the build report). The `GITHUB_TOKEN` is scoped to the repository; no personal token
+is used.

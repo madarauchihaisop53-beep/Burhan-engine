@@ -36,6 +36,21 @@ docs/                        architecture, roadmap, status, command protocol
 third_party/                 GLM, nlohmann/json, stb, Lua 5.4.7 (see LICENSES.md)
 ```
 
+## Install the current build
+
+A debug APK is built on every push by GitHub Actions:
+
+**https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk**
+
+```bash
+adb install -r app-debug.apk
+```
+
+Requires Android 8.0+ on an arm64 device. Build facts (size, SHA-256, badging, packaged
+libraries) are posted on the pull request by the workflow. This APK has been built and
+packaged, but it has **not** been installed or launched on a device from this environment —
+see [`docs/STATUS.md`](docs/STATUS.md).
+
 ## Build
 
 Requirements: **JDK 17**, Android SDK 35 (`platforms;android-35`, `build-tools;35.0.0`),
@@ -55,10 +70,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### CI
 
-`ci/android-build.yml` is a complete GitHub Actions workflow that builds and uploads the APK.
-It could not be placed under `.github/workflows/` from the authoring session because the
-GitHub App token lacks the **Workflows** permission. Copy it there (or grant the permission) —
-see [`docs/CI.md`](docs/CI.md).
+`.github/workflows/android-build.yml` builds the APK, runs the native suite and the Kotlin unit
+tests, verifies the package contents and publishes the result to a rolling release. Details:
+[`docs/CI.md`](docs/CI.md).
 
 Native engine tests on any Linux/macOS machine (no Android tooling needed) — the whole
 verification is one script:
