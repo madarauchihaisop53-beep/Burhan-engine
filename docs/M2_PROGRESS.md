@@ -55,10 +55,25 @@ panel could be closed. It is now a real adaptive shell.
 
 Baseline preserved: 74 native tests and 8 shader checks are untouched by this stage.
 
-### Build and CI
+### Build and CI — automated
 
-Filled in from the CI run for this commit — see the gate report in the pull request comment.
-Automated results are labelled **automated**; nothing in this stage was run on a physical device.
+| Item | Result |
+| --- | --- |
+| CI run for `66995d8` (stage 1) | **success** — native host tests, `testDebugUnitTest`, APK build, packaging checks |
+| CI run for `3928961` (CI-only follow-up) | **success** — same source tree, workflow file only |
+| Native suite | 74 / 74 (baseline, unchanged) |
+| Shader checks | 8 / 8 (baseline, unchanged) |
+| Kotlin suite | 30 new cases compiled and executed by `testDebugUnitTest`; the job is green, so they passed |
+| Debug APK (`debug-latest`) | 13,345,958 bytes · sha256 `088074a602e70e916dd9eb05fba8d1fc945edc933613fcd77c4cadcec512f2af` |
+
+The APK was built from this stage's source tree (`66995d8`); the checksum above was published by
+the build at `3928961`, which differs only in the workflow file, so the packaged application is
+the same.
+
+**Device: not run.** Nothing here was installed on a phone, so touch feel, drawer ergonomics and
+the portrait layout remain unverified on hardware. The sandbox cannot download the APK or the
+test XML (artifact hosts are blocked), so per-case results are not reproduced here; the job-level
+result is the evidence.
 
 ### Known limitations after this stage
 
