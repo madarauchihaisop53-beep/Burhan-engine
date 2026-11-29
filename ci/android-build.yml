@@ -50,7 +50,7 @@ jobs:
           cmake --build build-host -j"$(nproc)"
           ./build-host/tests/burhan_tests
 
-      - name: Build APK run 1
+      - name: Build APK and run JVM unit tests
         run: |
           ./gradlew --no-daemon --stacktrace --warning-mode all \
             assembleDebug testDebugUnitTest

@@ -86,7 +86,6 @@ class EditorActivity : ComponentActivity() {
                 EditorScreen(
                     viewModel = viewModel,
                     onSurfaceReady = { surfaceView = it },
-                    project = project,
                     aiSettings = aiSettings,
                     onExit = { finish() },
                     onImport = {
@@ -178,7 +177,6 @@ private enum class RightTab(val label: String) { Inspector("Inspector"), Ai("AI"
 private fun EditorScreen(
     viewModel: EditorViewModel,
     onSurfaceReady: (EngineSurfaceView) -> Unit,
-    project: ProjectStore.Project,
     aiSettings: AiSettings,
     onExit: () -> Unit,
     onImport: () -> Unit,
@@ -228,7 +226,6 @@ private fun EditorScreen(
                                     response: org.json.JSONObject
                                 ) = viewModel.onCommandResult(request, response)
                             }
-                            view.engineHandle = 0L
                         }
                     }
                 )
