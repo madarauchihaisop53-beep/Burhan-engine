@@ -7,7 +7,7 @@ what is honestly still missing. Device results are only ever listed when a physi
 
 ## Stage 1 — Adaptive editor shell
 
-**Commits:** `66995d8` (stage 1) · `a126e2c` + `352d3b5` (review corrections)
+**Commits:** `66995d8` (stage 1) · `a126e2c` + `352d3b5` (review round 1) · `6f34bb3` (review round 2)
 **Status:** implemented, CI green, awaiting review. Stage 2 not started.
 
 ### What changed
@@ -38,6 +38,16 @@ panel could be closed. It is now a real adaptive shell.
 | **Keep 74 native tests and 8 shader checks; do not weaken tests** | Untouched. The one failing test from `a126e2c` was fixed by correcting the model, not the assertion; no test was deleted, skipped or relaxed. |
 | **Re-run CI, update the gate report** | Runs listed below. `46278607125` is green on `352d3b5`. |
 
+### Review corrections (round 2)
+
+| Finding | Resolution |
+| --- | --- |
+| `ShellMetrics` added 1 dp per open dock, although `SideColumn` receives `layout.leftDockWidthDp` as its complete outer width with the divider inside it | Dock width is now exactly `layout.leftDockWidthDp`. On an 800 dp screen with the 232 dp medium dock the viewport is **568 dp** (was 567); at 1280 dp with both expanded docks it is **782 dp** (was 780). |
+| Same class of error in the console path (found while fixing the above) | The modelled sheet height carried a divider that the composable also draws, and the overlay omitted the sheet's own top divider. The metric now reports the list height only (clamped 120–260) and counts `divider + header + divider` around it, so overlay = 294 dp at the expanded default instead of an inconsistent 294/295 pair. |
+
+Two new tests pin the metric to the composable geometry — `openDockWidthsEqualTheColumnsSideColumnIsLaidOutWith` and
+`openConsoleOverlayEqualsItsParts` — so a future edit that re-adds a divider fails immediately.
+
 ### Why it is structured this way
 
 * **The viewport never moves between composition slots.** Docked columns are always composed
@@ -61,10 +71,10 @@ panel could be closed. It is now a real adaptive shell.
 | --- | --- | --- |
 | `LayoutBreakpointTest` | 10 | thresholds, per-breakpoint panel modes, dock widths, 851 dp landscape, `forWidth` ↔ `forBreakpoint` agreement |
 | `ShellPanelsTest` | 20 | defaults per width class, open/close/switch, exclusive drawers, remembered tabs, console toggle, `closeAll`, and five rotation scenarios (dock→drawer, drawer→dock, tablet→phone, phone→tablet, round-trip) |
-| `ShellMetricsTest` | 13 | space allocation at 360×800, 411×891, 800×360, 891×411, 800×1280 and 1280×800; dock widths, drawer cap, console clamp, closed-console cost, tiny-window safety |
+| `ShellMetricsTest` | 15 | space allocation at 360×800, 411×891, 800×360, 891×411, 800×1280 and 1280×800; dock widths, drawer cap, console clamp, closed-console cost, tiny-window safety, and two geometry invariants that tie the model to `SideColumn` / the console sheet |
 | `MessageLedgerTest` | 7 | first message, suppression window, re-emission, distinct messages, blank input, bounded tracking, `clear()` |
 
-**Pure tests vs rendered tests — an explicit boundary.** All 50 cases are *pure*: breakpoints,
+**Pure tests vs rendered tests — an explicit boundary.** All 52 cases are *pure*: breakpoints,
 reducers and the geometry arithmetic the layout performs. They prove the shell's decisions and
 its space budget; they cannot prove how Compose paints them. Rendered-layout coverage needs an
 emulator or a device and this project runs neither in CI, so that gap is covered by the manual
@@ -79,14 +89,15 @@ Baseline preserved: **74 native tests and 8 shader checks**, untouched and unmod
 | 46276846535 | `66995d8` stage 1 | **success** |
 | 46277234516 | `3928961` CI publishing fix | **success** |
 | 46278187506 | `a126e2c` review corrections | **failure** — `ShellPanelsTest.closeAllReleasesEverythingButRemembersSelections`, see below |
-| 46278607125 | `352d3b5` model fix | **success** |
+| 46278607125 | `352d3b5` panel model fix | **success** |
+| 46281283051 | `6f34bb3` metrics corrected | **success** |
 
 | Item | Result |
 | --- | --- |
 | Native suite | 74 / 74 (baseline, unchanged) |
 | Shader checks | 8 / 8 (baseline, unchanged) |
-| Kotlin suite | 50 cases, compiled and executed by `testDebugUnitTest`, green on `352d3b5` |
-| Debug APK (`debug-latest`) | 13,345,958 bytes · sha256 `de48689dd9c70a7f7781242cbc64eb97a630138ac34dd468807c81e1dc6d6df1` |
+| Kotlin suite | 52 cases, compiled and executed by `testDebugUnitTest`, green on `6f34bb3` |
+| Debug APK (`debug-latest`) | 13,345,958 bytes · sha256 `87273ff14766b2efb751f32e6f0eba6d12ad046a6bb0ef7e2213134652331594` |
 
 **The failure was real and the fix was in the model, not the test.** `a126e2c` stored the
 selected tab only inside `left`/`right` (nullable) and remembered it separately in
