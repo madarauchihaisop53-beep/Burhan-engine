@@ -66,29 +66,32 @@ fun shellMetrics(
     val toolbar = layout.toolbarRows * ShellDimens.TOOLBAR_ROW_DP + ShellDimens.DIVIDER_DP
     val bodyHeight = maxOf(height - toolbar, 0)
 
+    // SideColumn is laid out with exactly `layout.leftDockWidthDp`, and its divider is inside
+    // that width (content = width - 1, divider = 1). Adding another pixel here would make the
+    // model disagree with the Row by 1 dp per open dock.
     val leftDock = if (layout.leftMode == PanelMode.Dock && panels.isLeftOpen) {
-        layout.leftDockWidthDp + ShellDimens.DIVIDER_DP
+        layout.leftDockWidthDp
     } else {
         0
     }
     val rightDock = if (layout.rightMode == PanelMode.Dock && panels.isRightOpen) {
-        layout.rightDockWidthDp + ShellDimens.DIVIDER_DP
+        layout.rightDockWidthDp
     } else {
         0
     }
     val viewportWidth = maxOf(width - leftDock - rightDock, 0)
 
+    // Height of the list itself, which is what EditorShell passes to the sheet's Box.
     val consoleSheet = if (panels.consoleOpen) {
         (bodyHeight * ShellDimens.CONSOLE_HEIGHT_FRACTION).roundToInt()
-            .coerceIn(ShellDimens.CONSOLE_MIN_HEIGHT_DP, ShellDimens.CONSOLE_MAX_HEIGHT_DP) +
-            ShellDimens.DIVIDER_DP
+            .coerceIn(ShellDimens.CONSOLE_MIN_HEIGHT_DP, ShellDimens.CONSOLE_MAX_HEIGHT_DP)
     } else {
         0
     }
-    // A closed console is invisible: it is opened from the toolbar. Only an open sheet (plus its
-    // header) overlaps the viewport.
+    // The open sheet is divider + header + divider + list, and only that overlaps the viewport.
+    // A closed console is invisible: it is opened from the toolbar.
     val consoleOverlay = if (panels.consoleOpen) {
-        ShellDimens.CONSOLE_HANDLE_DP + ShellDimens.DIVIDER_DP + consoleSheet
+        2 * ShellDimens.DIVIDER_DP + ShellDimens.CONSOLE_HANDLE_DP + consoleSheet
     } else {
         0
     }

@@ -72,9 +72,9 @@ class ShellMetricsTest {
     fun phoneLandscapeWithTheDockedPanelStillLeavesMostOfTheWidth() {
         val layout = ShellLayout.forWidth(800)
         val m = shellMetrics(800, 360, layout, defaultPanels(layout))
-        // One 232 dp dock + its 1 dp divider.
-        assertEquals(233, m.leftDockWidthDp)
-        assertEquals(567, m.viewportWidthDp)
+        // A 232 dp dock column with its divider inside that width.
+        assertEquals(232, m.leftDockWidthDp)
+        assertEquals(568, m.viewportWidthDp)
         assertTrue(m.viewportWidthFraction >= 0.7f)
     }
 
@@ -82,7 +82,7 @@ class ShellMetricsTest {
     fun phoneLandscape891KeepsTheViewportAboveSeventyPercent() {
         val layout = ShellLayout.forWidth(891)
         val m = shellMetrics(891, 411, layout, defaultPanels(layout))
-        assertEquals(658, m.viewportWidthDp)
+        assertEquals(659, m.viewportWidthDp)
         assertTrue(m.viewportWidthFraction >= 0.7f)
     }
 
@@ -92,7 +92,7 @@ class ShellMetricsTest {
     fun tabletPortrait800By1280KeepsTheViewportAboveSeventyPercent() {
         val layout = ShellLayout.forWidth(800)
         val m = shellMetrics(800, 1280, layout, defaultPanels(layout))
-        assertEquals(567, m.viewportWidthDp)
+        assertEquals(568, m.viewportWidthDp)
         assertTrue(m.viewportWidthFraction >= 0.7f)
         assertTrue(m.viewportHeightFraction >= 0.8f)
     }
@@ -102,9 +102,9 @@ class ShellMetricsTest {
         val layout = ShellLayout.forWidth(1280)
         assertEquals(LayoutBreakpoint.Expanded, layout.breakpoint)
         val m = shellMetrics(1280, 800, layout, defaultPanels(layout))
-        assertEquals(213, m.leftDockWidthDp)
-        assertEquals(287, m.rightDockWidthDp)
-        assertEquals(780, m.viewportWidthDp)
+        assertEquals(212, m.leftDockWidthDp)
+        assertEquals(286, m.rightDockWidthDp)
+        assertEquals(782, m.viewportWidthDp)
 
         val closed = shellMetrics(1280, 800, layout, ShellPanels().closeAll())
         assertEquals(1280, closed.viewportWidthDp)
@@ -116,10 +116,33 @@ class ShellMetricsTest {
     fun anExpandedConsoleOverlayIsClampedAndStillLeavesAViewport() {
         val layout = ShellLayout.forWidth(1280)
         val m = shellMetrics(1280, 800, layout, defaultPanels(layout))
-        // 42 percent of the 761 dp body is ~320 dp, clamped to 260, plus its divider.
-        assertEquals(261, m.consoleSheetHeightDp)
+        // 42 percent of the 761 dp body is ~320 dp, clamped to 260 for the list itself.
+        assertEquals(260, m.consoleSheetHeightDp)
         assertTrue(m.viewportHeightDp > 0)
         assertEquals(800 - 39 - 294, m.viewportHeightDp)
+    }
+
+    @Test
+    fun openDockWidthsEqualTheColumnsSideColumnIsLaidOutWith() {
+        // SideColumn is given layout.leftDockWidthDp and keeps its divider inside that width,
+        // so the metric must not add anything on top of it.
+        val layout = ShellLayout.forWidth(1280)
+        val m = shellMetrics(1280, 800, layout, defaultPanels(layout))
+        assertEquals(layout.leftDockWidthDp, m.leftDockWidthDp)
+        assertEquals(layout.rightDockWidthDp, m.rightDockWidthDp)
+        assertEquals(1280 - layout.leftDockWidthDp - layout.rightDockWidthDp, m.viewportWidthDp)
+    }
+
+    @Test
+    fun openConsoleOverlayEqualsItsParts() {
+        // divider + header + divider + list, and the list height is the clamped value itself.
+        val layout = ShellLayout.forWidth(1280)
+        val m = shellMetrics(1280, 800, layout, defaultPanels(layout))
+        assertTrue(m.consoleSheetHeightDp <= ShellDimens.CONSOLE_MAX_HEIGHT_DP)
+        assertTrue(m.consoleSheetHeightDp >= ShellDimens.CONSOLE_MIN_HEIGHT_DP)
+        val body = m.heightDp - m.toolbarHeightDp
+        val overlay = 2 * ShellDimens.DIVIDER_DP + ShellDimens.CONSOLE_HANDLE_DP + m.consoleSheetHeightDp
+        assertEquals(body - overlay, m.viewportHeightDp)
     }
 
     @Test
@@ -133,7 +156,7 @@ class ShellMetricsTest {
         val layout = ShellLayout.forWidth(800)
         val open = shellMetrics(800, 360, layout, ShellPanels(leftTab = LeftDockTab.Assets, leftOpen = true))
         val closed = shellMetrics(800, 360, layout, ShellPanels())
-        assertEquals(233, open.leftDockWidthDp)
+        assertEquals(232, open.leftDockWidthDp)
         assertEquals(0, closed.leftDockWidthDp)
         assertEquals(0, open.rightDockWidthDp)
     }
