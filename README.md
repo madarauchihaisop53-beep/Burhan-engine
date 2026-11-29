@@ -44,7 +44,12 @@ Requirements: JDK 17, Android SDK 35, NDK `27.0.12077973`, CMake 3.22.1.
 ./gradlew assembleDebug
 ```
 
-Native engine tests on any Linux/macOS machine (no Android tooling needed):
+The Gradle wrapper JAR is not committed (no Gradle was available when the project was
+written). Android Studio generates it on first sync; from a terminal run
+`gradle wrapper --gradle-version 8.11.1` once, or use your installed `gradle assembleDebug`.
+
+Native engine tests on any Linux/macOS machine (no Android tooling needed) — the whole
+verification is one script:
 
 ```bash
 cmake -S app/src/main/cpp -B build-host -DBURHAN_BUILD_TESTS=ON \
@@ -53,9 +58,20 @@ cmake --build build-host -j
 ./build-host/tests/burhan_tests          # add a name fragment to filter, e.g. `bridge`
 ```
 
+```bash
+./scripts/verify-native.sh
+```
+
 `BURHAN_ANDROID_COMPILE_CHECK` type-checks the two Android-only translation units on the host
 against a small NDK/JNI shim (`app/src/main/cpp/tests/android_shim`). It is a compile check,
 not a device test — see `docs/STATUS.md`.
+
+## Tests
+
+`scripts/verify-native.sh` builds everything and runs the 74-case native suite. CI is not
+configured yet: the GitHub App used to push this branch cannot create workflow files, so the
+workflow has to be added by a maintainer who has `workflows` permission (a ready-to-use
+`native-tests.yml` is described in `docs/STATUS.md`).
 
 ## Design principles
 
