@@ -90,7 +90,13 @@ jobs:
           ls -l "$APK"
           echo "--- launchable activity ---"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" \
-            | grep -E "^(launchable-activity|native-code|application-label)" || true
+            | grep -E "^(launchable-activity|native-code|application-label)" | tee apk-facts.txt || true
+          echo "--- packaged engine library ---"
+          rm -rf apk-extract && mkdir -p apk-extract
+          unzip -o -q "$APK" lib/arm64-v8a/libburhan_engine.so -d apk-extract
+          file apk-extract/lib/arm64-v8a/libburhan_engine.so | tee -a apk-facts.txt
+          ls -l apk-extract/lib/arm64-v8a/libburhan_engine.so | tee -a apk-facts.txt
+          echo "shaders packaged: $(unzip -l "$APK" | grep -c 'assets/shaders/.*\.\(vert\|frag\)')" | tee -a apk-facts.txt
           echo "--- badging ---"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK"
           echo "--- native libraries ---"
@@ -147,6 +153,11 @@ jobs:
             echo "- native libraries: \`$LIBS\`"
             echo '```'
             echo "$BADGING"
+            echo '```'
+            echo ""
+            echo "#### package facts"
+            echo '```'
+            cat apk-facts.txt 2>/dev/null || echo "(none)"
             echo '```'
           } > /tmp/success.md
           if [ -n "$PR" ] && [ "$PR" != "null" ]; then
