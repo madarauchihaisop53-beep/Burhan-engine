@@ -62,7 +62,7 @@ class ShellPanelsTest {
     @Test
     fun closingAPanelKeepsTheTabItWasShowing() {
         val panels = ShellPanels().toggleLeft(LeftDockTab.Assets)
-        val closed = panels.copy(left = null)
+        val closed = panels.closeLeft()
         assertNull(closed.left)
         assertEquals(LeftDockTab.Assets, closed.leftSelection)
     }
@@ -97,8 +97,10 @@ class ShellPanelsTest {
     @Test
     fun closeAllReleasesEverythingButRemembersSelections() {
         val panels = ShellPanels(
-            left = LeftDockTab.Assets,
-            right = RightDockTab.Ai,
+            leftTab = LeftDockTab.Assets,
+            rightTab = RightDockTab.Ai,
+            leftOpen = true,
+            rightOpen = true,
             consoleOpen = true
         ).closeAll()
         assertNull(panels.left)
@@ -110,7 +112,7 @@ class ShellPanelsTest {
 
     @Test
     fun stayingInTheSameWidthClassChangesNothing() {
-        val panels = ShellPanels(left = LeftDockTab.Assets, right = null, consoleOpen = true)
+        val panels = ShellPanels(leftTab = LeftDockTab.Assets, leftOpen = true, consoleOpen = true)
         assertSame(panels, panels.adaptTo(compact, LayoutBreakpoint.Compact))
     }
 
@@ -128,7 +130,7 @@ class ShellPanelsTest {
     fun rotatingIntoADockedLayoutOpensTheDefaultSideWithItsRememberedTab() {
         // Compact starts closed; a dock opening on a closed drawer is not a reset, it is the
         // new layout's resting state, and it shows the tab the user had selected.
-        val portrait = ShellPanels(left = LeftDockTab.Assets).copy(left = null, leftTab = LeftDockTab.Assets)
+        val portrait = ShellPanels(leftTab = LeftDockTab.Assets)
         val landscape = portrait.adaptTo(medium, LayoutBreakpoint.Compact)
         assertEquals(LeftDockTab.Assets, landscape.left)
     }
@@ -136,7 +138,7 @@ class ShellPanelsTest {
     @Test
     fun rotatingToCompactKeepsOnlyOneDrawer() {
         // Tablet: both docks open. Compact cannot show two overlays.
-        val tablet = ShellPanels(left = LeftDockTab.Hierarchy, right = RightDockTab.Inspector)
+        val tablet = ShellPanels(leftOpen = true, rightOpen = true)
         val phone = tablet.adaptTo(compact, LayoutBreakpoint.Expanded)
         assertEquals(LeftDockTab.Hierarchy, phone.left)
         assertNull(phone.right)
@@ -146,7 +148,12 @@ class ShellPanelsTest {
     @Test
     fun theDrawerThatSurvivesIsTheOneThatWasDocked() {
         // Medium has the left side docked; the open right drawer is the transient one.
-        val panels = ShellPanels(left = LeftDockTab.Assets, right = RightDockTab.Ai)
+        val panels = ShellPanels(
+            leftTab = LeftDockTab.Assets,
+            rightTab = RightDockTab.Ai,
+            leftOpen = true,
+            rightOpen = true
+        )
         val phone = panels.adaptTo(compact, LayoutBreakpoint.Medium)
         assertEquals(LeftDockTab.Assets, phone.left)
         assertNull(phone.right)
@@ -155,7 +162,7 @@ class ShellPanelsTest {
 
     @Test
     fun aRememberedTabIsWhatReopensAndWhatAClosedDrawerRestores() {
-        val tablet = ShellPanels(left = LeftDockTab.Hierarchy, right = RightDockTab.Ai)
+        val tablet = ShellPanels(rightTab = RightDockTab.Ai, leftOpen = true, rightOpen = true)
         val phone = tablet.adaptTo(compact, LayoutBreakpoint.Expanded)
         assertEquals(RightDockTab.Ai, phone.rightSelection)
 
@@ -170,7 +177,7 @@ class ShellPanelsTest {
 
     @Test
     fun anExplicitlyClosedConsoleStaysClosedAcrossRotation() {
-        val closed = ShellPanels(consoleOpen = false)
+        val closed = ShellPanels()
         val tablet = closed.adaptTo(expanded, LayoutBreakpoint.Compact)
         assertFalse(tablet.consoleOpen)
     }

@@ -131,7 +131,7 @@ class ShellMetricsTest {
     @Test
     fun docksTakeSpaceOnlyWhenOpen() {
         val layout = ShellLayout.forWidth(800)
-        val open = shellMetrics(800, 360, layout, ShellPanels(left = LeftDockTab.Assets))
+        val open = shellMetrics(800, 360, layout, ShellPanels(leftTab = LeftDockTab.Assets, leftOpen = true))
         val closed = shellMetrics(800, 360, layout, ShellPanels())
         assertEquals(233, open.leftDockWidthDp)
         assertEquals(0, closed.leftDockWidthDp)

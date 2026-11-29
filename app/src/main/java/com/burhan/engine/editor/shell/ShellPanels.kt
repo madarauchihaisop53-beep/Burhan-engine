@@ -13,70 +13,80 @@ enum class RightDockTab(val label: String) {
 }
 
 /**
- * Which panels are currently open.
+ * Which panels are open and which tab each side is on.
  *
- * `left`/`right` are `null` when the side is closed, which is how a phone gets its viewport
- * back. [leftTab]/[rightTab] remember the last tab each side showed, so closing a panel never
- * forgets the user's selection — that memory is what lets a rotation re-open the panel the user
- * was working in rather than a default.
+ * Selection and visibility are separate fields on purpose: the tab a side is showing survives
+ * its panel being closed, so a rotation or a re-open always returns the user to what they were
+ * working in instead of a default. Keeping them separate also makes an inconsistent state
+ * (a closed panel remembering a different tab than it shows) unrepresentable.
  */
 data class ShellPanels(
-    val left: LeftDockTab? = null,
-    val right: RightDockTab? = null,
-    val consoleOpen: Boolean = false,
     val leftTab: LeftDockTab = LeftDockTab.Hierarchy,
     val rightTab: RightDockTab = RightDockTab.Inspector,
+    val leftOpen: Boolean = false,
+    val rightOpen: Boolean = false,
+    val consoleOpen: Boolean = false,
 ) {
-    val isLeftOpen: Boolean get() = left != null
-    val isRightOpen: Boolean get() = right != null
-    val anyOpen: Boolean get() = left != null || right != null || consoleOpen
+    /** The left tab when that side is visible, otherwise null. */
+    val left: LeftDockTab? get() = if (leftOpen) leftTab else null
 
-    /** The tab the left side would show if it were opened now. */
-    val leftSelection: LeftDockTab get() = left ?: leftTab
+    /** The right tab when that side is visible, otherwise null. */
+    val right: RightDockTab? get() = if (rightOpen) rightTab else null
 
-    /** The tab the right side would show if it were opened now. */
-    val rightSelection: RightDockTab get() = right ?: rightTab
+    val isLeftOpen: Boolean get() = leftOpen
+    val isRightOpen: Boolean get() = rightOpen
+    val anyOpen: Boolean get() = leftOpen || rightOpen || consoleOpen
+
+    /** The tab the left side shows, or will show when opened again. */
+    val leftSelection: LeftDockTab get() = leftTab
+
+    /** The tab the right side shows, or will show when opened again. */
+    val rightSelection: RightDockTab get() = rightTab
 
     /**
-     * Tap-to-open, tap-again-to-close. When [exclusive] is true (compact widths, where two
-     * drawers would overlap) opening one side closes the other.
+     * Tap-to-open, tap-again-to-close on the same tab. When [exclusive] is true (compact widths,
+     * where two drawers would overlap) opening one side closes the other.
      */
     fun toggleLeft(tab: LeftDockTab, exclusive: Boolean = false): ShellPanels {
-        val next = if (left == tab) null else tab
+        val closing = leftOpen && leftTab == tab
         return copy(
-            left = next,
             leftTab = tab,
-            right = if (exclusive) null else right,
+            leftOpen = !closing,
+            rightOpen = if (exclusive) false else rightOpen,
         )
     }
 
     fun toggleRight(tab: RightDockTab, exclusive: Boolean = false): ShellPanels {
-        val next = if (right == tab) null else tab
+        val closing = rightOpen && rightTab == tab
         return copy(
-            right = next,
             rightTab = tab,
-            left = if (exclusive) null else left,
+            rightOpen = !closing,
+            leftOpen = if (exclusive) false else leftOpen,
         )
     }
 
     fun toggleConsole(): ShellPanels = copy(consoleOpen = !consoleOpen)
 
-    fun closeAll(): ShellPanels = copy(left = null, right = null, consoleOpen = false)
+    fun closeLeft(): ShellPanels = copy(leftOpen = false)
+
+    fun closeRight(): ShellPanels = copy(rightOpen = false)
+
+    fun closeAll(): ShellPanels = copy(leftOpen = false, rightOpen = false, consoleOpen = false)
 
     /**
-     * Re-presents the same panels after the width class changed — a rotation, a window resize,
-     * or entering multi-window.
+     * Re-presents the same panels after the width class changed — a rotation, a window resize, or
+     * entering multi-window.
      *
      * The rules, in order:
      *  1. The selected tab on each side always survives.
      *  2. The console survives exactly as the user left it (open stays open, closed stays closed).
      *  3. A side that was open stays open; only its presentation changes (dock ↔ drawer).
      *  4. A side that was a *closed drawer* carries no intent — closed is a drawer's resting
-     *     state — so when that side becomes docked it opens with its remembered tab. A tablet
-     *     therefore never lands on a half-empty screen.
+     *     state — so when that side becomes docked it opens. A tablet therefore never lands on a
+     *     half-empty screen.
      *  5. Compact layouts show at most one drawer. If both sides would be open, the side that was
-     *     docked wins, because a dock represents sustained use; the other side keeps its tab and
-     *     is one tap away.
+     *     docked wins, because a dock represents sustained use; the other keeps its tab and is one
+     *     tap away.
      *
      * Within one width class nothing changes: the user's choices are already final.
      */
@@ -84,38 +94,30 @@ data class ShellPanels(
         val previous = ShellLayout.forBreakpoint(from)
         if (layout.breakpoint == previous.breakpoint) return this
 
-        val leftSelection = this.leftSelection
-        val rightSelection = this.rightSelection
-
-        var leftOpen = isLeftOpen ||
+        var leftVisible = leftOpen ||
             (previous.leftMode == PanelMode.Drawer && layout.leftMode == PanelMode.Dock)
-        var rightOpen = isRightOpen ||
+        var rightVisible = rightOpen ||
             (previous.rightMode == PanelMode.Drawer && layout.rightMode == PanelMode.Dock)
 
-        val bothDrawers = layout.leftMode == PanelMode.Drawer && layout.rightMode == PanelMode.Drawer
-        if (bothDrawers && leftOpen && rightOpen) {
+        val bothDrawers = layout.leftMode == PanelMode.Drawer &&
+            layout.rightMode == PanelMode.Drawer
+        if (bothDrawers && leftVisible && rightVisible) {
             when {
-                previous.leftMode == PanelMode.Dock -> rightOpen = false
-                previous.rightMode == PanelMode.Dock -> leftOpen = false
-                else -> rightOpen = false
+                previous.leftMode == PanelMode.Dock -> rightVisible = false
+                previous.rightMode == PanelMode.Dock -> leftVisible = false
+                else -> rightVisible = false
             }
         }
 
-        return copy(
-            left = if (leftOpen) leftSelection else null,
-            right = if (rightOpen) rightSelection else null,
-            consoleOpen = consoleOpen,
-            leftTab = leftSelection,
-            rightTab = rightSelection,
-        )
+        return copy(leftOpen = leftVisible, rightOpen = rightVisible)
     }
 }
 
 /** The state a width class starts in. Docked sides open on their first tab; drawers stay shut. */
 fun defaultPanels(layout: ShellLayout): ShellPanels = ShellPanels(
-    left = if (layout.leftMode == PanelMode.Dock) LeftDockTab.Hierarchy else null,
-    right = if (layout.rightMode == PanelMode.Dock) RightDockTab.Inspector else null,
-    consoleOpen = layout.consoleOpenByDefault,
     leftTab = LeftDockTab.Hierarchy,
     rightTab = RightDockTab.Inspector,
+    leftOpen = layout.leftMode == PanelMode.Dock,
+    rightOpen = layout.rightMode == PanelMode.Dock,
+    consoleOpen = layout.consoleOpenByDefault,
 )

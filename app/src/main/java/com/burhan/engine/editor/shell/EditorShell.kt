@@ -37,22 +37,22 @@ import com.burhan.engine.editor.panels.PanelChip
 val ShellPanelsSaver = listSaver<ShellPanels, String>(
     save = { panels ->
         listOf(
-            panels.left?.name ?: "",
-            panels.right?.name ?: "",
-            panels.consoleOpen.toString(),
             panels.leftTab.name,
-            panels.rightTab.name
+            panels.rightTab.name,
+            panels.leftOpen.toString(),
+            panels.rightOpen.toString(),
+            panels.consoleOpen.toString()
         )
     },
     restore = { saved ->
         ShellPanels(
-            left = LeftDockTab.entries.firstOrNull { it.name == saved.getOrNull(0) },
-            right = RightDockTab.entries.firstOrNull { it.name == saved.getOrNull(1) },
-            consoleOpen = saved.getOrNull(2)?.toBoolean() ?: false,
-            leftTab = LeftDockTab.entries.firstOrNull { it.name == saved.getOrNull(3) }
+            leftTab = LeftDockTab.entries.firstOrNull { it.name == saved.getOrNull(0) }
                 ?: LeftDockTab.Hierarchy,
-            rightTab = RightDockTab.entries.firstOrNull { it.name == saved.getOrNull(4) }
-                ?: RightDockTab.Inspector
+            rightTab = RightDockTab.entries.firstOrNull { it.name == saved.getOrNull(1) }
+                ?: RightDockTab.Inspector,
+            leftOpen = saved.getOrNull(2)?.toBoolean() ?: false,
+            rightOpen = saved.getOrNull(3)?.toBoolean() ?: false,
+            consoleOpen = saved.getOrNull(4)?.toBoolean() ?: false
         )
     }
 )
@@ -99,7 +99,7 @@ fun EditorShell(
                         onSelect = { index ->
                             onPanelsChange(panels.toggleLeft(LeftDockTab.entries[index]))
                         },
-                        onClose = { onPanelsChange(panels.copy(left = null)) }
+                        onClose = { onPanelsChange(panels.closeLeft()) }
                     ) {
                         val tab = panels.left
                         if (tab != null) leftContent(tab)
@@ -117,7 +117,7 @@ fun EditorShell(
                         onSelect = { index ->
                             onPanelsChange(panels.toggleRight(RightDockTab.entries[index]))
                         },
-                        onClose = { onPanelsChange(panels.copy(right = null)) }
+                        onClose = { onPanelsChange(panels.closeRight()) }
                     ) {
                         val tab = panels.right
                         if (tab != null) rightContent(tab)
@@ -140,7 +140,7 @@ fun EditorShell(
                                 panels.toggleLeft(LeftDockTab.entries[index], exclusive = true)
                             )
                         },
-                        onClose = { onPanelsChange(panels.copy(left = null)) }
+                        onClose = { onPanelsChange(panels.closeLeft()) }
                     ) {
                         val tab = panels.left
                         if (tab != null) leftContent(tab)
@@ -157,7 +157,7 @@ fun EditorShell(
                                 panels.toggleRight(RightDockTab.entries[index], exclusive = true)
                             )
                         },
-                        onClose = { onPanelsChange(panels.copy(right = null)) }
+                        onClose = { onPanelsChange(panels.closeRight()) }
                     ) {
                         val tab = panels.right
                         if (tab != null) rightContent(tab)
