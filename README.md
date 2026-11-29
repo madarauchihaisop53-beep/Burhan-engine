@@ -47,10 +47,15 @@ Requirements: JDK 17, Android SDK 35, NDK `27.0.12077973`, CMake 3.22.1.
 Native engine tests on any Linux/macOS machine (no Android tooling needed):
 
 ```bash
-cmake -S app/src/main/cpp -B build-host -DBURHAN_BUILD_TESTS=ON
+cmake -S app/src/main/cpp -B build-host -DBURHAN_BUILD_TESTS=ON \
+      -DBURHAN_ANDROID_COMPILE_CHECK=ON
 cmake --build build-host -j
 ./build-host/tests/burhan_tests          # add a name fragment to filter, e.g. `bridge`
 ```
+
+`BURHAN_ANDROID_COMPILE_CHECK` type-checks the two Android-only translation units on the host
+against a small NDK/JNI shim (`app/src/main/cpp/tests/android_shim`). It is a compile check,
+not a device test — see `docs/STATUS.md`.
 
 ## Design principles
 

@@ -8,8 +8,9 @@
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
-#include <egl/egl.h>
+#include <EGL/egl.h>
 
+#include <cstdint>
 #include <cstring>
 
 #include "core/log.hpp"
@@ -38,7 +39,7 @@ bool AndroidAssetFileSystem::readBinary(const std::string& path, std::vector<uin
     if (asset == nullptr) {
         return false;
     }
-    const off_t length = AAsset_getLength(asset);
+    const int64_t length = static_cast<int64_t>(AAsset_getLength(asset));
     if (out != nullptr) {
         out->resize(static_cast<size_t>(length));
         if (length > 0) {

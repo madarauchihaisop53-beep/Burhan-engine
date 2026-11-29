@@ -107,6 +107,29 @@ else()
     target_sources(burhan_engine_core PRIVATE platform/android_platform.cpp)
 endif()
 
+# --- Android source compile check (host) ---------------------------------------
+# The Android-only translation units cannot be built here without the NDK, but they can be
+# type-checked against a small API shim. This catches broken includes, wrong JNI arity and
+# signature drift long before a device build. It is a compile check, not a device test.
+option(BURHAN_ANDROID_COMPILE_CHECK "Type-check Android sources on the host via an API shim" OFF)
+if(BURHAN_ANDROID_COMPILE_CHECK AND NOT ANDROID)
+    add_library(burhan_android_compile_check OBJECT
+        editor_bridge/jni_bridge.cpp
+        platform/android_platform.cpp
+    )
+    target_include_directories(burhan_android_compile_check PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_shim"
+        "${BURHAN_THIRD_PARTY}"
+        "${BURHAN_THIRD_PARTY}/glm"
+    )
+    target_compile_definitions(burhan_android_compile_check PRIVATE __ANDROID__)
+    target_link_libraries(burhan_android_compile_check PRIVATE burhan_engine_core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(burhan_android_compile_check PRIVATE -Wall -Wextra)
+    endif()
+endif()
+
 if(BURHAN_BUILD_TESTS AND NOT ANDROID)
     enable_testing()
     add_subdirectory(tests)

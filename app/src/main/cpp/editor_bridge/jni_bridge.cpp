@@ -7,6 +7,7 @@
 
 #if defined(__ANDROID__)
 
+#include <android/asset_manager_jni.h>
 #include <jni.h>
 
 #include <memory>
