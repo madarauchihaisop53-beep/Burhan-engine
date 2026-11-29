@@ -74,7 +74,6 @@ target_include_directories(burhan_engine_core PUBLIC
 target_link_libraries(burhan_engine_core PUBLIC burhan_lua)
 target_compile_definitions(burhan_engine_core PUBLIC
     GLM_ENABLE_EXPERIMENTAL
-    BURHAN_ENGINE_VERSION="0.1.0-milestone1"
     STBI_NO_STDIO
 )
 

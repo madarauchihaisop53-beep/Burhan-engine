@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BURHAN Engine</string>
+    <string name="projects_title">Projects</string>
+    <string name="new_project">New project</string>
+    <string name="project_name_hint">Project name</string>
+    <string name="open">Open</string>
+    <string name="delete">Delete</string>
+    <string name="cancel">Cancel</string>
+    <string name="create">Create</string>
+    <string name="editor_title">Editor</string>
+    <string name="tab_hierarchy">Hierarchy</string>
+    <string name="tab_inspector">Inspector</string>
+    <string name="tab_assets">Assets</string>
+    <string name="tab_ai">AI</string>
+    <string name="console_title">Console</string>
+    <string name="import_asset">Import</string>
+    <string name="save_scene">Save</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="stop">Stop</string>
+    <string name="undo">Undo</string>
+    <string name="redo">Redo</string>
+    <string name="gizmo_translate">Move</string>
+    <string name="gizmo_rotate">Rotate</string>
+    <string name="gizmo_scale">Scale</string>
+    <string name="permission_mode">AI mode</string>
+    <string name="ai_settings">AI settings</string>
+    <string name="no_selection">Nothing selected</string>
+    <string name="empty_hierarchy">Scene is empty</string>
+    <string name="empty_assets">No imported assets yet</string>
+    <string name="ai_not_configured">Add a provider and API key in AI settings.</string>
+    <string name="stop_generation">Stop</string>
+    <string name="send">Send</string>
+    <string name="ai_prompt_hint">Ask the engine to build something…</string>
+</resources>

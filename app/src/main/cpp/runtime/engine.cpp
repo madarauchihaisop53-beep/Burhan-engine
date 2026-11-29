@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "core/log.hpp"
+#include "core/version.hpp"
 #include "scene/serializer.hpp"
 
 namespace burhan {
@@ -396,7 +397,7 @@ void Engine::createStarterScene() {
 Json Engine::statsJson() const {
     Json stats;
     stats["engine"] = "Burhan Engine";
-    stats["version"] = "0.1.0-milestone1";
+    stats["version"] = kEngineVersion;
     stats["scene"] = scene_.name();
     stats["entities"] = scene_.entityCount();
     stats["materials"] = scene_.materials().size();

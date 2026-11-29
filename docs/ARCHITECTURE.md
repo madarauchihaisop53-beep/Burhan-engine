@@ -1,0 +1,87 @@
+# Architecture
+
+BURHAN Engine is a native Android application. The Kotlin layer is the editor shell; every
+rendering, physics, scripting and AI-tool decision happens in C++ behind the JNI bridge.
+
+```
+┌───────────────────────────── Kotlin / Android ─────────────────────────────┐
+│ MainActivity (project manager)                                             │
+│ EditorActivity ── Compose panels ── EditorViewModel ── EngineSurfaceView    │
+│                                         │                     │            │
+│                                    SecretStore           GLSurfaceView      │
+└─────────────────────────────────────────┼─────────────────────┼────────────┘
+                                          │ JSON strings        │ JNI
+┌─────────────────────────────────────────┼─────────────────────┼────────────┐
+│ NativeBridge ── EditorSession ── Engine │                     │            │
+│                                   ├── Renderer (GL ES 3.0, shadow pass)    │
+│                                   ├── Scene + UndoStack + Serializer       │
+│                                   ├── AssetDatabase (glTF/PNG/JPEG)        │
+│                                   ├── PhysicsWorld (character controller)  │
+│                                   ├── ScriptSystem (Lua 5.4)               │
+│                                   └── ToolRegistry (23 tools, tasks.ts)    │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Why the JSON command bridge exists
+
+The editor UI, the AI agent and future headless tooling all drive the engine through one
+documented command surface (`docs/EDITOR_COMMANDS.md`). Benefits that decided the design:
+
+- **One code path.** A button and an AI tool call end up in the same native function, so they
+  cannot diverge in behaviour, permission checks or undo semantics.
+- **Testability.** The bridge is plain C++; `tests/test_native_bridge.cpp` drives the exact
+  entry points JNI exposes, with a mock GL table. 72 host tests run without a device.
+- **Thread discipline.** GL state is thread-affine. Kotlin pushes commands onto the
+  GLSurfaceView thread and receives replies on the main thread, so no engine call can race
+  the renderer.
+
+## Rendering
+
+`rendering/gl_api.hpp` holds a `GlApi` struct of function pointers plus a single X-macro list
+of every entry point. `loadGlApi()` resolves them through EGL on device; tests install a
+recording mock. The renderer is a forward PBR pipeline:
+
+1. shadow pass into a depth map (back-face rendering, polygon offset),
+2. opaque pass with PCF shadow sampling, up to 8 point lights, frustum culling,
+3. sky gradient + grid/axes + gizmo overlay,
+4. post pass (tone mapping/exposure) rendered to a full-screen quad.
+
+Every draw is submitted through `Renderer::submit`; statistics (`drawCalls`, `triangles`,
+`culled`) drive both the editor HUD and the tests.
+
+## Scene, undo, persistence
+
+Entities are `EntityId → Entity` records with optional components (mesh, material, light,
+camera, rigid body, script). Edits are commands; `UndoStack` stores JSON snapshots, composites
+group multi-entity operations (asset import, AI multi-step builds) into one undoable step.
+`scene/main.bsn` is a versioned JSON document, loaded parents-first so hierarchies survive
+round-trips even with dangling parent links.
+
+## Physics
+
+A deterministic AABB solver: gravity integration, restitution, friction, ground contact,
+raycasts, impulses, and a swept character controller that sub-steps movement so fast bodies
+cannot tunnel through thin geometry. The interface is deliberately small so a Jolt backend can
+replace it without touching game code.
+
+## Scripting
+
+Lua 5.4 per entity. Hooks are `on_start()`, `on_update(dt)`, `on_destroy()`; the entity is
+exposed through the global `self` and a `burhan` table (transform, spawn/destroy, input,
+velocity). Script errors are captured, logged and surfaced in the editor console instead of
+crashing the process.
+
+## AI agent
+
+`ToolRegistry` is the only way the model can affect the engine. Each tool declares a JSON
+schema, a capability requirement and whether it is destructive. Permission modes are capability
+masks: `assisted` (read-only) → `autonomous_project` (files/scripts) → `autonomous_scene`
+(scene) → `autonomous_full` (both). The Kotlin `AiAgent` performs the provider loop (OpenAI-
+compatible or Gemini), executes each tool call through the bridge and feeds results back.
+Cancelling the loop is always possible, and every mutation lands on the undo stack.
+
+## Known architectural constraints
+
+- GL ES 3.0 only today; the `GlApi` indirection is the place a Vulkan/ES 3.1 backend will plug in.
+- No skeletal animation in the glTF importer yet (warnings are reported per import).
+- Projects are local to the app sandbox; export/APK packaging is a later milestone.

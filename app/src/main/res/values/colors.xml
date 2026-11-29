@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="burhan_background">#FF0B0D11</color>
+    <color name="burhan_panel">#FF151922</color>
+    <color name="burhan_panel_alt">#FF1C212C</color>
+    <color name="burhan_accent">#FF4C8DFF</color>
+    <color name="burhan_text">#FFE6EAF2</color>
+    <color name="burhan_text_dim">#FF8B93A7</color>
+    <color name="burhan_divider">#FF262C38</color>
+</resources>

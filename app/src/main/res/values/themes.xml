@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The editor is always dark: it sits next to a 3D viewport. -->
+    <style name="Theme.Burhan" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0B0D11</item>
+        <item name="android:navigationBarColor">#FF0B0D11</item>
+        <item name="android:windowBackground">#FF0B0D11</item>
+    </style>
+
+    <style name="Theme.Burhan.Editor" parent="Theme.Burhan">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>
