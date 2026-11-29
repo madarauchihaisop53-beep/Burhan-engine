@@ -196,7 +196,7 @@ private fun EditorScreen(
 
     Row(modifier = Modifier.fillMaxSize().background(BurhanBackground)) {
         // ------------------------------------------------------------ viewport
-        Column(modifier = Modifier.weight(1f).fillMaxSize()) {
+        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
             EditorToolbar(
                 state = state,
                 onExit = onExit,
@@ -262,7 +262,7 @@ private fun EditorScreen(
         Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(BurhanDivider))
 
         // -------------------------------------------------------- left dock
-        Column(modifier = Modifier.width(212.dp).fillMaxSize().background(BurhanPanel)) {
+        Column(modifier = Modifier.width(212.dp).fillMaxHeight().background(BurhanPanel)) {
             Row(modifier = Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 LeftTab.entries.forEach { tab ->
                     PanelChip(label = tab.label, selected = leftTab == tab, onClick = { leftTab = tab })
@@ -280,7 +280,7 @@ private fun EditorScreen(
         Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(BurhanDivider))
 
         // ------------------------------------------------------- right dock
-        Column(modifier = Modifier.width(286.dp).fillMaxSize().background(BurhanPanel)) {
+        Column(modifier = Modifier.width(286.dp).fillMaxHeight().background(BurhanPanel)) {
             Row(modifier = Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 RightTab.entries.forEach { tab ->
                     PanelChip(label = tab.label, selected = rightTab == tab, onClick = { rightTab = tab })

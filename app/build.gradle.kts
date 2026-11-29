@@ -4,6 +4,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Target device is a Samsung Galaxy A17 5G (arm64-v8a). Emulator support is opt-in so the
+// native build stays fast: `./gradlew assembleDebug -Pburhan.abis=arm64-v8a,x86_64`.
+val targetAbis: List<String> =
+    (project.findProperty("burhan.abis") as String?)
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+
 android {
     namespace = "com.burhan.engine"
     compileSdk = 35
@@ -20,7 +29,7 @@ android {
 
         ndk {
             // 64-bit only: the editor runs a full renderer and physics world in-process.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += targetAbis
         }
 
         externalNativeBuild {
@@ -58,8 +67,9 @@ android {
 
     buildTypes {
         debug {
+            // Same application id as release: this is a sideloaded developer build, and a
+            // distinct id would hide an installed release behind it.
             isMinifyEnabled = false
-            applicationIdSuffix = ".debug"
         }
         release {
             isMinifyEnabled = false // JNI + reflection-free code: keep it simple and debuggable for now
@@ -76,6 +86,10 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = false
+    }
+
     lint {
         abortOnError = true
         warningsAsErrors = false
@@ -89,15 +103,13 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
 
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    debugImplementation("androidx.compose.ui:ui-tooling")
+    // Host-side JVM tests (no Android framework needed for the logic under test).
+    testImplementation("junit:junit:4.13.2")
 }

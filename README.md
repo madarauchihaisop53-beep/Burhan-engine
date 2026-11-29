@@ -38,15 +38,27 @@ third_party/                 GLM, nlohmann/json, stb, Lua 5.4.7 (see LICENSES.md
 
 ## Build
 
-Requirements: JDK 17, Android SDK 35, NDK `27.0.12077973`, CMake 3.22.1.
+Requirements: **JDK 17**, Android SDK 35 (`platforms;android-35`, `build-tools;35.0.0`),
+**NDK `27.0.12077973`**, CMake `3.22.1`. Android Studio handles all of this on first sync.
 
 ```bash
-./gradlew assembleDebug
+./gradlew assembleDebug                 # → app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The Gradle wrapper JAR is not committed (no Gradle was available when the project was
-written). Android Studio generates it on first sync; from a terminal run
-`gradle wrapper --gradle-version 8.11.1` once, or use your installed `gradle assembleDebug`.
+- **Minimum Android version: 8.0 (API 26)**; `targetSdk 35`, `compileSdk 35`.
+- **ABI:** `arm64-v8a` by default (Samsung Galaxy A17 5G and every 64-bit Android device).
+  Add the emulator ABI with `-Pburhan.abis=arm64-v8a,x86_64`.
+- `gradlew` bootstraps the pinned Gradle 8.11.1 distribution if the wrapper JAR is absent
+  (the JAR is a binary that could not be generated in the authoring environment).
+- Application id: `com.burhan.engine` for both debug and release.
+
+### CI
+
+`ci/android-build.yml` is a complete GitHub Actions workflow that builds and uploads the APK.
+It could not be placed under `.github/workflows/` from the authoring session because the
+GitHub App token lacks the **Workflows** permission. Copy it there (or grant the permission) —
+see [`docs/CI.md`](docs/CI.md).
 
 Native engine tests on any Linux/macOS machine (no Android tooling needed) — the whole
 verification is one script:
@@ -68,10 +80,13 @@ not a device test — see `docs/STATUS.md`.
 
 ## Tests
 
-`scripts/verify-native.sh` builds everything and runs the 74-case native suite. CI is not
-configured yet: the GitHub App used to push this branch cannot create workflow files, so the
-workflow has to be added by a maintainer who has `workflows` permission (a ready-to-use
-`native-tests.yml` is described in `docs/STATUS.md`).
+```bash
+./scripts/verify-native.sh      # host build + 74 native tests + Android source type-check
+./scripts/verify-arm64-abi.sh   # ARM64 (device ABI) compile + link + JNI export check
+./gradlew testDebugUnitTest     # Kotlin unit tests (project store, provider config)
+```
+
+Status and the exact list of what is and is not verified: [`docs/STATUS.md`](docs/STATUS.md).
 
 ## Design principles
 

@@ -2,6 +2,10 @@
 #pragma once
 
 #include <sys/types.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 
 struct AAssetManager;
 struct AAsset;
@@ -21,3 +25,7 @@ int AAsset_read(AAsset* asset, void* buffer, size_t count);
 AAssetDir* AAssetManager_openDir(AAssetManager* manager, const char* dirname);
 const char* AAssetDir_getNextFileName(AAssetDir* assetDir);
 void AAssetDir_close(AAssetDir* assetDir);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif

@@ -1,5 +1,9 @@
 // Minimal liblog declarations for host compile checks (see README).
 #pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 
 enum {
     ANDROID_LOG_UNKNOWN = 0,
@@ -14,3 +18,7 @@ enum {
 };
 
 int __android_log_print(int priority, const char* tag, const char* format, ...);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
