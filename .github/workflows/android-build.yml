@@ -17,6 +17,10 @@ env:
   CMAKE_VERSION: "3.22.1"
   BUILD_TOOLS: "35.0.0"
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -69,8 +73,9 @@ jobs:
 
       - name: Build APK and run JVM unit tests
         run: |
+          set -o pipefail
           gradle --no-daemon --stacktrace --warning-mode all \
-            assembleDebug testDebugUnitTest
+            assembleDebug testDebugUnitTest 2>&1 | tee gradle-build.log
 
       - name: Verify APK contents
         run: |
@@ -98,6 +103,33 @@ jobs:
       - name: Wrapper bootstrap smoke test
         continue-on-error: true
         run: ./gradlew --no-daemon --version
+
+      # Build logs are not reachable from every environment, so the failure excerpt is published
+      # where it can always be read: a comment on the pull request, plus annotations.
+      - name: Publish failure diagnostics
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          LOG=gradle-build.log
+          {
+            echo "### android-build diagnostics"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo ""
+            echo '```'
+            if [ -f "$LOG" ]; then tail -n 150 "$LOG"; else echo "(no gradle log captured)"; fi
+            echo '```'
+          } > /tmp/report.md
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
+          fi
+          if [ -f "$LOG" ]; then
+            grep -E "^e: |What went wrong|Could not |FAILURE:" "$LOG" | head -n 6 | cut -c1-900 | \
+              sed 's/^/::error::/'
+          fi
+          exit 0
 
       - name: Upload test and build reports
         if: always()
