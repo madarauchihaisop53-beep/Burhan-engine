@@ -3,6 +3,10 @@ package com.burhan.engine.editor
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.burhan.engine.ai.AiAgent
+import com.burhan.engine.ai.AiAgentConfig
+import com.burhan.engine.ai.AiMessage
+import com.burhan.engine.ai.AiRole
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay

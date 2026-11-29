@@ -1,6 +1,5 @@
 package com.burhan.engine.editor
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -47,7 +46,5 @@ private val EditorTypography = Typography(
 @Composable
 fun BurhanTheme(content: @Composable () -> Unit) {
     // The editor is always dark, regardless of the system setting.
-    @Suppress("UNUSED_EXPRESSION")
-    isSystemInDarkTheme()
     MaterialTheme(colorScheme = EditorColors, typography = EditorTypography, content = content)
 }
