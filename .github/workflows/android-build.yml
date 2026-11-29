@@ -10,6 +10,8 @@ on:
   workflow_dispatch:
   push:
     branches: ["main", "arena/**"]
+    # Documentation changes do not alter the APK, so they do not trigger a rebuild.
+    paths-ignore: ["docs/**", "**.md", "LICENSE*", "LICENSES.md"]
 
 env:
   GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
@@ -86,6 +88,9 @@ jobs:
           APK=app/build/outputs/apk/debug/app-debug.apk
           if [ ! -f "$APK" ]; then echo "APK was not produced"; exit 0; fi
           ls -l "$APK"
+          echo "--- launchable activity ---"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" \
+            | grep -E "^(launchable-activity|native-code|application-label)" || true
           echo "--- badging ---"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK"
           echo "--- native libraries ---"

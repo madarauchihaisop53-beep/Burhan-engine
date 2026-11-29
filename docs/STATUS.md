@@ -11,11 +11,11 @@ this environment (see §5)._
 | APK | `app/build/outputs/apk/debug/app-debug.apk` |
 | Download | <https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk> |
 | Size | 13,296,806 bytes (12.7 MB) |
-| SHA-256 | `c1d71825f1ad32d0faa46a9661ac9079732183cefa8453e894e0bad7b1249cb0` |
+| SHA-256 | printed by the workflow for every build (the debug APK embeds build timestamps, so the bytes are not bit-reproducible) |
 | Package | `com.burhan.engine`, versionName `0.1.0`, versionCode `1` |
 | SDK | minSdk **26** (Android 8.0), targetSdk 35, compileSdk 35 |
 | Native libraries inside | `lib/arm64-v8a/libburhan_engine.so`, `libc++_shared.so`, `libandroidx.graphics.path.so` |
-| Built by | GitHub Actions run [46266744291](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/runs/46266744291), Ubuntu 24.04 runner |
+| Built by | GitHub Actions, Ubuntu 24.04 runner (see the Actions tab and the pull-request comment) |
 
 The `aapt2 dump badging` output, SHA-256 and packaged libraries are also posted as a comment on
 the pull request by the workflow, so the numbers above can be re-checked from the repository
