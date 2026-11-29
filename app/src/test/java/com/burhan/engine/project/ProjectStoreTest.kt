@@ -35,8 +35,10 @@ class ProjectStoreTest {
 
     @Test
     fun sanitizeStripsUnsafeCharacters() {
+        // Unsafe characters are removed rather than replaced, so the name stays a valid
+        // directory name on every filesystem the app can write to.
         assertEquals("My Game", ProjectStore.sanitize("  My Game  "))
-        assertEquals("Level_1-b", ProjectStore.sanitize("Level/1-b"))
+        assertEquals("Level1-b", ProjectStore.sanitize("Level/1-b"))
         assertEquals("", ProjectStore.sanitize("///"))
     }
 

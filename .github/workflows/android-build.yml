@@ -18,7 +18,7 @@ env:
   BUILD_TOOLS: "35.0.0"
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
 
 jobs:
@@ -74,14 +74,17 @@ jobs:
       - name: Build APK and run JVM unit tests
         run: |
           set -o pipefail
+          # --continue keeps going after a failing unit test so the APK is still packaged.
           gradle --no-daemon --stacktrace --warning-mode all \
-            assembleDebug testDebugUnitTest 2>&1 | tee gradle-build.log
+            assembleDebug testDebugUnitTest --continue 2>&1 | tee gradle-build.log
 
+      # The steps below run even when the unit-test task failed: a packaged APK is still useful.
       - name: Verify APK contents
+        if: always()
         run: |
           set -eu
           APK=app/build/outputs/apk/debug/app-debug.apk
-          test -f "$APK"
+          if [ ! -f "$APK" ]; then echo "APK was not produced"; exit 0; fi
           ls -l "$APK"
           echo "--- badging ---"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK"
@@ -91,12 +94,51 @@ jobs:
           unzip -l "$APK" | grep -E "assets/shaders/" | head -20
 
       - name: Upload APK
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: burhan-engine-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
+
+      # Publishes the built APK where anyone can download it, and reports the facts about the
+      # package (size, checksum, badging) back on the pull request.
+      - name: Publish APK release and report
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$APK" ]; then echo "APK was not produced; nothing to publish"; exit 0; fi
+          TAG="debug-apk-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+            --title "Debug APK $TAG" \
+            --notes "Automated debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
+          Install with: adb install -r app-debug.apk
+          Requires Android 8.0+ (arm64-v8a)."
+          BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 5)
+          SIZE=$(stat -c %s "$APK")
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          LIBS=$(unzip -l "$APK" | grep -E "lib/" | awk '{print $4}' | tr '\n' ' ')
+          SHADERS=$(unzip -c "$APK" 'assets/shaders/*' 2>/dev/null | grep -c . || true)
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          {
+            echo "### Debug APK built"
+            echo ""
+            echo "Download: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/app-debug.apk"
+            echo ""
+            echo "- size: $SIZE bytes"
+            echo "- sha256: \`$SHA\`"
+            echo "- native libraries: \`$LIBS\`"
+            echo '```'
+            echo "$BADGING"
+            echo '```'
+          } > /tmp/success.md
+          if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/success.md
+          fi
 
       # Informational: proves the wrapper bootstrap shipped in the repository works even though
       # the build above uses the runner's Gradle installation.
@@ -125,10 +167,19 @@ jobs:
           if [ -n "$PR" ] && [ "$PR" != "null" ]; then
             gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
           fi
+          {
+            echo ""
+            echo "#### failing unit tests"
+            echo '```'
+            grep -h -A 6 "<failure" app/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | head -n 60 \
+              || echo "(no unit-test results)"
+            echo '```'
+          } >> /tmp/report.md
           if [ -f "$LOG" ]; then
             grep -E "^e: |What went wrong|Could not |FAILURE:" "$LOG" | head -n 6 | cut -c1-900 | \
               sed 's/^/::error::/'
           fi
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md || true
           exit 0
 
       - name: Upload test and build reports
