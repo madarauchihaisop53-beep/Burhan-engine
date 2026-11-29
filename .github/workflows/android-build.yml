@@ -125,7 +125,13 @@ jobs:
           if [ ! -f "$APK" ]; then echo "APK was not produced; nothing to publish"; exit 0; fi
           # One rolling release keeps the download link stable across builds.
           TAG=debug-latest
+          # Facts live in the release body as well as the pull-request comment: a stage review
+          # needs the size and checksum of the exact build even when no PR is open.
+          SIZE=$(stat -c %s "$APK")
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
           NOTES="Debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
+          size: ${SIZE} bytes
+          sha256: ${SHA}
           Install with: adb install -r app-debug.apk
           Requires Android 8.0+ (arm64-v8a)."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -137,8 +143,6 @@ jobs:
               --title "Debug APK (latest build)" --notes "$NOTES"
           fi
           BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 12)
-          SIZE=$(stat -c %s "$APK")
-          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
           LIBS=$(unzip -l "$APK" | grep -E "lib/" | awk '{print $4}' | tr '\n' ' ')
           SHADERS=$(unzip -c "$APK" 'assets/shaders/*' 2>/dev/null | grep -c . || true)
           PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
