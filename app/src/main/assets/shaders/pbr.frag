@@ -1,0 +1,184 @@
+#version 300 es
+// BURHAN ENGINE - metallic/roughness PBR fragment stage.
+// Cook-Torrance GGX specular + Lambert diffuse, hemisphere ambient, one directional
+// light with PCF shadowing and up to 8 point lights. Tonemapped with ACES fit and
+// encoded to sRGB manually (the default framebuffer is not sRGB capable on ES 3.0).
+precision highp float;
+precision highp sampler2DShadow;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUv;
+in vec3 vTangent;
+
+out vec4 fragColor;
+
+uniform vec3 uCameraPos;
+uniform vec3 uBaseColorFactor;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform vec3 uEmissiveFactor;
+uniform float uOpacity;
+
+uniform sampler2D uBaseColorTex;
+uniform sampler2D uNormalTex;
+uniform sampler2D uMetalRoughTex;
+uniform sampler2D uEmissiveTex;
+uniform int uHasBaseColorTex;
+uniform int uHasNormalTex;
+uniform int uHasMetalRoughTex;
+uniform int uHasEmissiveTex;
+
+uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uLightIntensity;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundColor;
+uniform float uAmbientIntensity;
+uniform float uExposure;
+
+uniform sampler2DShadow uShadowTex;
+uniform mat4 uShadowMatrix;
+uniform int uShadowEnabled;
+uniform float uShadowTexelSize;
+
+uniform int uPointLightCount;
+uniform vec4 uPointLightPos[8];    // xyz = position, w = range
+uniform vec4 uPointLightColor[8];  // rgb = colour, a = intensity
+
+const float PI = 3.14159265359;
+
+float distributionGGX(vec3 n, vec3 h, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float nDotH = max(dot(n, h), 0.0);
+    float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+
+float geometrySchlickGGX(float nDotV, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return nDotV / (nDotV * (1.0 - k) + k);
+}
+
+float geometrySmith(vec3 n, vec3 v, vec3 l, float roughness) {
+    return geometrySchlickGGX(max(dot(n, v), 0.0), roughness) *
+           geometrySchlickGGX(max(dot(n, l), 0.0), roughness);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 acesFilm(vec3 x) {
+    // Narkowicz ACES approximation - cheap enough for mobile GPUs.
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float shadowVisibility(vec3 normal, vec3 lightDir) {
+    if (uShadowEnabled == 0) {
+        return 1.0;
+    }
+    vec4 lightSpace = uShadowMatrix * vec4(vWorldPos + normal * 0.015, 1.0);
+    vec3 proj = lightSpace.xyz / lightSpace.w;
+    proj = proj * 0.5 + 0.5;
+    if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+        return 1.0;
+    }
+    float bias = max(0.006 * (1.0 - dot(normal, lightDir)), 0.0012);
+    float sum = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec2 offset = vec2(float(x), float(y)) * uShadowTexelSize;
+            sum += texture(uShadowTex, vec3(proj.xy + offset, proj.z - bias));
+        }
+    }
+    return sum / 9.0;
+}
+
+vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float metallic, float roughness, vec3 f0) {
+    vec3 h = normalize(v + l);
+    float nDotL = max(dot(n, l), 0.0);
+    if (nDotL <= 0.0) {
+        return vec3(0.0);
+    }
+    float d = distributionGGX(n, h, roughness);
+    float g = geometrySmith(n, v, l, roughness);
+    vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
+    vec3 specular = (d * g * f) / max(4.0 * max(dot(n, v), 0.0) * nDotL, 1e-4);
+    vec3 kd = (vec3(1.0) - f) * (1.0 - metallic);
+    vec3 diffuse = kd * albedo / PI;
+    return (diffuse + specular) * radiance * nDotL;
+}
+
+void main() {
+    vec3 albedo = uBaseColorFactor;
+    if (uHasBaseColorTex == 1) {
+        albedo *= texture(uBaseColorTex, vUv).rgb;
+    }
+
+    float metallic = uMetallic;
+    float roughness = uRoughness;
+    if (uHasMetalRoughTex == 1) {
+        vec4 mr = texture(uMetalRoughTex, vUv);
+        roughness *= mr.g;
+        metallic *= mr.b;
+    }
+    roughness = clamp(roughness, 0.045, 1.0);
+    metallic = clamp(metallic, 0.0, 1.0);
+
+    vec3 n = normalize(vNormal);
+    if (uHasNormalTex == 1) {
+        vec3 tangentNormal = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;
+        vec3 t = normalize(vTangent - n * dot(n, vTangent));
+        vec3 b = cross(n, t);
+        n = normalize(mat3(t, b, n) * tangentNormal);
+    }
+
+    vec3 v = normalize(uCameraPos - vWorldPos);
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    vec3 outgoing = vec3(0.0);
+
+    // Directional light
+    vec3 l = normalize(-uLightDir);
+    float visibility = shadowVisibility(n, l);
+    outgoing += shade(n, v, l, uLightColor * uLightIntensity * visibility, albedo, metallic, roughness, f0);
+
+    // Point lights
+    for (int i = 0; i < 8; ++i) {
+        if (i >= uPointLightCount) {
+            break;
+        }
+        vec4 lightPos = uPointLightPos[i];
+        vec3 toLight = lightPos.xyz - vWorldPos;
+        float dist = length(toLight);
+        if (dist > lightPos.w) {
+            continue;
+        }
+        vec3 plDir = toLight / max(dist, 1e-4);
+        // Smooth windowed inverse-square falloff: keeps light radius predictable.
+        float window = clamp(1.0 - pow(dist / max(lightPos.w, 0.001), 4.0), 0.0, 1.0);
+        float attenuation = window * window / (1.0 + dist * dist);
+        vec3 radiance = uPointLightColor[i].rgb * uPointLightColor[i].a * attenuation;
+        outgoing += shade(n, v, plDir, radiance, albedo, metallic, roughness, f0);
+    }
+
+    // Hemispherical ambient approximation of image based lighting
+    vec3 ambient = mix(uGroundColor, uSkyColor, 0.5 + 0.5 * n.y) * albedo * uAmbientIntensity;
+    vec3 emissive = uEmissiveFactor;
+    if (uHasEmissiveTex == 1) {
+        emissive *= texture(uEmissiveTex, vUv).rgb;
+    }
+
+    vec3 color = ambient + outgoing + emissive;
+    color *= uExposure;
+    color = acesFilm(color);
+    color = pow(color, vec3(1.0 / 2.2));
+    fragColor = vec4(color, uOpacity);
+}

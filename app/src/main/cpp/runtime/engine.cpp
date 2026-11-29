@@ -1,0 +1,453 @@
+#include "runtime/engine.hpp"
+
+#include <algorithm>
+
+#include "core/log.hpp"
+#include "scene/serializer.hpp"
+
+namespace burhan {
+namespace {
+constexpr const char* kTag = "Engine";
+}
+
+Engine::Engine() : tools_(createDefaultToolRegistry()) {}
+
+Engine::~Engine() { shutdown(); }
+
+Status Engine::initialize(const EngineConfig& config) {
+    config_ = config;
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("engine requires a writable project filesystem");
+    }
+    assets_.setFileSystem(config_.projectFiles);
+    scripts_.setFileSystem(config_.projectFiles);
+    scripts_.setPhysics(&physics_);
+    std::string luaError;
+    if (!scripts_.initialize(&luaError)) {
+        BURHAN_ERROR(kTag, "scripting unavailable: " << luaError);
+    }
+    assets_.setFileSystem(config_.projectFiles);
+    config_.projectFiles->createDirectories(config_.scriptsDirectory);
+
+    // Register built-in meshes so scene tools can reference them by name.
+    for (const char* name : {"cube", "sphere", "plane", "cylinder"}) {
+        assets_.registerBuiltinMesh(name);
+    }
+
+    // Restore the project asset index when present.
+    const Status indexStatus = assets_.loadIndex(config_.assetIndexPath);
+    if (!indexStatus) {
+        BURHAN_DEBUG(kTag, "no asset index yet (" << indexStatus.error << ")");
+    }
+
+    if (!config_.projectFiles->exists(config_.defaultScenePath)) {
+        createStarterScene();
+        const Status saved = saveScene();
+        if (!saved) {
+            BURHAN_WARN(kTag, "could not write starter scene: " << saved.error);
+        }
+        saveAssetIndex();
+    } else {
+        const Status loaded = loadScene();
+        if (!loaded) {
+            BURHAN_WARN(kTag, ": falling back to starter scene (" << loaded.error << ")");
+            scene_.clear();
+            createStarterScene();
+        }
+    }
+    initialized_ = true;
+    BURHAN_INFO(kTag, "engine initialised with " << scene_.entityCount() << " entities");
+    return Status::success();
+}
+
+Status Engine::initializeGraphics(const GlApi& gl) {
+    if (!initialized_) {
+        return Status::failure("engine not initialized");
+    }
+    glApi_ = gl;
+    ShaderSourceProvider provider;
+    FileSystem* assetFiles = config_.assetFiles;
+    const std::string shaderDir = config_.shaderDirectory;
+    provider.load = [assetFiles, shaderDir](const std::string& name, std::string* out) {
+        if (assetFiles == nullptr) {
+            return false;
+        }
+        return assetFiles->readText(FileSystem::join(shaderDir, name), out);
+    };
+    std::string error;
+    if (!renderer_.initialize(gl, provider, &error)) {
+        BURHAN_ERROR(kTag, "renderer initialisation failed: " << error);
+        return Status::failure(error);
+    }
+    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(glApi_, id, nullptr); });
+    renderer_.setViewport(camera_.viewportWidth(), camera_.viewportHeight());
+    syncRenderSettings();
+    graphicsReady_ = true;
+    return Status::success();
+}
+
+void Engine::shutdownGraphics() {
+    if (graphicsReady_) {
+        assets_.releaseGpuResources(glApi_);
+        renderer_.shutdown();
+        graphicsReady_ = false;
+    }
+}
+
+void Engine::shutdown() {
+    shutdownGraphics();
+    scripts_.shutdown();
+    physics_.clear();
+    initialized_ = false;
+}
+
+void Engine::resizeViewport(int width, int height) {
+    camera_.setViewport(width, height);
+    renderer_.setViewport(width, height);
+    renderCamera_.setViewport(width, height);
+}
+
+void Engine::syncRenderSettings() {
+    const SceneEnvironment& env = scene_.environment();
+    RenderSettings settings = renderer_.settings();
+    settings.skyTop = env.skyTop;
+    settings.skyHorizon = env.skyHorizon;
+    settings.groundAlbedo = env.groundColor;
+    settings.ambientIntensity = env.ambientIntensity;
+    settings.exposure = env.exposure;
+    settings.shadowsEnabled = env.shadowsEnabled;
+    if (settings.shadowMapSize != env.shadowMapSize) {
+        settings.shadowMapSize = env.shadowMapSize;
+    }
+    renderer_.setSettings(settings);
+}
+
+Status Engine::play() {
+    if (!initialized_) {
+        return Status::failure("engine not initialized");
+    }
+    playing_ = true;
+    paused_ = false;
+    playTime_ = 0.0;
+    scripts_.clearErrors();
+    scripts_.resetInstances(scene_);
+    physics_.syncFromScene(scene_);
+    applyPoseFromSceneCamera();
+    BURHAN_INFO(kTag, "play mode started");
+    return Status::success();
+}
+
+void Engine::pause(bool paused) {
+    paused_ = paused;
+    BURHAN_INFO(kTag, std::string(paused ? "paused" : "resumed"));
+}
+
+void Engine::stop() {
+    if (!playing_) {
+        return;
+    }
+    playing_ = false;
+    paused_ = false;
+    scripts_.resetInstances(scene_);
+    physics_.clear();
+    camera_.clearPoseOverride();
+    BURHAN_INFO(kTag, "play mode stopped");
+}
+
+void Engine::applyPoseFromSceneCamera() {
+    const EntityId cameraEntity = scene_.primaryCamera();
+    if (cameraEntity == kInvalidEntity) {
+        BURHAN_WARN(kTag, "play mode: scene has no camera, using editor camera");
+        camera_.clearPoseOverride();
+        return;
+    }
+    const Entity* entity = scene_.find(cameraEntity);
+    const glm::mat4 world = scene_.worldMatrix(cameraEntity);
+    glm::vec3 position(world[3]);
+    glm::quat rotation = glm::quat_cast(glm::mat3(world));
+    float fov = 60.0f;
+    float nearZ = 0.05f;
+    float farZ = 500.0f;
+    if (entity != nullptr && entity->camera.has_value()) {
+        fov = entity->camera->fovYDegrees;
+        nearZ = entity->camera->nearZ;
+        farZ = entity->camera->farZ;
+    }
+    camera_.setPoseOverride(position, rotation, fov, nearZ, farZ);
+}
+
+void Engine::update(double deltaSeconds) {
+    timer_.tick();
+    if (playing_ && !paused_) {
+        playTime_ += deltaSeconds;
+        physics_.step(scene_, deltaSeconds);
+        scripts_.update(scene_, deltaSeconds);
+        applyPoseFromSceneCamera();
+    }
+}
+
+void Engine::updateRenderCamera() {
+    renderCamera_ = camera_;
+    if (!playing_) {
+        renderCamera_.clearPoseOverride();
+    }
+}
+
+RenderStats Engine::renderFrame() {
+    if (!graphicsReady_) {
+        return RenderStats{};
+    }
+    syncRenderSettings();
+    updateRenderCamera();
+    renderer_.beginFrame();
+
+    scene_.selected();
+    const EntityId selected = scene_.selected();
+    AABB selectionBounds;
+
+    for (EntityId id : scene_.allEntities()) {
+        const Entity* entity = scene_.find(id);
+        if (entity == nullptr || !entity->enabled || !entity->hasMesh() || !entity->mesh->visible) {
+            continue;
+        }
+        const GpuMesh* mesh = nullptr;
+        if (assets_.isBuiltinMesh(entity->mesh->meshAsset)) {
+            const std::string name = assets_.builtinMeshName(entity->mesh->meshAsset);
+            if (name == "sphere") {
+                mesh = &renderer_.sphereMesh();
+            } else if (name == "plane") {
+                mesh = &renderer_.planeMesh();
+            } else if (name == "cylinder") {
+                mesh = &renderer_.cylinderMesh();
+            } else {
+                mesh = &renderer_.cubeMesh();
+            }
+        } else {
+            mesh = assets_.mesh(glApi_, entity->mesh->meshAsset, nullptr);
+        }
+        if (mesh == nullptr) {
+            continue;
+        }
+        DrawItem item;
+        item.entity = id;
+        item.mesh = mesh;
+        item.model = scene_.worldMatrix(id);
+        item.material = scene_.material(entity->mesh->materialAsset);
+        renderer_.submit(item);
+        if (id == selected) {
+            const AABB local = mesh->bounds();
+            selectionBounds = transformAABB(local, item.model);
+        }
+    }
+
+    renderer_.setSelectionBounds(selectionBounds);
+
+    DirectionalLight sun = scene_.environment().sun;
+    std::vector<PointLight> pointLights;
+    for (EntityId id : scene_.lightEntities()) {
+        const Entity* entity = scene_.find(id);
+        if (entity == nullptr || !entity->hasLight()) {
+            continue;
+        }
+        if (entity->light->type == LightType::Directional) {
+            const glm::mat4 world = scene_.worldMatrix(id);
+            const glm::quat rotation = glm::quat_cast(glm::mat3(world));
+            sun.direction = glm::normalize(rotation * glm::vec3(0.0f, 0.0f, -1.0f));
+            sun.color = entity->light->color;
+            sun.intensity = entity->light->intensity;
+            sun.castShadow = entity->light->castShadow;
+            continue;
+        }
+        PointLight light;
+        light.position = scene_.worldPosition(id);
+        light.color = entity->light->color;
+        light.range = entity->light->range;
+        light.intensity = entity->light->intensity;
+        const size_t maxLights = static_cast<size_t>(renderer_.settings().maxPointLights);
+        if (pointLights.size() < maxLights) {
+            pointLights.push_back(light);
+        }
+    }
+
+    lastStats_ = renderer_.render(renderCamera_, sun, pointLights);
+    return lastStats_;
+}
+
+Status Engine::saveScene() {
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("no project filesystem");
+    }
+    const Status status = SceneSerializer::save(scene_, *config_.projectFiles, config_.defaultScenePath);
+    if (status) {
+        BURHAN_INFO(kTag, "scene saved to " << config_.defaultScenePath);
+    }
+    return status;
+}
+
+Status Engine::loadScene() {
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("no project filesystem");
+    }
+    Scene loaded(scene_.name());
+    const Status status = SceneSerializer::load(&loaded, *config_.projectFiles, config_.defaultScenePath);
+    if (!status) {
+        return status;
+    }
+    scene_ = std::move(loaded);
+    undoStack_.clear();
+    syncRenderSettings();
+    BURHAN_INFO(kTag, "scene loaded: " << scene_.entityCount() << " entities");
+    return Status::success();
+}
+
+Status Engine::saveDefaultSceneIfMissing() {
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("no project filesystem");
+    }
+    if (config_.projectFiles->exists(config_.defaultScenePath)) {
+        return Status::success();
+    }
+    createStarterScene();
+    return saveScene();
+}
+
+Status Engine::saveAssetIndex() {
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("no project filesystem");
+    }
+    return assets_.saveIndex(config_.assetIndexPath);
+}
+
+void Engine::createStarterScene() {
+    scene_.clear();
+    scene_.setName("Starter Scene");
+    SceneEnvironment env;
+    env.sun.intensity = 3.0f;
+    env.sun.castShadow = true;
+    scene_.setEnvironment(env);
+
+    // Ground
+    {
+        const EntityId ground = scene_.createEntity("Ground");
+        Entity* entity = scene_.find(ground);
+        MeshRendererComponent renderer;
+        renderer.meshAsset = assets_.registerBuiltinMesh("plane");
+        PbrMaterial material;
+        material.name = "Ground";
+        material.baseColor = glm::vec3(0.28f, 0.30f, 0.32f);
+        material.roughness = 0.85f;
+        renderer.materialAsset = scene_.createMaterial(material.name, material);
+        entity->mesh = renderer;
+        entity->transform.scale = glm::vec3(1.5f, 1.0f, 1.5f);
+        RigidBodyComponent body;
+        body.bodyType = BodyType::StaticBody;
+        body.halfExtents = glm::vec3(15.0f, 0.05f, 15.0f);
+        entity->rigidBody = body;
+        entity->transform.position.y = -0.05f;
+    }
+    // A few starter cubes
+    for (int i = 0; i < 3; ++i) {
+        const EntityId cube = scene_.createEntity("Cube " + std::to_string(i + 1));
+        Entity* entity = scene_.find(cube);
+        MeshRendererComponent renderer;
+        renderer.meshAsset = assets_.registerBuiltinMesh("cube");
+        PbrMaterial material;
+        material.name = "Cube Material " + std::to_string(i + 1);
+        material.baseColor = glm::vec3(0.75f, 0.36f + 0.15f * static_cast<float>(i), 0.22f);
+        material.metallic = 0.15f;
+        material.roughness = 0.35f;
+        renderer.materialAsset = scene_.createMaterial(material.name, material);
+        entity->mesh = renderer;
+        entity->transform.position = glm::vec3(-2.5f + 2.5f * static_cast<float>(i), 0.5f, 0.0f);
+        RigidBodyComponent body;
+        body.bodyType = BodyType::DynamicBody;
+        body.mass = 4.0f;
+        body.halfExtents = glm::vec3(0.5f);
+        entity->rigidBody = body;
+    }
+    // Sun light entity (drives the environment's directional light)
+    {
+        const EntityId sun = scene_.createEntity("Sun");
+        Entity* entity = scene_.find(sun);
+        LightComponent light;
+        light.type = LightType::Directional;
+        light.intensity = 3.0f;
+        light.castShadow = true;
+        entity->light = light;
+        entity->transform.setEulerDegrees(glm::vec3(50.0f, 35.0f, 0.0f));
+        scene_.environment().sun.direction = glm::normalize(entity->transform.rotation * glm::vec3(0.0f, 0.0f, -1.0f));
+    }
+    // Main camera
+    {
+        const EntityId cameraId = scene_.createEntity("Main Camera");
+        Entity* entity = scene_.find(cameraId);
+        CameraComponent camera;
+        camera.primary = true;
+        entity->camera = camera;
+        entity->transform.position = glm::vec3(0.0f, 2.2f, 7.0f);
+        entity->transform.setEulerDegrees(glm::vec3(-12.0f, 0.0f, 0.0f));
+    }
+    camera_.setOrbit(glm::vec3(0.0f, 0.8f, 0.0f), 9.0f, 30.0f, 22.0f);
+    undoStack_.clear();
+    scene_.bumpRevision();
+    BURHAN_INFO(kTag, "starter scene created");
+}
+
+Json Engine::statsJson() const {
+    Json stats;
+    stats["engine"] = "Burhan Engine";
+    stats["version"] = "0.1.0-milestone1";
+    stats["scene"] = scene_.name();
+    stats["entities"] = scene_.entityCount();
+    stats["materials"] = scene_.materials().size();
+    stats["assets"] = assets_.count();
+    stats["undoDepth"] = undoStack_.undoDepth();
+    stats["redoDepth"] = undoStack_.redoDepth();
+    stats["playing"] = playing_;
+    stats["paused"] = paused_;
+    stats["scriptErrors"] = scripts_.errors().size();
+    stats["physics"] = physics_.statsJson();
+    stats["drawCalls"] = lastStats_.drawCalls;
+    stats["triangles"] = lastStats_.triangles;
+    stats["culled"] = lastStats_.culled;
+    stats["shadowPass"] = lastStats_.shadowPass;
+    stats["cpuMs"] = lastStats_.cpuMilliseconds;
+    stats["fps"] = timer_.fps();
+    stats["graphicsReady"] = graphicsReady_;
+    stats["gpuMeshes"] = assets_.gpuMeshCount();
+    stats["gpuTextures"] = assets_.gpuTextureCount();
+    stats["cpuAssetBytes"] = assets_.cpuMemoryBytes();
+    if (graphicsReady_) {
+        stats["gpu"] = Json{{"vendor", renderer_.deviceInfo().vendor},
+                            {"renderer", renderer_.deviceInfo().renderer},
+                            {"version", renderer_.deviceInfo().version},
+                            {"maxTextureSize", renderer_.deviceInfo().maxTextureSize}};
+    }
+    return stats;
+}
+
+Json Engine::assetSummaryJson() const {
+    Json assets = Json::array();
+    for (const auto& record : assets_.records()) {
+        assets.push_back(Json{{"id", idToHex(record.id)},
+                              {"type", assetTypeName(record.type)},
+                              {"path", record.relativePath},
+                              {"name", record.name},
+                              {"size", record.byteSize},
+                              {"missing", record.missing}});
+    }
+    return Json{{"count", assets.size()}, {"assets", assets}};
+}
+
+ToolContext Engine::makeToolContext(AiPermissionMode mode) {
+    ToolContext context;
+    context.scene = &scene_;
+    context.undo = &undoStack_;
+    context.assets = &assets_;
+    context.projectFiles = config_.projectFiles;
+    context.mode = mode;
+    context.selected = scene_.selected();
+    return context;
+}
+
+}  // namespace burhan

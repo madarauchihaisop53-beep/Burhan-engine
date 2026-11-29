@@ -1,0 +1,494 @@
+#include "rendering/renderer.hpp"
+
+#include <algorithm>
+#include <vector>
+
+#include "core/log.hpp"
+#include "core/time.hpp"
+#include "rendering/procedural.hpp"
+
+namespace burhan {
+namespace {
+
+constexpr const char* kTag = "Renderer";
+
+glm::mat4 axisRotation(int axis) {
+    switch (axis) {
+        case kGizmoAxisY:
+            return glm::rotate(glm::mat4(1.0f), -kPi * 0.5f, glm::vec3(0.0f, 0.0f, 1.0f));
+        case kGizmoAxisZ:
+            return glm::rotate(glm::mat4(1.0f), kPi * 0.5f, glm::vec3(0.0f, 1.0f, 0.0f));
+        default:
+            return glm::mat4(1.0f);
+    }
+}
+
+glm::vec4 axisColor(int axis) {
+    switch (axis) {
+        case kGizmoAxisX: return glm::vec4(0.93f, 0.26f, 0.31f, 1.0f);
+        case kGizmoAxisY: return glm::vec4(0.35f, 0.85f, 0.36f, 1.0f);
+        case kGizmoAxisZ: return glm::vec4(0.30f, 0.55f, 0.98f, 1.0f);
+        default: return glm::vec4(0.85f, 0.85f, 0.85f, 1.0f);
+    }
+}
+
+bool loadShaderSource(const ShaderSourceProvider& provider, const char* name, std::string* out) {
+    if (!provider.load) {
+        return false;
+    }
+    return provider.load(name, out);
+}
+
+}  // namespace
+
+void Renderer::setViewport(int width, int height) {
+    viewportWidth_ = std::max(1, width);
+    viewportHeight_ = std::max(1, height);
+    // Apply immediately when the context already exists so a live window resize does
+    // not wait for the next frame (the editor resizes while playing).
+    if (ready_ && gl_ != nullptr) {
+        gl_->Viewport(0, 0, viewportWidth_, viewportHeight_);
+    }
+}
+
+bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error) {
+    if (!gl.complete()) {
+        int missingCount = 0;
+        const char* firstMissing = nullptr;
+        gl.missing(&missingCount, &firstMissing);
+        if (error != nullptr) {
+            *error = "OpenGL ES entry points missing (" + std::to_string(missingCount) + ", first: " +
+                     (firstMissing ? firstMissing : "?") + ")";
+        }
+        return false;
+    }
+    gl_ = &gl;
+    shaderProvider_ = provider;
+    deviceInfo_ = queryGlDeviceInfo(gl);
+    BURHAN_INFO(kTag, "GL " << deviceInfo_.version << " / " << deviceInfo_.renderer << " (max texture "
+                            << deviceInfo_.maxTextureSize << ")");
+
+    auto buildShader = [&](Shader& shader, const char* vs, const char* fs, std::string* err) {
+        std::string vsSource;
+        std::string fsSource;
+        if (!loadShaderSource(provider, vs, &vsSource)) {
+            *err = std::string("shader source not found: ") + vs;
+            return false;
+        }
+        if (!loadShaderSource(provider, fs, &fsSource)) {
+            *err = std::string("shader source not found: ") + fs;
+            return false;
+        }
+        std::string shaderError;
+        if (!shader.build(gl, vsSource, fsSource, &shaderError)) {
+            *err = std::string(vs) + "/" + fs + ": " + shaderError;
+            return false;
+        }
+        return true;
+    };
+
+    std::string shaderError;
+    if (!buildShader(pbrShader_, "pbr.vert", "pbr.frag", &shaderError) ||
+        !buildShader(shadowShader_, "shadow.vert", "shadow.frag", &shaderError) ||
+        !buildShader(unlitShader_, "unlit.vert", "unlit.frag", &shaderError) ||
+        !buildShader(skyShader_, "sky.vert", "sky.frag", &shaderError)) {
+        if (error != nullptr) {
+            *error = shaderError;
+        }
+        BURHAN_ERROR(kTag, shaderError);
+        return false;
+    }
+
+    struct MeshBuild {
+        GpuMesh* target;
+        MeshData data;
+        const char* name;
+    };
+    std::vector<MeshBuild> meshes;
+    meshes.push_back({&cubeMesh_, procedural::cube(1.0f), "cube"});
+    meshes.push_back({&sphereMesh_, procedural::uvSphere(0.5f, 32, 20), "sphere"});
+    meshes.push_back({&planeMesh_, procedural::plane(20.0f, 4), "plane"});
+    meshes.push_back({&cylinderMesh_, procedural::cylinder(0.5f, 1.0f, 32), "cylinder"});
+    meshes.push_back({&gridMesh_, procedural::gridLines(20, 0.5f), "grid"});
+    meshes.push_back({&arrowMesh_, procedural::gizmoArrowMesh(1.0f), "gizmo-arrow"});
+    meshes.push_back({&ringMesh_, procedural::gizmoRotateRingMesh(1.0f, 64), "gizmo-ring"});
+    meshes.push_back({&scaleHandleMesh_, procedural::gizmoScaleHandleMesh(1.0f), "gizmo-scale"});
+    meshes.push_back({&selectionBoxMesh_, procedural::boxWireLines(1.0f), "selection-box"});
+    meshes.push_back({&fullscreenMesh_, procedural::fullscreenTriangle(), "fullscreen"});
+
+    MeshData unitLine;
+    unitLine.topology = PrimitiveTopology::Lines;
+    unitLine.vertices.push_back(Vertex{{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}});
+    unitLine.vertices.push_back(Vertex{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}});
+    unitLine.indices = {0, 1};
+    unitLine.computeBounds();
+    meshes.push_back({&axesMesh_, unitLine, "axis-line"});
+
+    for (auto& entry : meshes) {
+        std::string meshError;
+        if (!entry.target->upload(gl, entry.data, &meshError)) {
+            if (error != nullptr) {
+                *error = std::string("built-in mesh ") + entry.name + ": " + meshError;
+            }
+            BURHAN_ERROR(kTag, "built-in mesh " << entry.name << " failed: " << meshError);
+            return false;
+        }
+    }
+
+    if (!whiteTexture_.createSolid(gl, 1.0f, 1.0f, 1.0f, 1.0f) ||
+        !flatNormalTexture_.createSolid(gl, 0.5f, 1.0f, 0.5f, 1.0f) ||
+        !defaultMetalRoughTexture_.createSolid(gl, 0.0f, 1.0f, 0.0f, 1.0f)) {
+        if (error != nullptr) {
+            *error = "fallback texture creation failed";
+        }
+        return false;
+    }
+
+    if (settings_.shadowsEnabled) {
+        std::string shadowError;
+        if (!shadowMap_.create(gl, settings_.shadowMapSize, &shadowError)) {
+            // Shadows are an enhancement: the viewport must still render without them.
+            BURHAN_WARN(kTag, "shadow map unavailable: " << shadowError);
+            settings_.shadowsEnabled = false;
+        }
+    }
+
+    ready_ = true;
+    BURHAN_INFO(kTag, "renderer ready");
+    return true;
+}
+
+void Renderer::shutdown() {
+    if (gl_ == nullptr) {
+        return;
+    }
+    const GlApi& gl = *gl_;
+    pbrShader_.destroy(gl);
+    shadowShader_.destroy(gl);
+    unlitShader_.destroy(gl);
+    skyShader_.destroy(gl);
+    cubeMesh_.destroy(gl);
+    sphereMesh_.destroy(gl);
+    planeMesh_.destroy(gl);
+    cylinderMesh_.destroy(gl);
+    gridMesh_.destroy(gl);
+    axesMesh_.destroy(gl);
+    arrowMesh_.destroy(gl);
+    ringMesh_.destroy(gl);
+    scaleHandleMesh_.destroy(gl);
+    selectionBoxMesh_.destroy(gl);
+    fullscreenMesh_.destroy(gl);
+    whiteTexture_.destroy(gl);
+    flatNormalTexture_.destroy(gl);
+    defaultMetalRoughTexture_.destroy(gl);
+    shadowMap_.destroy(gl);
+    drawList_.clear();
+    ready_ = false;
+    gl_ = nullptr;
+}
+
+void Renderer::beginFrame() { drawList_.clear(); }
+
+void Renderer::submit(const DrawItem& item) {
+    if (item.mesh != nullptr && item.mesh->valid()) {
+        drawList_.push_back(item);
+    }
+}
+
+void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
+    const GlApi& gl = *gl_;
+    const GpuTexture* baseColor = textureLookup_ ? textureLookup_(material.baseColorTexture) : nullptr;
+    const GpuTexture* normal = textureLookup_ ? textureLookup_(material.normalTexture) : nullptr;
+    const GpuTexture* metalRough = textureLookup_ ? textureLookup_(material.metallicRoughnessTexture) : nullptr;
+    const GpuTexture* emissive = textureLookup_ ? textureLookup_(material.emissiveTexture) : nullptr;
+
+    pbrShader_.setVec3(gl, "uBaseColorFactor", material.baseColor);
+    pbrShader_.setFloat(gl, "uMetallic", material.metallic);
+    pbrShader_.setFloat(gl, "uRoughness", material.roughness);
+    pbrShader_.setVec3(gl, "uEmissiveFactor", material.emissive * material.emissiveStrength);
+    pbrShader_.setFloat(gl, "uOpacity", material.opacity);
+
+    pbrShader_.setInt(gl, "uHasBaseColorTex", baseColor ? 1 : 0);
+    pbrShader_.setInt(gl, "uHasNormalTex", normal ? 1 : 0);
+    pbrShader_.setInt(gl, "uHasMetalRoughTex", metalRough ? 1 : 0);
+    pbrShader_.setInt(gl, "uHasEmissiveTex", emissive ? 1 : 0);
+
+    (baseColor ? *baseColor : whiteTexture_).bind(gl, 0);
+    (normal ? *normal : flatNormalTexture_).bind(gl, 1);
+    (metalRough ? *metalRough : defaultMetalRoughTexture_).bind(gl, 2);
+    (emissive ? *emissive : whiteTexture_).bind(gl, 3);
+}
+
+void Renderer::drawSkyPass(const Camera& camera) {
+    const GlApi& gl = *gl_;
+    gl.Disable(gl::kDepthTest);
+    gl.DepthMask(0);
+    gl.Disable(gl::kCullFace);
+    skyShader_.bind(gl);
+    const glm::mat4 invViewProj = glm::inverse(camera.viewProjectionMatrix());
+    skyShader_.setMat4(gl, "uInvViewProj", invViewProj);
+    skyShader_.setVec3(gl, "uCameraPos", camera.position());
+    skyShader_.setVec3(gl, "uSkyTop", settings_.skyTop);
+    skyShader_.setVec3(gl, "uSkyHorizon", settings_.skyHorizon);
+    skyShader_.setVec3(gl, "uGroundColor", settings_.groundAlbedo);
+    skyShader_.setFloat(gl, "uExposure", settings_.exposure);
+    fullscreenMesh_.draw(gl);
+    gl.DepthMask(1);
+    gl.Enable(gl::kDepthTest);
+}
+
+void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix) {
+    (void)camera;
+    (void)sun;
+    const GlApi& gl = *gl_;
+    shadowMap_.beginPass(gl);
+    gl.Clear(gl::kDepthBufferBit);
+    gl.Enable(gl::kDepthTest);
+    gl.DepthMask(1);
+    gl.DepthFunc(gl::kLess);
+    gl.Disable(gl::kBlend);
+    // Render back faces into the depth map to reduce peter-panning on thin geometry.
+    gl.Enable(gl::kCullFace);
+    gl.CullFace(gl::kFront);
+    gl.Enable(gl::kPolygonOffsetFill);
+    gl.PolygonOffset(1.5f, 3.0f);
+
+    shadowShader_.bind(gl);
+    shadowShader_.setMat4(gl, "uLightViewProj", lightMatrix);
+    for (const auto& item : drawList_) {
+        shadowShader_.setMat4(gl, "uModel", item.model);
+        item.mesh->draw(gl);
+    }
+
+    gl.Disable(gl::kPolygonOffsetFill);
+    gl.CullFace(gl::kBack);
+    shadowMap_.endPass(gl);
+    gl.Viewport(0, 0, viewportWidth_, viewportHeight_);
+}
+
+void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
+                              const std::vector<PointLight>& lights, const glm::mat4& lightMatrix,
+                              RenderStats* stats) {
+    const GlApi& gl = *gl_;
+    gl.Enable(gl::kDepthTest);
+    gl.DepthFunc(gl::kLequal);
+    gl.DepthMask(1);
+    gl.Enable(gl::kCullFace);
+    gl.CullFace(gl::kBack);
+    gl.Disable(gl::kBlend);
+
+    pbrShader_.bind(gl);
+    pbrShader_.setMat4(gl, "uViewProj", camera.viewProjectionMatrix());
+    pbrShader_.setVec3(gl, "uCameraPos", camera.position());
+    pbrShader_.setVec3(gl, "uLightDir", glm::normalize(sun.direction));
+    pbrShader_.setVec3(gl, "uLightColor", sun.color);
+    pbrShader_.setFloat(gl, "uLightIntensity", sun.intensity);
+    pbrShader_.setVec3(gl, "uSkyColor", settings_.skyTop);
+    pbrShader_.setVec3(gl, "uGroundColor", settings_.groundAlbedo);
+    pbrShader_.setFloat(gl, "uAmbientIntensity", settings_.ambientIntensity);
+    pbrShader_.setFloat(gl, "uExposure", settings_.exposure);
+    pbrShader_.setMat4(gl, "uShadowMatrix", lightMatrix);
+    pbrShader_.setInt(gl, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
+    // PCF taps are spaced by one shadow map texel.
+    pbrShader_.setFloat(gl, "uShadowTexelSize", 1.0f / static_cast<float>(std::max(1, shadowMap_.size())));
+
+    const int maxLights = std::min<int>(settings_.maxPointLights, 8);
+    const int lightCount = std::min<int>(static_cast<int>(lights.size()), maxLights);
+    stats->pointLights = lightCount;
+    glm::vec4 positions[8];
+    glm::vec4 colors[8];
+    for (int i = 0; i < lightCount; ++i) {
+        positions[i] = glm::vec4(lights[i].position, lights[i].range);
+        colors[i] = glm::vec4(lights[i].color, lights[i].intensity);
+    }
+    for (int i = lightCount; i < maxLights; ++i) {
+        positions[i] = glm::vec4(0.0f);
+        colors[i] = glm::vec4(0.0f);
+    }
+    pbrShader_.setInt(gl, "uPointLightCount", lightCount);
+    if (lightCount > 0) {
+        pbrShader_.setVec4Array(gl, "uPointLightPos[0]", positions, lightCount);
+        pbrShader_.setVec4Array(gl, "uPointLightColor[0]", colors, lightCount);
+    }
+    pbrShader_.setInt(gl, "uBaseColorTex", 0);
+    pbrShader_.setInt(gl, "uNormalTex", 1);
+    pbrShader_.setInt(gl, "uMetalRoughTex", 2);
+    pbrShader_.setInt(gl, "uEmissiveTex", 3);
+    pbrShader_.setInt(gl, "uShadowTex", 4);
+
+    if (settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid()) {
+        gl.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + 4));
+        gl.BindTexture(gl::kTexture2D, shadowMap_.depthTexture());
+    }
+
+    const Frustum frustum = camera.frustum();
+    for (const auto& item : drawList_) {
+        if (settings_.frustumCulling) {
+            const AABB worldBounds = transformAABB(item.mesh->bounds(), item.model);
+            if (!frustum.containsAABB(worldBounds)) {
+                ++stats->culled;
+                continue;
+            }
+        }
+        pbrShader_.setMat4(gl, "uModel", item.model);
+        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
+        pbrShader_.setMat3(gl, "uNormalMatrix", normalMatrix);
+        static const PbrMaterial kDefaultMaterial;
+        configureMaterialUniforms(item.material != nullptr ? *item.material : kDefaultMaterial);
+        item.mesh->draw(gl);
+        ++stats->drawn;
+        ++stats->drawCalls;
+        stats->triangles += static_cast<int>(item.mesh->triangleCount());
+    }
+}
+
+void Renderer::drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color) {
+    const GlApi& gl = *gl_;
+    unlitShader_.setVec4(gl, "uColor", color);
+    unlitShader_.setMat4(gl, "uModel", model);
+    mesh.draw(gl);
+}
+
+void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
+    const GlApi& gl = *gl_;
+    if (!settings_.drawGrid && !settings_.drawAxes) {
+        return;
+    }
+    gl.Enable(gl::kDepthTest);
+    gl.DepthMask(1);
+    gl.Disable(gl::kCullFace);
+    gl.Enable(gl::kBlend);
+    gl.BlendFunc(gl::kSrcAlpha, gl::kOneMinusSrcAlpha);
+    unlitShader_.bind(gl);
+    unlitShader_.setMat4(gl, "uViewProj", viewProj);
+    unlitShader_.setVec3(gl, "uCameraPos", camera.position());
+
+    if (settings_.drawGrid) {
+        drawLineMesh(gridMesh_, glm::mat4(1.0f), glm::vec4(0.42f, 0.46f, 0.52f, 0.35f));
+        ++stats->drawCalls;
+    }
+    if (settings_.drawAxes) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const glm::mat4 model = axisRotation(axis) * glm::scale(glm::mat4(1.0f), glm::vec3(12.0f));
+            drawLineMesh(axesMesh_, model, axisColor(axis));
+            ++stats->drawCalls;
+        }
+    }
+    gl.Disable(gl::kBlend);
+}
+
+void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
+    const GlApi& gl = *gl_;
+    unlitShader_.bind(gl);
+    unlitShader_.setMat4(gl, "uViewProj", viewProj);
+    unlitShader_.setVec3(gl, "uCameraPos", camera.position());
+
+    if (hasSelection_ && settings_.drawSelectionBounds) {
+        gl.Enable(gl::kBlend);
+        gl.BlendFunc(gl::kSrcAlpha, gl::kOneMinusSrcAlpha);
+        const glm::vec3 center = selectionBounds_.center();
+        const glm::vec3 extents = glm::max(selectionBounds_.extents() * 2.0f, glm::vec3(0.02f));
+        const glm::mat4 model = glm::translate(glm::mat4(1.0f), center) * glm::scale(glm::mat4(1.0f), extents);
+        drawLineMesh(selectionBoxMesh_, model, glm::vec4(1.0f, 0.62f, 0.16f, 0.95f));
+        ++stats->drawCalls;
+    }
+
+    if (gizmo_.visible) {
+        // The gizmo is drawn without depth testing so it stays reachable behind geometry.
+        gl.Disable(gl::kDepthTest);
+        gl.Disable(gl::kBlend);
+        const float scale = gizmoHandleScaleForCamera(gizmo_.position, camera.position(), camera.fovYDegrees());
+        const glm::mat4 base = glm::translate(glm::mat4(1.0f), gizmo_.position) *
+                               glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+
+        if (gizmo_.mode == GizmoMode::Rotate) {
+            for (int axis = 0; axis < 3; ++axis) {
+                glm::mat4 model = base * axisRotation(axis);
+                if (axis == kGizmoAxisZ) {
+                    model = base * glm::rotate(glm::mat4(1.0f), -kPi * 0.5f, glm::vec3(1.0f, 0.0f, 0.0f));
+                }
+                glm::vec4 color = axisColor(axis);
+                if (gizmo_.highlightedAxis == axis) {
+                    color = glm::vec4(1.0f, 0.86f, 0.25f, 1.0f);
+                }
+                drawLineMesh(ringMesh_, model, color);
+                ++stats->drawCalls;
+            }
+        } else if (gizmo_.mode == GizmoMode::Scale) {
+            for (int axis = 0; axis < 3; ++axis) {
+                glm::vec4 color = axisColor(axis);
+                if (gizmo_.highlightedAxis == axis) {
+                    color = glm::vec4(1.0f, 0.86f, 0.25f, 1.0f);
+                }
+                drawLineMesh(scaleHandleMesh_, base * axisRotation(axis), color);
+                ++stats->drawCalls;
+            }
+        } else if (gizmo_.mode == GizmoMode::Translate) {
+            const gl::Enum topologies[3] = {gl::kTriangles, gl::kTriangles, gl::kTriangles};
+            (void)topologies;
+            for (int axis = 0; axis < 3; ++axis) {
+                glm::vec4 color = axisColor(axis);
+                if (gizmo_.highlightedAxis == axis) {
+                    color = glm::vec4(1.0f, 0.86f, 0.25f, 1.0f);
+                }
+                drawLineMesh(arrowMesh_, base * axisRotation(axis), color);
+                ++stats->drawCalls;
+            }
+        }
+        gl.Enable(gl::kDepthTest);
+    }
+}
+
+RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
+                             const std::vector<PointLight>& pointLights) {
+    RenderStats stats;
+    if (!ready_ || gl_ == nullptr) {
+        return stats;
+    }
+    const double start = monotonicSeconds();
+    const GlApi& gl = *gl_;
+    stats.submitted = static_cast<int>(drawList_.size());
+
+    gl.Viewport(0, 0, viewportWidth_, viewportHeight_);
+    gl.BindFramebuffer(gl::kFramebuffer, 0);
+    gl.Disable(gl::kScissorTest);
+    gl.ClearColor(settings_.skyHorizon.r * 0.5f, settings_.skyHorizon.g * 0.5f, settings_.skyHorizon.b * 0.5f,
+                  1.0f);
+    gl.Clear(gl::kColorBufferBit | gl::kDepthBufferBit);
+    gl.FrontFace(gl::kCcw);
+    gl.Enable(gl::kCullFace);
+
+    drawSkyPass(camera);
+
+    glm::mat4 lightMatrix(1.0f);
+    const bool useShadows = settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid();
+    if (useShadows) {
+        AABB sceneBounds;
+        for (const auto& item : drawList_) {
+            const AABB world = transformAABB(item.mesh->bounds(), item.model);
+            if (!world.valid) {
+                continue;
+            }
+            sceneBounds.grow(world.min);
+            sceneBounds.grow(world.max);
+        }
+        lightMatrix = ShadowMap::lightMatrix(sceneBounds, sun.direction);
+        drawShadowPass(camera, sun, lightMatrix);
+        stats.shadowDrawCalls = static_cast<int>(drawList_.size());
+    }
+    stats.shadowPass = useShadows;
+
+    drawOpaquePass(camera, sun, pointLights, lightMatrix, &stats);
+    const glm::mat4 viewProj = camera.viewProjectionMatrix();
+    drawGridPass(camera, viewProj, &stats);
+    drawOverlayPass(camera, viewProj, &stats);
+
+    gl.BindVertexArray(0);
+    gl.BindBuffer(gl::kArrayBuffer, 0);
+
+    stats.cpuMilliseconds = (monotonicSeconds() - start) * 1000.0;
+    lastStats_ = stats;
+    return stats;
+}
+
+}  // namespace burhan

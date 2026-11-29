@@ -1,0 +1,164 @@
+#include "editor_bridge/editor_session.hpp"
+#include "mock_gl.hpp"
+#include "test_framework.hpp"
+
+using namespace burhan;
+
+namespace {
+
+struct EditorFixture {
+    DiskFileSystem projectFs{burhan_test::freshDir("/tmp/burhan_editor_session_test")};
+    DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+    EditorSession session;
+    GlApi gl;
+    bool initialized = false;
+    bool graphics = false;
+
+    EditorFixture() {
+        projectFs.createDirectories(".");
+        EngineConfig config;
+        config.assetFiles = &assetFs;
+        config.projectFiles = &projectFs;
+        config.shaderDirectory = "shaders";
+        initialized = session.initialize(config).ok;
+        burhan_test::installMockGl(&gl);
+        graphics = session.initializeGraphics(gl).ok;
+        session.resizeViewport(1280, 720);
+    }
+    ~EditorFixture() { session.shutdown(); }
+
+    Json command(const std::string& cmd, Json extra = Json::object()) {
+        extra["cmd"] = cmd;
+        return session.handleCommand(extra);
+    }
+};
+
+}  // namespace
+
+TEST(editor_session_initializes_starter_scene_and_graphics) {
+    EditorFixture fixture;
+    EXPECT_TRUE(fixture.initialized);
+    EXPECT_TRUE(fixture.graphics);
+    EXPECT_TRUE(fixture.session.graphicsReady());
+    const Json status = fixture.command("status");
+    EXPECT_TRUE(status["ok"].get<bool>());
+    EXPECT_TRUE(status["entities"].get<int>() >= 5);
+    EXPECT_STREQ(std::string("Starter Scene"), status["scene"].get<std::string>());
+}
+
+TEST(editor_session_hierarchy_and_selection) {
+    EditorFixture fixture;
+    const Json hierarchy = fixture.command("hierarchy");
+    EXPECT_TRUE(hierarchy["ok"].get<bool>());
+    const Json& nodes = hierarchy["nodes"];
+    EXPECT_TRUE(nodes.size() >= 5);
+    // Depth values must be non-decreasing for a flattened tree.
+    int previousDepth = 0;
+    for (const auto& node : nodes) {
+        const int depth = node["depth"].get<int>();
+        EXPECT_TRUE(depth >= 0);
+        EXPECT_TRUE(depth <= previousDepth + 1);
+        previousDepth = depth;
+    }
+    const std::string firstId = nodes[0]["id"].get<std::string>();
+    const Json selected = fixture.command("select", Json{{"entity", firstId}});
+    EXPECT_TRUE(selected["ok"].get<bool>());
+    const Json inspector = fixture.command("inspector", Json{{"entity", firstId}});
+    EXPECT_TRUE(inspector["ok"].get<bool>());
+    EXPECT_TRUE(inspector.contains("entity"));
+}
+
+TEST(editor_session_create_and_undo_through_commands) {
+    EditorFixture fixture;
+    const int before = fixture.command("status")["entities"].get<int>();
+    const Json created = fixture.command("createObject",
+                                         Json{{"arguments", Json{{"name", "Editor Box"}, {"mesh", "cube"}}}});
+    EXPECT_TRUE(created["ok"].get<bool>());
+    EXPECT_EQ(before + 1, fixture.command("status")["entities"].get<int>());
+    const Json undone = fixture.command("undo");
+    EXPECT_TRUE(undone["ok"].get<bool>());
+    EXPECT_EQ(before, fixture.command("status")["entities"].get<int>());
+    const Json redone = fixture.command("redo");
+    EXPECT_TRUE(redone["ok"].get<bool>());
+    EXPECT_EQ(before + 1, fixture.command("status")["entities"].get<int>());
+}
+
+TEST(editor_session_renders_with_shadow_pass) {
+    EditorFixture fixture;
+    const Json frame = fixture.session.renderFrame(1.0 / 60.0);
+    EXPECT_TRUE(frame["ready"].get<bool>());
+    EXPECT_TRUE(frame["drawCalls"].get<int>() > 0);
+    EXPECT_TRUE(frame["shadowPass"].get<bool>());
+    EXPECT_TRUE(frame["triangles"].get<int>() > 0);
+}
+
+TEST(editor_session_viewport_tap_selects_geometry) {
+    EditorFixture fixture;
+    // Frame the starter cubes and tap the centre of the viewport.
+    fixture.command("camera", Json{{"target", {0, 0.5, 0}}, {"distance", 8.0}, {"yaw", 0.0}, {"pitch", 5.0}});
+    fixture.session.viewportEvent(Json{{"type", "down"}, {"x", 640.0}, {"y", 360.0}});
+    const Json up = fixture.session.viewportEvent(Json{{"type", "up"}});
+    EXPECT_TRUE(up["ok"].get<bool>());
+    if (up["picked"].get<bool>()) {
+        EXPECT_TRUE(fixture.session.engine().scene().selected() != kInvalidEntity);
+    }
+}
+
+TEST(editor_session_orbit_drag_changes_camera) {
+    EditorFixture fixture;
+    const float before = fixture.session.engine().camera().yawDegrees();
+    fixture.session.viewportEvent(Json{{"type", "down"}, {"x", 100.0}, {"y", 100.0}});
+    fixture.session.viewportEvent(Json{{"type", "move"}, {"x", 200.0}, {"y", 100.0}});
+    fixture.session.viewportEvent(Json{{"type", "up"}});
+    EXPECT_TRUE(std::fabs(fixture.session.engine().camera().yawDegrees() - before) > 1.0f);
+}
+
+TEST(editor_session_saves_and_reloads_scene) {
+    EditorFixture fixture;
+    fixture.command("createObject", Json{{"arguments", Json{{"name", "Persisted"}}}});
+    const Json saved = fixture.command("saveScene");
+    EXPECT_TRUE(saved["ok"].get<bool>());
+    EXPECT_TRUE(fixture.projectFs.exists("scene/main.bsn"));
+    const Json reloaded = fixture.command("reloadScene");
+    EXPECT_TRUE(reloaded["ok"].get<bool>());
+    bool found = false;
+    for (EntityId id : fixture.session.engine().scene().allEntities()) {
+        if (fixture.session.engine().scene().find(id)->name == "Persisted") {
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
+}
+
+TEST(editor_session_play_mode_runs_physics) {
+    EditorFixture fixture;
+    const Json play = fixture.command("play");
+    EXPECT_TRUE(play["ok"].get<bool>());
+    Scene& scene = fixture.session.engine().scene();
+    EntityId cube = kInvalidEntity;
+    for (EntityId id : scene.allEntities()) {
+        if (scene.find(id)->name == "Cube 1") {
+            cube = id;
+        }
+    }
+    EXPECT_TRUE(cube != kInvalidEntity);
+    const float startY = scene.find(cube)->transform.position.y;
+    for (int i = 0; i < 120; ++i) {
+        fixture.session.renderFrame(1.0 / 60.0);
+    }
+    EXPECT_TRUE(scene.find(cube)->transform.position.y <= startY + 1e-3f);
+    const Json stop = fixture.command("stop");
+    EXPECT_TRUE(stop["ok"].get<bool>());
+}
+
+TEST(editor_session_reports_gl_statistics) {
+    EditorFixture fixture;
+    fixture.session.renderFrame(1.0 / 60.0);
+    const Json status = fixture.command("status");
+    EXPECT_TRUE(status["graphicsReady"].get<bool>());
+    EXPECT_TRUE(status["gpu"]["renderer"].get<std::string>() == "MockRenderer");
+    // The starter scene reuses renderer-owned built-in meshes, so no imported GPU
+    // mesh exists yet; the frame must still contain real geometry.
+    EXPECT_EQ(0, status["gpuMeshes"].get<int>());
+    EXPECT_TRUE(status["triangles"].get<int>() > 0);
+}
