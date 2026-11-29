@@ -11,15 +11,18 @@ this environment (see §5)._
 | APK | `app/build/outputs/apk/debug/app-debug.apk` |
 | Download | <https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk> |
 | Size | 13,296,806 bytes (12.7 MB) |
-| SHA-256 | printed by the workflow for every build (the debug APK embeds build timestamps, so the bytes are not bit-reproducible) |
-| Package | `com.burhan.engine`, versionName `0.1.0`, versionCode `1` |
+| SHA-256 | `5b2a3704190f1a1f8a2212e47df468116900f33d9c24eb805cad21825b55aa46` — identical to the digest GitHub stores for the release asset, so the published file *is* the built file |
+| Package | `com.burhan.engine`, versionName `0.1.0`, versionCode `1`, label "BURHAN Engine" |
+| Launcher | `com.burhan.engine.MainActivity` (`launchable-activity` in aapt2 badging) |
 | SDK | minSdk **26** (Android 8.0), targetSdk 35, compileSdk 35 |
-| Native libraries inside | `lib/arm64-v8a/libburhan_engine.so`, `libc++_shared.so`, `libandroidx.graphics.path.so` |
-| Built by | GitHub Actions, Ubuntu 24.04 runner (see the Actions tab and the pull-request comment) |
+| ABI | `native-code: 'arm64-v8a'` |
+| Engine library inside the APK | `lib/arm64-v8a/libburhan_engine.so` — 3,525,280 bytes, **ELF 64-bit LSB shared object, ARM aarch64**, stripped |
+| Also packaged | `libc++_shared.so`, `libandroidx.graphics.path.so`, 8 shaders under `assets/shaders/` |
+| Built by | GitHub Actions run [46267990927](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/runs/46267990927) on `ubuntu-24.04` |
 
-The `aapt2 dump badging` output, SHA-256 and packaged libraries are also posted as a comment on
-the pull request by the workflow, so the numbers above can be re-checked from the repository
-without trusting this file.
+Every one of those values is printed by the workflow itself in the pull-request comment, so
+they can be re-checked without trusting this file. The debug APK embeds build timestamps, so
+its bytes are not bit-reproducible — each build has its own SHA-256.
 
 ## 2. What the build proved
 
