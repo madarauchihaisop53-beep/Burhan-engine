@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,14 +39,20 @@ val ShellPanelsSaver = listSaver<ShellPanels, String>(
         listOf(
             panels.left?.name ?: "",
             panels.right?.name ?: "",
-            panels.consoleOpen.toString()
+            panels.consoleOpen.toString(),
+            panels.leftTab.name,
+            panels.rightTab.name
         )
     },
     restore = { saved ->
         ShellPanels(
             left = LeftDockTab.entries.firstOrNull { it.name == saved.getOrNull(0) },
             right = RightDockTab.entries.firstOrNull { it.name == saved.getOrNull(1) },
-            consoleOpen = saved.getOrNull(2)?.toBoolean() ?: false
+            consoleOpen = saved.getOrNull(2)?.toBoolean() ?: false,
+            leftTab = LeftDockTab.entries.firstOrNull { it.name == saved.getOrNull(3) }
+                ?: LeftDockTab.Hierarchy,
+            rightTab = RightDockTab.entries.firstOrNull { it.name == saved.getOrNull(4) }
+                ?: RightDockTab.Inspector
         )
     }
 )
@@ -72,7 +77,13 @@ fun EditorShell(
     consoleContent: @Composable () -> Unit,
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(BurhanBackground)) {
-        val sheetHeight = (maxHeight * 0.42f).coerceIn(120.dp, 260.dp)
+        // The same allocation the layout tests assert, computed from the real constraints.
+        val metrics = shellMetrics(
+            widthDp = maxWidth.value.toInt(),
+            heightDp = maxHeight.value.toInt(),
+            layout = layout,
+            panels = panels
+        )
 
         Column(modifier = Modifier.fillMaxSize()) {
             toolbar()
@@ -121,6 +132,7 @@ fun EditorShell(
                 if (leftDrawer) {
                     DrawerColumn(
                         alignment = Alignment.CenterStart,
+                        width = metrics.drawerWidthDp.dp,
                         tabs = LeftDockTab.entries.map { it.label },
                         selectedLabel = panels.left?.label,
                         onSelect = { index ->
@@ -137,6 +149,7 @@ fun EditorShell(
                 if (rightDrawer) {
                     DrawerColumn(
                         alignment = Alignment.CenterEnd,
+                        width = metrics.drawerWidthDp.dp,
                         tabs = RightDockTab.entries.map { it.label },
                         selectedLabel = panels.right?.label,
                         onSelect = { index ->
@@ -153,7 +166,7 @@ fun EditorShell(
 
                 ConsoleSheet(
                     open = panels.consoleOpen,
-                    sheetHeight = sheetHeight,
+                    sheetHeight = metrics.consoleSheetHeightDp.dp,
                     onToggle = { onPanelsChange(panels.toggleConsole()) },
                     content = consoleContent
                 )
@@ -197,6 +210,7 @@ private fun SideColumn(
 @Composable
 private fun BoxScope.DrawerColumn(
     alignment: Alignment,
+    width: Dp,
     tabs: List<String>,
     selectedLabel: String?,
     onSelect: (Int) -> Unit,
@@ -207,8 +221,7 @@ private fun BoxScope.DrawerColumn(
         modifier = Modifier
             .align(alignment)
             .fillMaxHeight()
-            .fillMaxWidth(0.88f)
-            .widthIn(max = 340.dp)
+            .width(width)
             .background(BurhanPanel)
     ) {
         DockTabs(tabs = tabs, selectedLabel = selectedLabel, onSelect = onSelect, onClose = onClose)
@@ -263,6 +276,10 @@ private fun BoxScope.ConsoleSheet(
     onToggle: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    // A closed console is not composed at all: it costs the viewport nothing and is opened from
+    // the toolbar's Log chip. An open one shows a header with its own Hide control.
+    if (!open) return
+
     Column(
         modifier = Modifier
             .align(Alignment.BottomCenter)
@@ -273,7 +290,7 @@ private fun BoxScope.ConsoleSheet(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp)
+                .height(ShellDimens.CONSOLE_HANDLE_DP.dp)
                 .clickable(onClick = onToggle)
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -281,14 +298,12 @@ private fun BoxScope.ConsoleSheet(
             Text(text = "CONSOLE", style = MaterialTheme.typography.labelSmall)
             Spacer(modifier = Modifier.weight(1f))
             Text(
-                text = if (open) "Hide" else "Show",
+                text = "Hide",
                 style = MaterialTheme.typography.bodySmall,
                 color = BurhanTextDim
             )
         }
-        if (open) {
-            HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
-            Box(modifier = Modifier.fillMaxWidth().height(sheetHeight)) { content() }
-        }
+        HorizontalDivider(color = BurhanDivider, thickness = 1.dp)
+        Box(modifier = Modifier.fillMaxWidth().height(sheetHeight)) { content() }
     }
 }
