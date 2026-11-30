@@ -5,13 +5,19 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
@@ -28,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,6 +79,13 @@ class EditorActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Android 15+ enforces edge-to-edge for targetSdk 35 whether the app asks or not; doing
+        // it explicitly on every API level keeps the insets contract identical everywhere, and
+        // the Compose roots then pad the system bars out themselves (see EditorScreen).
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         aiSettings = AiSettings(this)
         val projectName = intent.getStringExtra(EXTRA_PROJECT_NAME)
@@ -234,7 +248,33 @@ private fun EditorScreen(
     // Back closes whatever is open before it leaves the editor.
     BackHandler(enabled = panels.anyOpen) { panels = panels.closeAll() }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // The chrome owns everything above the system bars. Without this, toolbar row 1 (Play,
+    // Pause, Stop, Save, Undo, Redo, Settings) sits inside the status-bar strip, where the
+    // system consumes the touch before Compose sees it - the "dead button" defect.
+    val density = LocalDensity.current
+    LaunchedEffect(
+        WindowInsets.safeDrawing,
+        layout.breakpoint,
+        configuration.screenWidthDp,
+        configuration.screenHeightDp
+    ) {
+        val padding = WindowInsets.safeDrawing.asPaddingValues()
+        InputTrace.layout(
+            shellWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() },
+            shellHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx() },
+            insetTopPx = with(density) { padding.calculateTopPadding().roundToPx() },
+            insetBottomPx = with(density) { padding.calculateBottomPadding().roundToPx() },
+            insetLeftPx = with(density) { padding.calculateLeftPadding().roundToPx() },
+            insetRightPx = with(density) { padding.calculateRightPadding().roundToPx() }
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BurhanBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+    ) {
         EditorShell(
             layout = layout,
             panels = panels,

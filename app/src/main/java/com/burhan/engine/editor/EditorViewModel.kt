@@ -7,9 +7,12 @@ import com.burhan.engine.ai.AiAgent
 import com.burhan.engine.ai.AiAgentConfig
 import com.burhan.engine.ai.AiMessage
 import com.burhan.engine.ai.AiRole
+import com.burhan.engine.editor.shell.CommandReadiness
 import com.burhan.engine.editor.shell.EditorEvent
 import com.burhan.engine.editor.shell.EventLevel
 import com.burhan.engine.editor.shell.MessageLedger
+import com.burhan.engine.editor.shell.commandReadiness
+import com.burhan.engine.editor.shell.isUserInitiatedCommand
 import com.burhan.engine.editor.shell.shouldAutoPauseOnBackground
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
@@ -106,10 +109,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---------------------------------------------------------------- commands
 
+    /**
+     * Queues a command for the GL thread.
+     *
+     * A command that cannot be sent is never dropped in silence: it is traced, and if the user
+     * asked for it by tapping, the failure is shown. Refresh-loop commands stay quiet so a
+     * startup without a surface does not spray errors at the user.
+     */
     fun send(json: JSONObject) {
-        val view = surface ?: return
-        if (handle == 0L) return
-        view.command(json)
+        val command = json.optString("cmd")
+        when (val readiness = commandReadiness(surface != null, handle)) {
+            is CommandReadiness.Ready -> {
+                InputTrace.commandQueued(command)
+                surface?.command(json)
+            }
+            is CommandReadiness.NotReady -> {
+                InputTrace.commandDropped(command, readiness.reason)
+                if (isUserInitiatedCommand(command)) {
+                    reportError("$command: ${readiness.reason}", force = true)
+                }
+            }
+        }
     }
 
     fun send(command: String, vararg args: Pair<String, Any>) {
@@ -120,10 +140,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Called by [EngineSurfaceView] when a command reply arrives. */
     fun onCommandResult(request: JSONObject, response: JSONObject) {
-        if (!response.optBoolean("ok", false)) {
-            val command = request.optString("cmd")
+        val command = request.optString("cmd")
+        val ok = response.optBoolean("ok", false)
+        InputTrace.reply(command, ok, response.optString("error"))
+        if (!ok) {
             val error = response.optString("error", "command failed")
-            reportError(if (command.isEmpty()) error else "$command: $error")
+            // A tap that fails again must answer again: the dedupe window exists for the 1 Hz
+            // refresh loop, not for a user pressing the same button twice.
+            reportError(
+                if (command.isEmpty()) error else "$command: $error",
+                force = isUserInitiatedCommand(command)
+            )
             return
         }
         when (request.optString("cmd")) {
@@ -429,19 +456,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** A failed command: visible in the overlay, as a transient message, and in the console. */
-    private fun reportError(text: String) {
+    private fun reportError(text: String, force: Boolean = false) {
         _state.update { it.copy(message = text) }
-        emit(text, EventLevel.Error)
+        emit(text, EventLevel.Error, force)
     }
 
     /**
      * Emits a notification once per [MessageLedger] window and mirrors it into the console, so
      * engine failures leave a trail even after the snackbar is gone.
      */
-    private fun emit(text: String, level: EventLevel) {
+    private fun emit(text: String, level: EventLevel, force: Boolean = false) {
         if (text.isBlank()) return
         val now = System.currentTimeMillis()
-        if (!ledger.shouldEmit(text, now)) return
+        // Always record, so de-duplication stays correct even for forced emissions.
+        val allowed = ledger.shouldEmit(text, now)
+        if (!allowed && !force) return
         appendConsoleLine(level, text)
         _events.tryEmit(EditorEvent(message = text, level = level, atMillis = now))
     }
