@@ -29,6 +29,9 @@ set(BURHAN_CORE_SOURCES
     core/log.cpp
     core/uuid.cpp
     core/time.cpp
+    core/memory.cpp
+    core/jobs.cpp
+    core/profile.cpp
     math/frustum.cpp
     math/ray.cpp
     rendering/gl_api.cpp
@@ -65,13 +68,15 @@ target_include_directories(burhan_lua PUBLIC "${BURHAN_THIRD_PARTY}/lua")
 set_target_properties(burhan_lua PROPERTIES C_STANDARD 11)
 
 # --- Engine core --------------------------------------------------------------
+# core/jobs.cpp owns a std::thread pool: ask CMake for threads rather than assuming -lpthread.
+find_package(Threads REQUIRED)
 add_library(burhan_engine_core STATIC ${BURHAN_CORE_SOURCES})
 target_include_directories(burhan_engine_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${BURHAN_THIRD_PARTY}"
     "${BURHAN_THIRD_PARTY}/glm"
 )
-target_link_libraries(burhan_engine_core PUBLIC burhan_lua)
+target_link_libraries(burhan_engine_core PUBLIC burhan_lua Threads::Threads)
 target_compile_definitions(burhan_engine_core PUBLIC
     GLM_ENABLE_EXPERIMENTAL
     STBI_NO_STDIO
