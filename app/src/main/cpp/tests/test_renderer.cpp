@@ -1,3 +1,4 @@
+#include "core/jobs.hpp"
 #include "mock_gl.hpp"
 #include "platform/file_system.hpp"
 #include "rendering/procedural.hpp"
@@ -261,4 +262,58 @@ TEST(renderer_lighting_scene_directional_point_and_shadows) {
     // Shadow pass + main pass, so at least one draw call per pass per visible mesh.
     EXPECT_TRUE(stats.drawCalls >= 3);
     EXPECT_TRUE(stats.shadowDrawCalls >= 3);
+}
+
+// The parallel culling path must produce exactly the same visible set as the serial one, and the
+// shadow pass must honour DrawItem::castShadow (it was parsed, serialised and ignored before M3).
+TEST(renderer_parallel_culling_matches_serial_and_honours_cast_shadow) {
+    RendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(1280, 720);
+    camera.setOrbit(glm::vec3(0.0f), 8.0f, 20.0f, 15.0f);
+
+    PbrMaterial material;
+    constexpr int kItems = 512;
+
+    auto build = [&](bool castShadow) {
+        fixture.renderer.beginFrame();
+        for (int i = 0; i < kItems; ++i) {
+            DrawItem item;
+            item.entity = static_cast<EntityId>(i + 1);
+            item.mesh = &fixture.renderer.cubeMesh();
+            item.material = &material;
+            const float angle = static_cast<float>(i) * 0.035f;
+            const float radius = 2.0f + static_cast<float>(i % 40) * 0.6f;
+            item.model = glm::translate(glm::mat4(1.0f),
+                                        glm::vec3(std::cos(angle) * radius, std::sin(angle) * radius, 0.0f));
+            item.castShadow = castShadow && (i % 4) != 0;
+            fixture.renderer.submit(item);
+        }
+    };
+
+    DirectionalLight sun;
+    sun.castShadow = true;
+
+    build(true);
+    const RenderStats serial = fixture.renderer.render(camera, sun, {}, nullptr);
+
+    JobSystem jobs(3);
+    build(true);
+    const RenderStats parallel = fixture.renderer.render(camera, sun, {}, &jobs);
+
+    EXPECT_TRUE(serial.drawn == parallel.drawn);
+    EXPECT_TRUE(serial.culled == parallel.culled);
+    EXPECT_EQ(serial.drawCalls, parallel.drawCalls);
+    // Three quarters of the items cast shadows, and the shadow pass must draw exactly those.
+    EXPECT_EQ(kItems - kItems / 4, serial.shadowDrawCalls);
+
+    // With shadow casting disabled on every item the shadow pass still runs (the light casts) but
+    // draws no casters.
+    build(false);
+    const RenderStats none = fixture.renderer.render(camera, sun, {}, &jobs);
+    EXPECT_TRUE(none.shadowPass);
+    EXPECT_EQ(0, none.shadowDrawCalls);
+    // The main pass is unaffected by the castShadow flag.
+    EXPECT_EQ(serial.drawn, none.drawn);
 }

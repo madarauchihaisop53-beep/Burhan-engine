@@ -1,5 +1,8 @@
 #include "rendering/renderer.hpp"
 
+#include "core/jobs.hpp"
+#include "core/profile.hpp"
+
 #include <algorithm>
 #include <vector>
 
@@ -237,7 +240,30 @@ void Renderer::drawSkyPass(const Camera& camera) {
     gl.Enable(gl::kDepthTest);
 }
 
-void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix) {
+void Renderer::computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible) {
+    const size_t count = drawList_.size();
+    visible->assign(count, 1);
+    if (count == 0 || !settings_.frustumCulling) {
+        return;
+    }
+    const Frustum frustum = camera.frustum();
+    auto test = [this, &frustum, visible](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const DrawItem& item = drawList_[i];
+            const AABB world = transformAABB(item.mesh->bounds(), item.model);
+            (*visible)[i] = frustum.containsAABB(world) ? 1 : 0;
+        }
+    };
+    // Below a few hundred items the dispatch costs more than the tests: keep it serial.
+    if (jobs != nullptr && count >= 256) {
+        jobs->parallelFor(count, 128, test);
+    } else {
+        test(0, count);
+    }
+}
+
+void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
+                              int* drawnCasters) {
     (void)camera;
     (void)sun;
     const GlApi& gl = *gl_;
@@ -255,9 +281,19 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
 
     shadowShader_.bind(gl);
     shadowShader_.setMat4(gl, "uLightViewProj", lightMatrix);
+    int casters = 0;
     for (const auto& item : drawList_) {
+        // Honours MeshRendererComponent::castShadow, which used to be serialised and ignored.
+        // Light-frustum culling of casters arrives with the shadow-map work (M3 P1).
+        if (!item.castShadow) {
+            continue;
+        }
         shadowShader_.setMat4(gl, "uModel", item.model);
         item.mesh->draw(gl);
+        ++casters;
+    }
+    if (drawnCasters != nullptr) {
+        *drawnCasters = casters;
     }
 
     gl.Disable(gl::kPolygonOffsetFill);
@@ -267,8 +303,8 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
 }
 
 void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
-                              const std::vector<PointLight>& lights, const glm::mat4& lightMatrix,
-                              RenderStats* stats) {
+                              std::span<const PointLight> lights, const glm::mat4& lightMatrix,
+                              const std::vector<uint8_t>& visible, RenderStats* stats) {
     const GlApi& gl = *gl_;
     gl.Enable(gl::kDepthTest);
     gl.DepthFunc(gl::kLequal);
@@ -321,14 +357,11 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         gl.BindTexture(gl::kTexture2D, shadowMap_.depthTexture());
     }
 
-    const Frustum frustum = camera.frustum();
-    for (const auto& item : drawList_) {
-        if (settings_.frustumCulling) {
-            const AABB worldBounds = transformAABB(item.mesh->bounds(), item.model);
-            if (!frustum.containsAABB(worldBounds)) {
-                ++stats->culled;
-                continue;
-            }
+    for (size_t index = 0; index < drawList_.size(); ++index) {
+        const DrawItem& item = drawList_[index];
+        if (index < visible.size() && visible[index] == 0) {
+            ++stats->culled;
+            continue;
         }
         pbrShader_.setMat4(gl, "uModel", item.model);
         const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
@@ -440,7 +473,7 @@ void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, 
 }
 
 RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
-                             const std::vector<PointLight>& pointLights) {
+                             std::span<const PointLight> pointLights, JobSystem* jobs) {
     RenderStats stats;
     if (!ready_ || gl_ == nullptr) {
         return stats;
@@ -448,6 +481,14 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     const double start = monotonicSeconds();
     const GlApi& gl = *gl_;
     stats.submitted = static_cast<int>(drawList_.size());
+
+    // Visibility is computed once and reused by the opaque pass, so the parallel path and the
+    // serial path produce the same draw order. The buffer is a member: `assign` reuses its capacity,
+    // so a steady-state frame does not allocate here.
+    {
+        BURHAN_PROFILE("cull");
+        computeVisibility(camera, jobs, &visibility_);
+    }
 
     gl.Viewport(0, 0, viewportWidth_, viewportHeight_);
     gl.BindFramebuffer(gl::kFramebuffer, 0);
@@ -473,15 +514,23 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
             sceneBounds.grow(world.max);
         }
         lightMatrix = ShadowMap::lightMatrix(sceneBounds, sun.direction);
-        drawShadowPass(camera, sun, lightMatrix);
-        stats.shadowDrawCalls = static_cast<int>(drawList_.size());
+        BURHAN_PROFILE("shadow");
+        int casters = 0;
+        drawShadowPass(camera, sun, lightMatrix, &casters);
+        stats.shadowDrawCalls = casters;
     }
     stats.shadowPass = useShadows;
 
-    drawOpaquePass(camera, sun, pointLights, lightMatrix, &stats);
+    {
+        BURHAN_PROFILE("opaque");
+        drawOpaquePass(camera, sun, pointLights, lightMatrix, visibility_, &stats);
+    }
     const glm::mat4 viewProj = camera.viewProjectionMatrix();
     drawGridPass(camera, viewProj, &stats);
-    drawOverlayPass(camera, viewProj, &stats);
+    {
+        BURHAN_PROFILE("overlay");
+        drawOverlayPass(camera, viewProj, &stats);
+    }
 
     gl.BindVertexArray(0);
     gl.BindBuffer(gl::kArrayBuffer, 0);

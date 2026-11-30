@@ -1,5 +1,7 @@
 #include "runtime/engine.hpp"
 
+#include "core/profile.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -20,6 +22,11 @@ Status Engine::initialize(const EngineConfig& config) {
     config_ = config;
     if (config_.projectFiles == nullptr) {
         return Status::failure("engine requires a writable project filesystem");
+    }
+    if (!jobs_) {
+        // Worker pool: max(1, cores - 1) threads, capped in JobSystem. Created here so every
+        // subsystem built afterwards can borrow it.
+        jobs_ = std::make_unique<JobSystem>();
     }
     assets_.setFileSystem(config_.projectFiles);
     scripts_.setFileSystem(config_.projectFiles);
@@ -112,6 +119,8 @@ void Engine::shutdown() {
     shutdownGraphics();
     scripts_.shutdown();
     physics_.clear();
+    // Workers are joined before the subsystems they might reference are gone.
+    jobs_.reset();
     initialized_ = false;
 }
 
@@ -273,6 +282,7 @@ void Engine::applyPoseFromSceneCamera() {
 }
 
 void Engine::update(double deltaSeconds) {
+    BURHAN_PROFILE("sim");
     timer_.tick();
     if (!playing_ || paused_) {
         return;
@@ -307,6 +317,7 @@ RenderStats Engine::renderFrame() {
     if (!graphicsReady_) {
         return RenderStats{};
     }
+    BURHAN_PROFILE("render");
     syncRenderSettings();
     updateRenderCamera();
     renderer_.beginFrame();
@@ -315,6 +326,8 @@ RenderStats Engine::renderFrame() {
     const EntityId selected = scene_.selected();
     AABB selectionBounds;
 
+    BURHAN_PROFILE("collect");
+    frameArena_.reset();
     for (EntityId id : scene_.allEntities()) {
         const Entity* entity = scene_.find(id);
         if (entity == nullptr || !entity->enabled || !entity->hasMesh() || !entity->mesh->visible) {
@@ -343,6 +356,7 @@ RenderStats Engine::renderFrame() {
         item.mesh = mesh;
         item.model = scene_.worldMatrix(id);
         item.material = scene_.material(entity->mesh->materialAsset);
+        item.castShadow = entity->mesh->castShadow;
         renderer_.submit(item);
         if (id == selected) {
             const AABB local = mesh->bounds();
@@ -353,7 +367,10 @@ RenderStats Engine::renderFrame() {
     renderer_.setSelectionBounds(selectionBounds);
 
     DirectionalLight sun = scene_.environment().sun;
-    std::vector<PointLight> pointLights;
+    // Lights are staged in the frame arena instead of a fresh std::vector each frame.
+    const size_t maxLights = static_cast<size_t>(renderer_.settings().maxPointLights);
+    PointLight* pointLights = frameArena_.allocateArray<PointLight>(maxLights);
+    size_t lightCount = 0;
     for (EntityId id : scene_.lightEntities()) {
         const Entity* entity = scene_.find(id);
         if (entity == nullptr || !entity->hasLight()) {
@@ -368,18 +385,19 @@ RenderStats Engine::renderFrame() {
             sun.castShadow = entity->light->castShadow;
             continue;
         }
-        PointLight light;
+        if (pointLights == nullptr || lightCount >= maxLights) {
+            continue;  // Arena overflow is counted; rendering continues with the lights we have.
+        }
+        PointLight& light = pointLights[lightCount++];
         light.position = scene_.worldPosition(id);
         light.color = entity->light->color;
         light.range = entity->light->range;
         light.intensity = entity->light->intensity;
-        const size_t maxLights = static_cast<size_t>(renderer_.settings().maxPointLights);
-        if (pointLights.size() < maxLights) {
-            pointLights.push_back(light);
-        }
     }
 
-    lastStats_ = renderer_.render(renderCamera_, sun, pointLights);
+    lastLightCount_ = static_cast<int>(lightCount);
+    lastStats_ = renderer_.render(renderCamera_, sun,
+                                  std::span<const PointLight>(pointLights, lightCount), jobs_.get());
     return lastStats_;
 }
 
@@ -533,6 +551,25 @@ Json Engine::statsJson() const {
     stats["culled"] = lastStats_.culled;
     stats["shadowPass"] = lastStats_.shadowPass;
     stats["cpuMs"] = lastStats_.cpuMilliseconds;
+    {
+        Json zones = Json::array();
+        for (const auto& sample : Profiler::instance().samples()) {
+            zones.push_back(Json{{"name", sample.name},
+                                 {"ms", sample.milliseconds},
+                                 {"calls", sample.calls}});
+        }
+        stats["cpu"] = Json{{"frameMs", Profiler::instance().frameMilliseconds()}, {"zones", zones}};
+    }
+    if (jobs_) {
+        const JobSystem::Stats jobStats = jobs_->stats();
+        stats["jobs"] = Json{{"workers", jobs_->workerCount()},
+                             {"dispatches", jobStats.dispatches},
+                             {"chunks", jobStats.chunks},
+                             {"inlineRuns", jobStats.inlineRuns}};
+    }
+    stats["lights"] = Json{{"point", lastLightCount_},
+                           {"max", renderer_.settings().maxPointLights},
+                           {"arenaOverflows", frameArena_.overflows()}};
     stats["fps"] = timer_.fps();
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();

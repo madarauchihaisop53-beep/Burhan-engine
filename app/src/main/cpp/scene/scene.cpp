@@ -1,6 +1,7 @@
 #include "scene/scene.hpp"
 
 #include <algorithm>
+#include <array>
 #include <set>
 
 #include "core/log.hpp"
@@ -234,17 +235,30 @@ bool Scene::setParent(EntityId child, EntityId parent) {
 }
 
 glm::mat4 Scene::worldMatrix(EntityId id) const {
-    glm::mat4 result(1.0f);
-    std::vector<const Entity*> chain;
+    // Transform chains are shallow in practice: an inline array keeps this allocation-free on the
+    // per-frame path (it used to allocate one std::vector per call, per entity, per frame).
+    constexpr size_t kInlineDepth = 64;
+    std::array<const Entity*, kInlineDepth> inlineChain{};
+    std::vector<const Entity*> overflow;
+    const Entity** chain = inlineChain.data();
+    size_t depth = 0;
     const Entity* cursor = find(id);
-    int depth = 0;
     while (cursor != nullptr && depth < 4096) {
-        chain.push_back(cursor);
+        if (depth < kInlineDepth) {
+            inlineChain[depth] = cursor;
+        } else {
+            if (overflow.empty()) {
+                overflow.assign(inlineChain.begin(), inlineChain.end());
+            }
+            overflow.push_back(cursor);
+            chain = overflow.data();
+        }
         cursor = cursor->parent != kInvalidEntity ? find(cursor->parent) : nullptr;
         ++depth;
     }
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-        result = result * (*it)->transform.matrix();
+    glm::mat4 result(1.0f);
+    for (size_t i = depth; i > 0; --i) {
+        result = result * chain[i - 1]->transform.matrix();
     }
     return result;
 }

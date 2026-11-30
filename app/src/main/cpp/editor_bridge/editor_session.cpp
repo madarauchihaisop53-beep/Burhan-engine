@@ -1,5 +1,7 @@
 #include "editor_bridge/editor_session.hpp"
 
+#include "core/profile.hpp"
+
 #include <cmath>
 #include <limits>
 
@@ -85,8 +87,14 @@ void EditorSession::shutdown() { engine_.shutdown(); }
 void EditorSession::resizeViewport(int width, int height) { engine_.resizeViewport(width, height); }
 
 Json EditorSession::renderFrame(double deltaSeconds) {
-    engine_.update(deltaSeconds);
+    // One telemetry frame per rendered frame: zones opened anywhere on any thread are merged here.
+    Profiler::instance().beginFrame();
+    {
+        BURHAN_PROFILE("update");
+        engine_.update(deltaSeconds);
+    }
     if (!engine_.graphicsReady()) {
+        Profiler::instance().endFrame();
         return Json{{"ready", false}, {"renderer", "not ready"}, {"drawCalls", 0}, {"triangles", 0}};
     }
     const EntityId selected = engine_.scene().selected();
@@ -102,6 +110,7 @@ Json EditorSession::renderFrame(double deltaSeconds) {
     }
     engine_.renderer().setGizmoOverlay(overlay);
     const RenderStats stats = engine_.renderFrame();
+    Profiler::instance().endFrame();
     return Json{{"ready", true},
                 {"drawCalls", stats.drawCalls},
                 {"triangles", stats.triangles},
@@ -197,6 +206,7 @@ Json EditorSession::applyTool(const std::string& name, const Json& args, AiPermi
 }
 
 Json EditorSession::handleCommand(const Json& command) {
+    BURHAN_PROFILE("command");
     if (!command.is_object()) {
         return errorJson("command must be a JSON object");
     }

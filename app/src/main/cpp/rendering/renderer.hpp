@@ -13,6 +13,7 @@
 #pragma once
 
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@
 #include "rendering/texture.hpp"
 
 namespace burhan {
+
+class JobSystem;
 
 struct ShaderSourceProvider {
     // Returns false when the shader could not be read.
@@ -56,6 +59,9 @@ struct DrawItem {
     const GpuMesh* mesh = nullptr;
     const PbrMaterial* material = nullptr;
     glm::mat4 model{1.0f};
+    // MeshRendererComponent::castShadow, honoured by the shadow pass. It was serialised and
+    // ignored before the M3 audit.
+    bool castShadow = true;
 };
 
 struct RenderStats {
@@ -92,7 +98,12 @@ public:
     void submit(const DrawItem& item);
     void clearDrawList() { drawList_.clear(); }
 
-    RenderStats render(const Camera& camera, const DirectionalLight& sun, const std::vector<PointLight>& pointLights);
+    // `jobs` is optional: when supplied and the draw list is large enough, per-item frustum tests
+    // run on the job pool. Results are stored per index, so draw order - and therefore output - is
+    // unchanged.
+    // `pointLights` is a view: the caller keeps the storage (the engine stages it in a frame arena).
+    RenderStats render(const Camera& camera, const DirectionalLight& sun,
+                       std::span<const PointLight> pointLights, JobSystem* jobs = nullptr);
 
     struct GizmoOverlay {
         bool visible = false;
@@ -113,9 +124,13 @@ public:
 
 private:
     void drawSkyPass(const Camera& camera);
-    void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix);
-    void drawOpaquePass(const Camera& camera, const DirectionalLight& sun, const std::vector<PointLight>& lights,
-                        const glm::mat4& lightMatrix, RenderStats* stats);
+    void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
+                        int* drawnCasters);
+    void drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
+                        std::span<const PointLight> lights, const glm::mat4& lightMatrix,
+                        const std::vector<uint8_t>& visible, RenderStats* stats);
+    // Fills `visible` (one byte per draw item) with the camera frustum test.
+    void computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible);
     void drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color);
@@ -155,6 +170,8 @@ private:
     GlDeviceInfo deviceInfo_;
 
     std::vector<DrawItem> drawList_;
+    // One byte per draw item, reused across frames so the culling path stops allocating per frame.
+    std::vector<uint8_t> visibility_;
     GizmoOverlay gizmo_;
     AABB selectionBounds_;
     bool hasSelection_ = false;

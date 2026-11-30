@@ -20,7 +20,9 @@
 
 #include "ai/tool_registry.hpp"
 #include "assets/asset_database.hpp"
+#include "core/jobs.hpp"
 #include "core/json.hpp"
+#include "core/memory.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
 #include "physics/physics_world.hpp"
@@ -68,6 +70,7 @@ public:
     UndoStack& undoStack() { return undoStack_; }
     Camera& camera() { return camera_; }
     Renderer& renderer() { return renderer_; }
+    JobSystem& jobs() { return *jobs_; }
     AssetDatabase& assets() { return assets_; }
     PhysicsWorld& physics() { return physics_; }
     ScriptSystem& scripts() { return scripts_; }
@@ -128,6 +131,11 @@ private:
     ScriptSystem scripts_;
     ToolRegistry tools_;
     Renderer renderer_;
+    // Worker pool. Created with the engine so every subsystem created later can borrow it.
+    std::unique_ptr<JobSystem> jobs_;
+    // Per-frame scratch (light staging today, render-graph transients once the RHI exists).
+    Arena frameArena_{64 * 1024, "frame"};
+    int lastLightCount_ = 0;
     Camera camera_;
     Camera renderCamera_;
     GlApi glApi_;
