@@ -264,4 +264,19 @@ Install the APK built from this commit (see the release notes, §8), then:
   handedness for mirrored UVs (A3).
 - Two earlier hypotheses were wrong and are recorded as such rather than "fixed".
 - Native suite: 102/102 on the host, including 9 new cases; the previous 93 are unchanged and green.
+  Also clean under AddressSanitizer + UBSan.
 - Nothing here is device-verified. The knight file remains the open question in §6.
+
+### Build and artefacts
+
+| Fact | Value |
+| --- | --- |
+| Code commit | `11576df` (docs follow-up `2639ef2`, which the workflow skips by `paths-ignore`) |
+| CI run | [46429065291](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/runs/46429065291) — **success**: native tests, `assembleDebug testDebugUnitTest`, APK contents verify, release publish, wrapper smoke test |
+| APK | `debug-latest` release, `app-debug.apk`, 13,402,545 bytes |
+| SHA-256 | `50ac59c75271a7e5f5d8589ce85098e677f41608f5ef053b934c65802ab79211` |
+| Contents | arm64-v8a only, 8 shaders, plus the 7 sample GLBs under `assets/samples/m2/` (packaged by the standard asset merge; the workflow's verify step passed) |
+
+The release asset cannot be downloaded from this sandbox (`release-assets.githubusercontent.com`
+is not reachable), so the digest above is the one the publishing workflow printed for the asset it
+uploaded, not one recomputed here.
