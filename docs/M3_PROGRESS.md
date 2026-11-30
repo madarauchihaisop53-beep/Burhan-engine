@@ -26,8 +26,9 @@ Public behaviour is unchanged: same visuals, same commands, same JSON shapes plu
 | --- | --- |
 | Host suite, full clean rebuild, `-Wall -Wextra -Wpedantic` | **114 cases, 0 failures** (was 102) |
 | ThreadSanitizer (`-fsanitize=thread`) | **clean** — 0 warnings, 114/114 |
-| AddressSanitizer + UndefinedBehaviorSanitizer | **clean** — 0 reports (see the note on the final re-run below) |
+| AddressSanitizer + UndefinedBehaviorSanitizer | **clean** — 0 reports, 114/114 (final state) |
 | Native suite stability | 3 consecutive runs, 113/113 each; final state 114/114 |
+| CI run [46463716465](https://github.com/madarauchihaisop53-beep/Burhan-engine/actions/runs/46463716465) | **success** on `cc5707b` — arm64 build, host suite, APK `13,517,233 B`, sha256 `c25f184f…fd14a` |
 | Android/device | **not run in this session** (no device, no NDK here) — CI compiles arm64 and builds the APK |
 
 The TSan run earned its keep: it found a use-after-scope in `JobSystem::parallelFor` (a worker could
