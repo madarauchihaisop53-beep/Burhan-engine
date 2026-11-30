@@ -3,6 +3,11 @@
 Phased plan to reach the architecture in [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md),
 starting from the measured state in [M3_ASSESSMENT.md](M3_ASSESSMENT.md).
 
+> **Status (2026-11-30).** The owner approved a deliberately narrow first step, and that step is now
+> landed and verified: **P0-a — jobs, frame arenas, profiler** ([ADR 0005](adr/0005-core-runtime-foundation.md),
+> evidence in [M3_PROGRESS.md](M3_PROGRESS.md)). The rendering RHI (P0-b) is designed but **not
+> approved** and not started. The four decisions that shape the rest of this plan are recorded in §8.
+
 ## 1. Honest framing
 
 "Unity-class" is not a 12-month target, and any roadmap that claims otherwise is lying to you.
@@ -38,13 +43,22 @@ plus agent assistance, read the solo column; it is the realistic one.
 5. **Device verification is a checklist, not a claim.** Each phase ships a short A17 checklist.
 6. **A failed gate stops the phase**, and reports the failure — the M2 asset audit is the model.
 
+7. **Graphics first (owner decision).** P0 and P1 — and the high-end rendering work that was scheduled
+   for P8 (SSAO, TAA, SSR, volumetrics, GPU particles, GI probes) — move ahead of world scale, assets
+   and simulation where the dependency graph allows it. World scale (P2), the asset pipeline (P4) and
+   the simulation phase (P5) keep their order relative to each other but start later.
+8. **Each step is approved before it starts.** P0 was split into P0-a (runtime foundation: approved
+   and done) and P0-b (RHI + render graph: awaiting its own approval). No step inherits approval from
+   a neighbouring one.
+
 ## 3. Phase table
 
 | Phase | Name | Depends on | Effort (EW) | Gate (summary) |
 | --- | --- | --- | --- | --- |
-| P0 | Foundation: RHI, jobs, memory, reflection-lite, profiling, headless-RHI tests | — | 14–18 | engine renders through RHI; zero GL outside `rhi/gl`; no per-frame allocations; jobs tested |
-| P1 | Render graph, HDR pipeline, post chain, CSM, shader variants, material blocks | P0 | 12–16 | HDR + bloom + ACES verified; 2 cascades; variant count ≤ 6; draw CPU cost ≤ baseline |
-| P2 | World scale: ECS spike, transform cache, binary scenes, culling jobs, batching/instancing | P0 | 14–18 | 100k entities desktop / 20k mobile budgets; scene load 20k ≤ 150 ms; hierarchy delta ≤ 4 ms |
+| ~~P0-a~~ | ~~Runtime foundation: jobs, frame arenas, profiler~~ — **landed 2026-11-30** | — | 3–4 | arena/jobs/profiler tested, TSan+ASan clean, frame zones in `stats` (see [M3_PROGRESS.md](M3_PROGRESS.md)) |
+| P0-b | Rendering abstraction: RHI, render graph skeleton, reflection-lite, headless-RHI mock | P0-a | 11–14 | engine renders through RHI; zero GL outside `rhi/gl`; no per-frame allocations; jobs tested |
+| P1 | Render graph, HDR pipeline, post chain, CSM, shader variants, material blocks | P0-b | 12–16 | HDR + bloom + ACES verified; 2 cascades; variant count ≤ 6; draw CPU cost ≤ baseline |
+| P2 | World scale: ECS spike, transform cache, binary scenes, culling jobs, batching/instancing | P0-a | 14–18 | 100k entities desktop / 20k mobile budgets; scene load 20k ≤ 150 ms; hierarchy delta ≤ 4 ms |
 | P3 | Editor core: property registry, protocol v2, multi-select, prefabs v1, panels | P1, P2 | 12–16 | new component reaches the inspector with zero Kotlin changes; all commands undoable |
 | P4 | Asset pipeline: import settings, cook, compression, async, hot reload, packs | P2 | 12–16 | 100 MB asset imports with no frame > 16 ms; ASTC/BC7 in use; incremental cook |
 | P5 | Simulation v1: Jolt, animation + skinning, audio, navigation | P2, P4 | 20–26 | deterministic physics tests; skinned character; 3D audio; navmesh agent on terrain |
@@ -55,21 +69,35 @@ plus agent assistance, read the solo column; it is the realistic one.
 
 ## 4. Phase detail
 
-### P0 — Foundation (the phase that pays for everything else)
+### P0-a — Runtime foundation (landed 2026-11-30)
 
-**Goal:** a graphics abstraction the engine can grow into, and the core infrastructure every later
-phase assumes.
+Landed: `core/jobs` (deterministic `parallelFor`, nested dispatch inline, graceful thread-creation
+failure), `core/memory` (`Arena` with alignment, overflow accounting, storage retained on reset),
+`core/profile` (`BURHAN_PROFILE` zones, per-thread storage, merge on `endFrame`), renderer visibility
+pass on the pool, engine/editor frame zones, `cpu`/`jobs` blocks in `stats`, `castShadow` honoured by
+the shadow pass, allocation-free `Scene::worldMatrix`.
+
+Verified: **114 host cases** (was 102), **TSan clean**, **ASan+UBSan clean**, stable repeated runs. Not
+verified: anything on device (no device in this session); CI still owns the arm64/APK check. Details,
+measurements and the honest reading of them: [M3_PROGRESS.md](M3_PROGRESS.md).
+
+Deferred out of this step on purpose: reflection, binary serialization, allocation counters, Tracy
+bridge (reasons in [ADR 0005](adr/0005-core-runtime-foundation.md)).
+
+### P0-b — Rendering abstraction (awaiting approval)
+
+**Goal:** a graphics abstraction the engine can grow into, and the reflection/serialization core the
+inspector assumes.
 
 Deliverables:
 
-- `core/jobs`: thread pool, job graph with dependencies, `parallel_for`, main/render affinity
-  guarantees.
-- `core/memory`: frame arena, linear arena, tagged budgets, allocation counters in debug.
+- `core/jobs`: dependency-aware dispatch on top of the landed pool (job graph, main/render affinity).
+- `core/memory`: tagged budgets and debug allocation counters on top of the landed `Arena`.
 - `core/reflect`: registration macros producing type/field metadata (name, type, range, category,
   default) for components, materials and settings.
 - `core/serialize`: versioned binary writer/reader with chunk framing (used later by scenes/packs).
-- `core/profile`: scoped CPU timers, counters, global frame stat struct, optional Tracy bridge
-  (off by default on Android debug builds).
+- `core/profile`: counters, a global frame stat struct, optional Tracy bridge (off by default on
+  Android debug builds) — scoped CPU timers and zones already landed in P0-a.
 - `rhi`: `Device`, `CmdList`, resource/pipeline handles, capability query, format table.
 - `rhi/gl`: ES 3.0 backend implemented over the existing `GlApi` table (no behaviour change yet).
 - `rhi/null` (mock) backend ported from `tests/mock_gl.hpp`, recording at RHI level.
@@ -77,12 +105,14 @@ Deliverables:
 
 Exit criteria (measurable):
 
-- The 102 existing native cases still pass; the mock-GL-based renderer tests are re-pointed at the
+- The 114 existing native cases still pass; the mock-GL-based renderer tests are re-pointed at the
   RHI mock and still assert the same call ordering.
 - `grep -rn "GlApi\|gl::"` outside `rhi/gl` returns nothing in engine code (test-enforced).
-- Allocation counter is 0 per frame for a static 5k-entity scene at steady state.
+- Allocation counter is 0 per frame for a static 5k-entity scene at steady state. (Baseline to beat:
+  the P0-a profile puts ~2.1 ms of a 4k-draw frame in `collect`, half of it traversal.)
 - Job system: parallel_for over 100k items is ≥ 3× faster than serial on 4 cores in a host test;
-  no data races under TSan in a stress test.
+  no data races under TSan in a stress test. *Already true for the landed pool: TSan clean, and the
+  2-thread sandbox shows 1.02–1.05× on culling, which is why the 3× gate is stated for 4 cores.*
 - A17: same visual result as `8833007` (device checklist), same APK size ±5%.
 
 Risk: the RHI surface may be too thin for Vulkan later (e.g. forgetting barriers or descriptor
@@ -100,8 +130,9 @@ PBR program; per-material texture flags removed from the fragment hot path; `cas
 light-frustum culling in the shadow pass; spot lights implemented (angle + attenuation).
 
 Exit criteria: golden images (if the CI software-GL spike succeeds) or device screenshots for
-HDR/bloom/shadow cases; CPU cost per frame ≤ P0 baseline for the same scene; shadow pass draws only
-culled casters (assert in a test); no regressions in the 102 cases.
+HDR/bloom/shadow cases; CPU cost per frame ≤ P0 baseline for the same scene (the `cpu.zones` data
+already exported by `stats` is the baseline); shadow pass draws only culled casters (assert in a
+test); no regressions in the 114 cases.
 
 Risk: software GL in CI may be unavailable → fallback: golden-image tests run locally/on device and
 the CI keeps call-order tests. Stated in the phase report either way.
@@ -256,27 +287,36 @@ Tier 0 thresholds are enforced by tests, so the phone cannot silently fall off t
 | Scope creep into "Unity parity now" | high | phase gates; P8/P9 are explicitly later | always |
 | No GPU in the dev sandbox | high | device checklists + software-GL CI spike; label unverified | P1 |
 
-## 8. Decisions needed before P0 starts
+## 8. Decisions taken
 
-1. **Scope confirmation**: this roadmap (mid-tier engine, P0→P8 ≈ 136–182 EW) as the target, with
-   Unity parity as a long-term direction rather than a committed deliverable.
-2. **P0 go-ahead**: RHI + core infrastructure is the recommended first phase. It changes internals
-   and touches almost every rendering file, but changes no user-visible behaviour.
-3. **World storage**: approve the flecs spike in P2 (with the in-house fallback) or mandate an
-   in-house sparse-set from the start.
-4. **Editor frontends**: keep Compose as the only shell for now (desktop shell decided at P6), or
-   plan a shared UI layer earlier.
-5. **Platform order after Android**: Linux/Windows first (Vulkan) or macOS/Metal? Recommendation:
-   Linux CI first (cheap to test), Windows next, macOS later.
+All four were answered by the owner on 2026-11-30 and are now constraints on this plan, not open
+questions.
 
-## 9. Immediate next actions (on approval)
+| # | Question | Decision | Effect on this plan |
+| --- | --- | --- | --- |
+| 1 | Scope and ordering: mid-tier engine by phases, or graphics first? | **Graphics first.** P0 + P1 and the high-end rendering work from P8 are front-loaded; world scale, assets and simulation start later. | §2 rule 7; §3 table keeps P2/P4/P5 numbering but their start moves behind the graphics phases. Total effort unchanged (§1). |
+| 2 | P0 go-ahead for RHI + core infrastructure in one step? | **Smaller first step.** P0-a = jobs + arenas + profiler only. **P0-b (RHI) is not approved** and needs its own go-ahead. | P0 row split; P0-a landed with its own evidence page. |
+| 3 | World storage: flecs spike or in-house sparse set? | **Decide at P2.** No flecs commit now; the `World` façade plan stays open. | ADR 0003 stays "proposed"; P2 gate unchanged. |
+| 4 | Platform order after Android. | **Linux, then Windows**, then macOS/Metal. | P6 is re-ordered accordingly: SDL3 + Vulkan on Linux CI first. |
 
-1. ADR 0002/0003/0004 reviewed and accepted (this turn's documents).
-2. P0 kickoff: `rhi/` headers + `rhi/gl` over the existing `GlApi`, `rhi/null` mock, jobs, arenas,
-   reflection registry, profiler zones — each landed with tests, no visual change.
-3. CI additions: RHI-level mock tests, allocation-counter test, TSAN job test, and the
-   software-GL golden-image spike.
-4. Status docs updated per merge; A17 checklist re-run at each phase boundary.
+Still open (not needed to continue):
 
-Nothing in this roadmap starts until those decisions are given. No merge, no rewrite, no removal of
-working code happens without approval.
+1. **P0-b approval** — the RHI + render-graph skeleton per [ADR 0002](adr/0002-render-hardware-interface.md).
+2. **Editor frontends** — Compose-only until the desktop shell decision at P6.
+3. **Effect budget** — how much of the frame the P1/P8 effects may take on Tier 0 (the profile JSON
+   `cpu.zones` makes this measurable now).
+
+## 9. Immediate next actions
+
+1. **P0-b approval** (blocked on the owner): `rhi/` headers + `rhi/gl` over the existing `GlApi`,
+   `rhi/null` mock, then the passes moved behind the RHI with the 114 cases green and no visual change.
+2. Meanwhile, in the *unlocked* part of the graphics-first order: the shadow-pass caster culling and
+   spot-light fix are small, testable and independent of the RHI — they belong to P1 but need no new
+   abstraction, so they can land before P0-b if approved.
+3. CI additions as each lands: sanitizer job (the local TSan/ASan runs are reproducible in CI),
+   budget assertions on `cpu.zones`, and the software-GL golden-image spike.
+4. Status docs updated per merge (`docs/M3_PROGRESS.md`, `docs/STATUS.md`); A17 checklist re-run at
+   each phase boundary.
+
+Nothing beyond P0-a starts until the matching approval is given. No merge, no rewrite, no removal of
+working code happens without it.

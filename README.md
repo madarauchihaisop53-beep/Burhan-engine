@@ -4,10 +4,11 @@ An AI-native, Android-first 3D game engine. It is a real native Android applicat
 editor shell, C++ engine core, OpenGL ES 3.0 renderer, and an AI agent that changes the scene
 through the engine's own documented tools — never through screenshots or mocked UI.
 
-> **Status: milestone 1.** The native engine builds and passes 72 host tests. The Android
-> project is complete but **has not been built into an APK here**: this development sandbox has
-> no JDK, Android SDK, NDK or Gradle. See [`docs/STATUS.md`](docs/STATUS.md) for exactly what was
-> and was not verified.
+> **Status: M3 in progress.** The native engine builds and passes **114 host tests** (clean under
+> TSan and ASan/UBSan); the latest APK is built by CI and published on the releases page. The M3
+> runtime foundation has landed — see [`docs/M3_PROGRESS.md`](docs/M3_PROGRESS.md). This sandbox
+> still has no JDK/Android SDK/NDK, so the APK evidence comes from CI, not from here:
+> [`docs/STATUS.md`](docs/STATUS.md) lists what is and is not verified.
 
 ## What exists
 
@@ -25,11 +26,11 @@ through the engine's own documented tools — never through screenshots or mocke
 
 ```
 app/src/main/cpp/            native engine (CMake, also builds on the host)
-  core/ math/ rendering/     logging, math, GL abstraction, PBR renderer
+  core/ math/ rendering/     logging, arenas, job pool, profiler, GL abstraction, PBR renderer
   scene/ assets/             entities, undo, serializer, glTF, asset database
   physics/ scripting/ ai/    solver, Lua runtime, tool registry & built-in tools
   runtime/ editor_bridge/    engine orchestration, JSON command surface, JNI
-  tests/                     72 host test cases + recording GL mock
+  tests/                     114 host test cases + recording GL mock
 app/src/main/java/...        Kotlin editor (Compose UI, GL surface, AI agent, Keystore)
 app/src/main/assets/shaders  GLSL ES 3.0 shaders (validated with glslang)
 docs/                        architecture, roadmap, status, command protocol
@@ -95,12 +96,14 @@ not a device test — see `docs/STATUS.md`.
 ## Tests
 
 ```bash
-./scripts/verify-native.sh      # host build + 74 native tests + Android source type-check
+./scripts/verify-native.sh      # host build + native test suite + Android source type-check
 ./scripts/verify-arm64-abi.sh   # ARM64 (device ABI) compile + link + JNI export check
 ./gradlew testDebugUnitTest     # Kotlin unit tests (project store, provider config)
 ```
 
-Status and the exact list of what is and is not verified: [`docs/STATUS.md`](docs/STATUS.md).
+Status and the exact list of what is and is not verified: [`docs/STATUS.md`](docs/STATUS.md). The
+current engine milestone (M3) has its own plan, decisions and evidence:
+[`docs/M3_ROADMAP.md`](docs/M3_ROADMAP.md) and [`docs/M3_PROGRESS.md`](docs/M3_PROGRESS.md).
 
 ## Design principles
 

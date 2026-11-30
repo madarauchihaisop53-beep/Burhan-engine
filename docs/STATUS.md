@@ -1,5 +1,9 @@
 # Status
 
+> **Current milestone: M3.** The P0-a runtime slice (jobs, frame arenas, profiler) has landed on top
+> of everything below; see [`M3_PROGRESS.md`](M3_PROGRESS.md) for what changed and what was measured.
+> This page still describes the M1.5 packaging state, which remains accurate.
+
 _Milestone 1.5 — a real, installable APK. **An APK now exists and has been verified as a package.**
 It has not been installed or launched on a physical device, because no device is reachable from
 this environment (see §5)._
@@ -34,8 +38,9 @@ These are no longer claims — they ran:
 - **Kotlin unit tests passed.** `testDebugUnitTest` (project management, AI provider defaults).
 - **Native engine compiled for arm64-v8a with the real NDK 27** and was packaged as
   `lib/arm64-v8a/libburhan_engine.so` by the CMake external build.
-- **Native host suite passed on the runner**: 74/74 at that time (102/102 as of `11576df`), including the Android translation-unit
-  type-check.
+- **Native host suite passed on the runner**: 74/74 at that time (102/102 as of `11576df`, **114/114**
+  after the M3 P0-a slice — also clean under TSan and ASan/UBSan on the host), including the Android
+  translation-unit type-check.
 - **The package is well formed**: aapt2 read the manifest, the ABI directory exists, shaders are
   packaged under `assets/shaders/`.
 - **The Gradle wrapper bootstrap works**: `./gradlew --version` succeeded on the runner with the
