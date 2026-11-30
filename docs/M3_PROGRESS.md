@@ -55,10 +55,12 @@ for the ratio between passes; per-thread throughput on an A17 is roughly 2–3×
 
 | Draws | serial | with pool | ratio |
 | --- | --- | --- | --- |
-| 1,000 | 0.45 ms | 0.49 ms | 0.93× (below the 256-draw gate, stays serial) |
-| 4,000 | 1.79 ms | 1.75 ms | 1.02× |
-| 10,000 | 3.55 ms | 3.41 ms | 1.04× |
-| 20,000 | 5.96 ms | 5.68 ms | 1.05× |
+| 1,000 | 0.45 ms | 0.48 ms | 0.94× (below the 256-draw gate, stays serial) |
+| 4,000 | 1.80 ms | 1.78 ms | 1.01× |
+| 10,000 | 3.74 ms | 3.63 ms | 1.03× |
+| 20,000 | 6.16 ms | 5.74 ms | 1.07× |
+
+Run-to-run variance on this shared host is roughly ±5%; only the trend and the ratio are worth reading.
 
 Honest reading: with a single worker there is almost nothing to win, and the frame is not cull-bound.
 The pool earns its keep on cores 3–4 and on the heavier per-item work that arrives later (skinning,
@@ -68,8 +70,8 @@ caster culling, animation), not on frustum tests alone.
 
 | Scene | frame | `collect` | `opaque` | `shadow` | `cull` | dispatch |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1,000 draws | 0.66 ms | 0.66 ms | 0.40 ms | 0.036 ms | 0.057 ms | 1 × 8 chunks |
-| 4,000 draws | 2.10 ms | 2.10 ms | 1.11 ms | 0.150 ms | 0.117 ms | 1 × 32 chunks |
+| 1,000 draws | 0.67 ms | 0.67 ms | 0.41 ms | 0.034 ms | 0.062 ms | 1 × 8 chunks |
+| 4,000 draws | 2.17 ms | 2.17 ms | 1.06 ms | 0.137 ms | 0.174 ms | 1 × 32 chunks |
 
 The useful conclusion is what the profiler says out loud: **traversal/submission is about half the
 CPU frame, culling is ~5%.** So the next CPU-side win is the draw-list and transform path (arena +
