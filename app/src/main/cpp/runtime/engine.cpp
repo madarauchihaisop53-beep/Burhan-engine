@@ -40,6 +40,12 @@ Status Engine::initialize(const EngineConfig& config) {
     const Status indexStatus = assets_.loadIndex(config_.assetIndexPath);
     if (!indexStatus) {
         BURHAN_DEBUG(kTag, "no asset index yet (" << indexStatus.error << ")");
+    } else {
+        // The index stores ids and paths, not geometry. Without re-parsing the model files, a
+        // scene saved with an imported model reloads with its entities but no mesh data, and the
+        // model silently disappears - which is exactly what "the asset vanishes after restart"
+        // looked like. Registration is by path, so the saved asset ids stay valid.
+        assets_.restoreModelData();
     }
 
     if (!config_.projectFiles->exists(config_.defaultScenePath)) {

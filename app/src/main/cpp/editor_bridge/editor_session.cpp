@@ -278,7 +278,21 @@ Json EditorSession::handleCommand(const Json& command) {
         if (!imported->entities.empty()) {
             scene.select(imported->entities.front());
         }
-        engine_.saveAssetIndex();
+        // Durability. The asset index alone is not enough: it stores ids and paths, so after a
+        // restart the meshes could not be resolved and the model vanished. Save the scene (the
+        // entity graph) and the geometry index together, report a failure instead of pretending
+        // success, and frame the camera so an import of unknown size is visible immediately.
+        const Status sceneSaved = engine_.saveScene();
+        const Status indexSaved = engine_.saveAssetIndex();
+        if (!sceneSaved) {
+            return errorJson("imported, but the scene could not be saved: " + sceneSaved.error);
+        }
+        if (!indexSaved) {
+            return errorJson("imported, but the asset index could not be saved: " + indexSaved.error);
+        }
+        if (!imported->entities.empty()) {
+            focusOn(imported->entities.front());
+        }
         return okJson(data);
     }
     if (cmd == "undo") {
@@ -383,12 +397,7 @@ Json EditorSession::handleCommand(const Json& command) {
         if (selected == kInvalidEntity) {
             return errorJson("nothing selected");
         }
-        const AABB bounds = scene.worldBounds(selected);
-        if (bounds.valid) {
-            engine_.camera().focusOn(bounds.center(), bounds.radius());
-        } else {
-            engine_.camera().focusOn(scene.worldPosition(selected), 2.0f);
-        }
+        focusOn(selected);
         return okJson(Json{{"focused", idToHex(selected)}});
     }
     if (cmd == "camera") {
@@ -636,6 +645,18 @@ Json EditorSession::viewportEvent(const Json& event) {
         return okJson(Json{{"distance", camera.distance()}});
     }
     return errorJson("unknown viewport event: " + type);
+}
+
+void EditorSession::focusOn(EntityId id) {
+    if (id == kInvalidEntity) {
+        return;
+    }
+    const AABB bounds = engine_.scene().worldBounds(id);
+    if (bounds.valid) {
+        engine_.camera().focusOn(bounds.center(), bounds.radius());
+    } else {
+        engine_.camera().focusOn(engine_.scene().worldPosition(id), 2.0f);
+    }
 }
 
 }  // namespace burhan

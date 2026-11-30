@@ -178,3 +178,87 @@ TEST(procedural_meshes_are_well_formed) {
     EXPECT_TRUE(grid.topology == PrimitiveTopology::Lines);
     EXPECT_EQ(0u, grid.indices.size() % 2u);
 }
+
+// Source-level guard for the PBR lighting terms. The mock GL records calls but cannot shade, so
+// this cannot prove how a metal *looks* (that needs a device screenshot); it does pin the
+// specific terms whose absence made metals read as black under ambient-only lighting.
+TEST(pbr_shader_has_metallic_aware_environment_terms) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("pbr.frag", &source));
+    // Split-sum environment BRDF approximation must exist, otherwise metals get no ambient specular.
+    EXPECT_TRUE(source.find("envBRDFApprox") != std::string::npos);
+    EXPECT_TRUE(source.find("exp2(-9.28") != std::string::npos);
+    // Diffuse ambient must be damped by metallic-ness instead of tinting metal with albedo.
+    EXPECT_TRUE(source.find("albedo * (1.0 - metallic)") != std::string::npos);
+    // The metallic-roughness map must drive both channels, not just be sampled.
+    EXPECT_TRUE(source.find("roughness *= mr.g") != std::string::npos);
+    EXPECT_TRUE(source.find("metallic *= mr.b") != std::string::npos);
+    // Shadows must gate the directional term.
+    EXPECT_TRUE(source.find("shadowVisibility(n, l)") != std::string::npos);
+    // Tone mapping stays in place so HDR values do not clip to white.
+    EXPECT_TRUE(source.find("acesFilm") != std::string::npos);
+}
+
+// Controlled lighting scene: one directional key light with shadows, two point lights, and three
+// draws covering the material cases that matter (metal, rough dielectric, textured). This pins the
+// plumbing - every light and shadow uniform is bound and every draw is submitted - on the mock GL
+// API. Actual pixel response (is the metal bright? are the shadows crisp?) needs a device.
+TEST(renderer_lighting_scene_directional_point_and_shadows) {
+    RendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(1280, 720);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+
+    PbrMaterial metal;
+    metal.name = "Metal";
+    metal.baseColor = glm::vec3(0.944f, 0.776f, 0.373f);
+    metal.metallic = 1.0f;
+    metal.roughness = 0.15f;
+
+    PbrMaterial dielectric;
+    dielectric.name = "Dielectric";
+    dielectric.baseColor = glm::vec3(0.85f);
+    dielectric.metallic = 0.0f;
+    dielectric.roughness = 0.9f;
+
+    fixture.renderer.beginFrame();
+    const GpuMesh* meshes[3] = {&fixture.renderer.cubeMesh(), &fixture.renderer.sphereMesh(),
+                                &fixture.renderer.cubeMesh()};
+    const PbrMaterial* materials[3] = {&metal, &dielectric, &metal};
+    for (int i = 0; i < 3; ++i) {
+        DrawItem item;
+        item.entity = static_cast<EntityId>(i + 1);
+        item.mesh = meshes[i];
+        item.material = materials[i];
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(i) * 2.0f - 2.0f, 0.0f, 0.0f));
+        fixture.renderer.submit(item);
+    }
+
+    DirectionalLight key;
+    key.direction = glm::normalize(glm::vec3(-0.4f, -1.0f, -0.6f));
+    key.color = glm::vec3(1.0f);
+    key.intensity = 3.0f;
+    key.castShadow = true;
+
+    std::vector<PointLight> points(2);
+    points[0].position = glm::vec3(-1.5f, 1.0f, 1.5f);
+    points[0].color = glm::vec3(1.0f, 0.6f, 0.3f);
+    points[0].intensity = 12.0f;
+    points[0].range = 8.0f;
+    points[1].position = glm::vec3(2.0f, 1.5f, 1.0f);
+    points[1].color = glm::vec3(0.4f, 0.7f, 1.0f);
+    points[1].intensity = 10.0f;
+    points[1].range = 8.0f;
+
+    const RenderStats stats = fixture.renderer.render(camera, key, points);
+    EXPECT_EQ(3, stats.submitted);
+    EXPECT_EQ(3, stats.drawn);
+    EXPECT_EQ(2, stats.pointLights);
+    EXPECT_TRUE(stats.shadowPass);
+    EXPECT_TRUE(stats.triangles > 0);
+    // Shadow pass + main pass, so at least one draw call per pass per visible mesh.
+    EXPECT_TRUE(stats.drawCalls >= 3);
+    EXPECT_TRUE(stats.shadowDrawCalls >= 3);
+}

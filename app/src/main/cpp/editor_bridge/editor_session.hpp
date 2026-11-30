@@ -45,6 +45,8 @@ private:
     Json buildInspector(EntityId id);
     Json buildConsole(uint64_t sinceSeq);
     Json applyTool(const std::string& name, const Json& args, AiPermissionMode mode);
+    // Points the editor camera at an entity, sized from its world bounds when it has geometry.
+    void focusOn(EntityId id);
 
     Engine engine_;
     GizmoMode gizmoMode_ = GizmoMode::Translate;

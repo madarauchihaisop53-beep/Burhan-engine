@@ -102,6 +102,20 @@ float shadowVisibility(vec3 normal, vec3 lightDir) {
     return sum / 9.0;
 }
 
+// Analytic approximation of the split-sum environment BRDF (Karis, "Physically Based Shading
+// on Mobile"). There is no reflection probe or prefiltered IBL chain yet, so the hemisphere
+// term below is the only environment radiance available. Without this term a metal gets no
+// ambient specular at all: its diffuse colour is multiplied by (1 - metallic), so a metallic
+// material lit by ambient only came out near black. This approximates the missing GGX
+// integral rather than inventing a light.
+vec2 envBRDFApprox(float roughness, float nDotV) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * nDotV)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a004 + r.zw;
+}
+
 vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float metallic, float roughness, vec3 f0) {
     vec3 h = normalize(v + l);
     float nDotL = max(dot(n, l), 0.0);
@@ -169,8 +183,14 @@ void main() {
         outgoing += shade(n, v, plDir, radiance, albedo, metallic, roughness, f0);
     }
 
-    // Hemispherical ambient approximation of image based lighting
-    vec3 ambient = mix(uGroundColor, uSkyColor, 0.5 + 0.5 * n.y) * albedo * uAmbientIntensity;
+    // Hemispherical ambient approximation of image based lighting: diffuse from the surface
+    // facing the sky, specular from the split-sum approximation above.
+    vec3 envRadiance = mix(uGroundColor, uSkyColor, 0.5 + 0.5 * n.y) * uAmbientIntensity;
+    float nDotV = max(dot(n, v), 0.0);
+    vec2 envBrdf = envBRDFApprox(roughness, nDotV);
+    vec3 ambientDiffuse = envRadiance * albedo * (1.0 - metallic);
+    vec3 ambientSpecular = envRadiance * (f0 * envBrdf.x + envBrdf.y);
+    vec3 ambient = ambientDiffuse + ambientSpecular;
     vec3 emissive = uEmissiveFactor;
     if (uHasEmissiveTex == 1) {
         emissive *= texture(uEmissiveTex, vUv).rgb;

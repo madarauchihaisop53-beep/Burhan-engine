@@ -101,6 +101,9 @@ public:
     const GltfModel* model(AssetId modelAsset) const;
     // Creates entities for a previously imported model. Returns the created roots.
     std::vector<EntityId> instantiateModel(Scene& scene, AssetId modelAsset, EntityId parent = kInvalidEntity);
+    // Re-parses every model file referenced by the loaded index so saved scenes can still
+    // resolve their meshes after a restart. Ids are preserved (registration is by path).
+    Status restoreModelData();
 
     // --- GPU resources --------------------------------------------------------
     const GpuMesh* mesh(const GlApi& gl, AssetId id, std::string* error = nullptr);
