@@ -250,6 +250,10 @@ the earlier local crash was a stale-object ABI mismatch in my own scratch build,
 | --- | --- | --- |
 | 46396882134 | `da147b2` engine + bridge | **success** |
 | 46397043837 | `8f6587d` editor UI | **success** — native tests, `assembleDebug testDebugUnitTest`, APK verify, release publish, wrapper smoke test all green |
+| 46397853879 | `f5bf10d` load guard + 93rd case | **success** — every step green (only the failure-diagnostics publisher is skipped, as designed) |
+
+APK at the final commit `f5bf10d`: 13,378,726 bytes · sha256
+`6e8b215f35b7b51b337b71c304f80cc0f903898798d49e674ced083966cbf31d`.
 
 ### Performance — measured vs estimated
 
