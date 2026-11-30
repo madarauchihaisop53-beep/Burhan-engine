@@ -298,3 +298,88 @@ budget (≥30 fps, p95 ≤ 33 ms at 200 entities) remains unproven on hardware.
   Activity's ViewModel; configuration changes keep it, process death does not. The scene reloads
   from disk, which is the right recovery, but a half-played session is not resumed.
 * **No device verification.** Nothing was installed or measured on a phone for this stage.
+
+---
+
+## Stage 2.5 — Intermittent button input (defect report from the A17)
+
+Full investigation: `docs/M2_INPUT_AUDIT.md` (written before any code change). This section
+records the fix and its status.
+
+### Root cause
+
+The editor window is edge-to-edge — enforced by the platform on Android 15+ for `targetSdk 35` —
+and the app applied **no window insets anywhere**. The Compose tree therefore started at `y = 0`
+of the window, so toolbar row 1 (Play/Pause/Stop, Save, Undo/Redo, Settings, Close) and the
+console handle were drawn inside the status-bar and navigation-bar strips. Those strips belong to
+**system windows**, which receive the touch before the app does. Row 1 is 38 dp tall and a status
+bar is 24–32 dp, so roughly the top two-thirds of every transport chip was a dead zone — which is
+exactly why some taps worked and others produced nothing at all.
+
+The silence had two independent causes: a lost touch never reaches the app, and a command that
+reached the app but could not be sent was dropped without a message (`EditorViewModel.send()`
+returned early), plus an identical error was suppressed for 1.5 s by `MessageLedger`.
+
+### What changed
+
+| Change | File |
+| --- | --- |
+| `enableEdgeToEdge(SystemBarStyle.dark(TRANSPARENT))` + `WindowInsets.safeDrawing` padding on the screen root | `EditorActivity`, `MainActivity` |
+| Pure readiness gate; a user-initiated command that cannot be sent reports an error instead of vanishing | `shell/CommandGate.kt`, `EditorViewModel` |
+| A failed user tap always reports, even inside the de-duplication window (which still protects the 1 Hz refresh loop) | `EditorViewModel.emit/reportError` |
+| `InputTrace` boundary tracer: chip press + window coordinates, layout insets, command queued, command dropped with reason, native reply, viewport touch | `InputTrace.kt`, `PanelChip`, `EngineSurfaceView`, `EditorViewModel` |
+
+Button sizes, the layout model and the renderer were **not** touched, per instruction.
+
+### Tests
+
+| Check | Result |
+| --- | --- |
+| `CommandGateTest` (new) | 10 JVM cases: readiness truth table, distinct reasons, the user-initiated set, quiet refresh commands |
+| Kotlin suite | 73 cases (63 + 10) |
+| Native suite | 93 / 93 (no native code touched) |
+| Shader checks | 8 / 8 |
+
+### CI
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| 46404563992 | `bd53e39` | **failure** — my own Compose API mistakes: `WindowInsets.safeDrawing` read inside `LaunchedEffect` (it is a `@Composable` getter) and `calculateLeftPadding()` without a `LayoutDirection` in Compose 1.7 |
+| 46405109835 | `e9a1178` | **success** — native tests, `testDebugUnitTest`, APK verify, release publish, smoke test |
+
+APK `debug-latest` at `e9a1178`: 13,378,726 bytes · sha256
+`5663211e35ed3dab6afac019301edf4cb5bbf4bb0bfe01ad26a9067cb64aefc2`.
+
+The failure was diagnosed from the workflow's `::error::` annotations (Kotlin diagnostics in the
+PR comment are truncated to the log tail; check-run annotations carry the file, line and message).
+
+### Device verification — required, not yet performed
+
+No device is attached to this environment, so the fix is verified by build, tests and static
+reasoning only. On the A17, with the trace enabled:
+
+```
+adb shell setprop log.tag.BurhanInput DEBUG
+adb logcat -s BurhanInput
+```
+
+1. A working tap must print `tap 'Play'` then `queued 'play'` then `reply 'play' ok`.
+2. A tap that produces **no** `tap` line means the touch never reached Compose — the trace's
+   `layout … insets t=… b=…` line then says how tall the strips are; if that recurs after this
+   fix, the touch is being consumed by something other than the system bars and the log localises
+   it immediately.
+3. Run the full matrix: Play, Pause, Resume, Stop, Save, Undo, Redo, Settings, panel toggles,
+   drawers, console expanded/collapsed, rapid repeated taps, portrait and landscape.
+4. Expected improvements to confirm: portrait equals landscape, top and bottom halves of a chip
+   behave the same, and the project/scene name no longer sits under the clock.
+
+### Known limitations after this fix
+
+* **Chips are still ~26 dp tall** (below the 48 dp touch-target guideline) and the toolbar is
+  still a horizontally scrolling row, so a finger that drifts more than the touch slop starts a
+  scroll and cancels the click. This is I3 in the audit; it belongs with the Stage 4 input work,
+  and enlarging chips would have masked the cause instead of fixing it.
+* **The keyboard now shrinks the editor** (`safeDrawing` includes the IME), which is correct but
+  new: the AI panel's input stays visible instead of being covered.
+* **`enableEdgeToEdge` applies to both activities.** On API < 35 the app now also draws behind the
+  bars and pads them out itself, so the contract is identical on every version.
