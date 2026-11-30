@@ -1,0 +1,82 @@
+# ADR 0002 — Render hardware interface (RHI) and render graph
+
+- **Status:** proposed (needs approval; nothing implemented yet)
+- **Context:** M3 assessment, findings R1–R3 (see [../M3_ASSESSMENT.md](../M3_ASSESSMENT.md))
+- **Supersedes:** the comment in `rendering/gl_api.hpp` claiming a Vulkan backend "can hide behind
+  the same Renderer interface" — it cannot today, because `Renderer` speaks GL.
+
+## Problem
+
+Every rendering call site in the engine is GL-shaped: `Renderer::drawOpaquePass` calls
+`gl.Enable(gl::kBlend)`, binds textures per material, and relies on default state that Vulkan does
+not have. `GlApi` is a *function table*, not an abstraction: it exists so the engine can build and
+test without linking `libGLESv3` and so tests can record calls. It gives no portability.
+
+Consequences today:
+
+- Adding Vulkan, Metal or desktop GL means rewriting `renderer.cpp`, `shadow_map.cpp`, `texture.cpp`,
+  `mesh.cpp` and every future pass.
+- There is no place to put a new pass: pass order is hard-coded in `Renderer::render()`.
+- Post-processing has nowhere to live (finding R3: LDR default framebuffer, tone mapping per
+  fragment).
+- Every draw costs ~30 individual uniform uploads because there are no uniform blocks.
+
+## Decision
+
+1. Introduce `rhi::Device` (explicit, handle-based) as the only graphics API the engine sees.
+2. Implement `rhi/gl` first, over the existing `GlApi` table, so the loader and shader path do not
+   change and the A17 keeps working throughout.
+3. Introduce a render graph whose passes declare the resources they read/write; the graph orders
+   passes, pools transient targets, and emits (Vulkan) barriers. The GL backend translates target
+   requests into framebuffers internally.
+4. Move the current four programs into passes: `shadow.directional`, `opaque`, `sky`, `overlay`, and
+   add `post.*` targets.
+5. Uniform data moves to blocks (frame / view / material / object) uploaded from a frame arena.
+6. Capabilities (`rhi::Capabilities`) — not `#ifdef` — select quality tiers and available features.
+7. Keep the mock backend, re-pointed at RHI level, so the existing host tests keep asserting call
+   order without a GPU.
+
+Reference sketch and tier table: [../M3_TARGET_ARCHITECTURE.md](../M3_TARGET_ARCHITECTURE.md) §4–§6.
+
+## Consequences
+
+**Good**
+
+- Vulkan/high-end work becomes a backend (~8–12 EW) instead of a rewrite of the renderer.
+- New effects (bloom, SSAO, TAA, volumetrics) are passes with declared inputs; debug views come free
+  from the graph.
+- Uniform blocks cut CPU cost per draw; instancing/batching follows naturally (P2).
+- Per-tier quality becomes data (a profile), so the A17 keeps running the same engine.
+
+**Cost / risks**
+
+- Almost every file under `rendering/` is touched during P0. No user-visible behaviour changes, but
+  it is the largest internal change in the project so far.
+- The contract can be wrong in ways only Vulkan reveals. Mitigation: a throw-away Vulkan triangle
+  spike inside P0 validates handles, barriers, descriptors and pipeline state before P6 commits.
+- GL state leakage must be eliminated: the GL backend has to set full state per pipeline, or GL and
+  Vulkan render differently. Golden images (P1 spike) or device comparisons are the check.
+
+## Alternatives considered
+
+| Alternative | Why rejected |
+| --- | --- |
+| Keep `GlApi`, add GL ES 3.2 features only | Caps the engine at GL forever; desktop and Vulkan become impossible without the same rewrite later |
+| Adopt an existing RHI (BGFX, Diligent, Filament) | BGFX is a rendering abstraction, not an engine RHI, and adds a large shader toolchain; Diligent/Filament are heavy relative to a 12k-line engine; ownership and licence surface grow. Revisit if P6 shows our RHI is not carrying its weight. |
+| Write the Vulkan backend first and keep GL as a fallback | Doubles risk on the device we actually test; the A17 is GL ES 3.0 only |
+| Add post effects directly to the current renderer | Every effect hand-manages state and framebuffers; the graph must exist first |
+
+## Migration plan (strangler)
+
+1. P0: land `rhi/`, `rhi/gl`, `rhi/null`, and a `Renderer` internals rewrite; public API and tests
+   unchanged; visual parity checked on the A17.
+2. P1: add the graph and the post chain; delete hand-coded pass ordering.
+3. P2: add batching/instancing through RHI buffers.
+4. P6: add `rhi/vk`; GL becomes the compatibility backend for older devices.
+
+## Acceptance
+
+- No `GlApi`/`gl::` references outside `rhi/gl` in engine code (test-enforced).
+- Existing native suite green; renderer tests re-pointed at the RHI mock.
+- A17 visual parity checklist passed and recorded.
+- P0 exit criteria in [../M3_ROADMAP.md](../M3_ROADMAP.md) §4 met.
