@@ -36,21 +36,15 @@ object InputTrace {
         Log.d(TAG, "tap '$control' at x=${xInWindow ?: -1f} y=${yInWindow ?: -1f} (window px)")
     }
 
-    /** Layout facts, so a tap line can be compared with the area owned by the system. */
-    fun layout(
-        shellWidthPx: Int,
-        shellHeightPx: Int,
-        insetTopPx: Int,
-        insetBottomPx: Int,
-        insetLeftPx: Int,
-        insetRightPx: Int
-    ) {
+    /**
+     * Layout facts, so a tap line can be compared with the area owned by the system.
+     *
+     * Only the vertical insets are logged: they are what the status bar and the navigation bar
+     * occupy, and they are the strips that used to swallow taps.
+     */
+    fun layout(shellWidthPx: Int, shellHeightPx: Int, insetTopPx: Int, insetBottomPx: Int) {
         if (!enabled()) return
-        Log.d(
-            TAG,
-            "layout shell=${shellWidthPx}x${shellHeightPx}px " +
-                "insets t=$insetTopPx b=$insetBottomPx l=$insetLeftPx r=$insetRightPx px"
-        )
+        Log.d(TAG, "layout shell=${shellWidthPx}x${shellHeightPx}px insets t=$insetTopPx b=$insetBottomPx px")
     }
 
     /** A command left the ViewModel for the GL thread. */

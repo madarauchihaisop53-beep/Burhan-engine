@@ -252,20 +252,16 @@ private fun EditorScreen(
     // Pause, Stop, Save, Undo, Redo, Settings) sits inside the status-bar strip, where the
     // system consumes the touch before Compose sees it - the "dead button" defect.
     val density = LocalDensity.current
-    LaunchedEffect(
-        WindowInsets.safeDrawing,
-        layout.breakpoint,
-        configuration.screenWidthDp,
-        configuration.screenHeightDp
-    ) {
-        val padding = WindowInsets.safeDrawing.asPaddingValues()
+    // Read the insets during composition: WindowInsets.safeDrawing is a @Composable getter.
+    val safeDrawingPadding = WindowInsets.safeDrawing.asPaddingValues()
+    val insetTopPx = with(density) { safeDrawingPadding.calculateTopPadding().roundToPx() }
+    val insetBottomPx = with(density) { safeDrawingPadding.calculateBottomPadding().roundToPx() }
+    LaunchedEffect(insetTopPx, insetBottomPx, layout.breakpoint) {
         InputTrace.layout(
             shellWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() },
             shellHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx() },
-            insetTopPx = with(density) { padding.calculateTopPadding().roundToPx() },
-            insetBottomPx = with(density) { padding.calculateBottomPadding().roundToPx() },
-            insetLeftPx = with(density) { padding.calculateLeftPadding().roundToPx() },
-            insetRightPx = with(density) { padding.calculateRightPadding().roundToPx() }
+            insetTopPx = insetTopPx,
+            insetBottomPx = insetBottomPx
         )
     }
 
