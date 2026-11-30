@@ -163,6 +163,9 @@ class EditorActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        // Pause a running game before the GL thread stops: otherwise returning to the
+        // editor would resume simulation from a stale clock.
+        viewModel.onBackgrounded()
         surfaceView?.onPause()
         super.onPause()
     }
@@ -247,6 +250,7 @@ private fun EditorScreen(
                     onGizmoMode = viewModel::setGizmoMode,
                     onPlay = viewModel::play,
                     onPause = viewModel::pause,
+                    onResume = viewModel::resume,
                     onStop = viewModel::stop,
                     onSettings = { showSettings = true },
                     onExit = onExit,

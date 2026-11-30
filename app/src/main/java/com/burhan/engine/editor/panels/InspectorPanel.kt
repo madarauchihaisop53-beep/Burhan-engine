@@ -225,18 +225,22 @@ private fun SwatchRow(color: List<Float>) {
 }
 
 @Composable
-fun PanelChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun PanelChip(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(4.dp))
             .background(if (selected) BurhanAccent.copy(alpha = 0.22f) else BurhanPanelAlt)
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = if (selected) BurhanAccent else BurhanText
+            color = when {
+                !enabled -> BurhanTextDim.copy(alpha = 0.45f)
+                selected -> BurhanAccent
+                else -> BurhanText
+            }
         )
     }
 }

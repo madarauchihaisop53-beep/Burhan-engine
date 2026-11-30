@@ -10,6 +10,7 @@ import com.burhan.engine.ai.AiRole
 import com.burhan.engine.editor.shell.EditorEvent
 import com.burhan.engine.editor.shell.EventLevel
 import com.burhan.engine.editor.shell.MessageLedger
+import com.burhan.engine.editor.shell.shouldAutoPauseOnBackground
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -142,7 +143,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 notify("Imported ${response.optInt("entities", 0)} objects")
                 send("assets")
             }
-            "setTransform", "setMaterial" -> refreshAll()
+            "play" -> {
+                applyPlayback(response)
+                refreshAll()
+                notify("Playing ${_state.value.sceneName}")
+            }
+            "pause" -> {
+                applyPlayback(response)
+                notify(if (response.optBoolean("paused")) "Paused" else "Resumed")
+            }
+            "resume" -> {
+                applyPlayback(response)
+                notify("Resumed")
+            }
+            "stop" -> {
+                applyPlayback(response)
+                refreshAll()
+                notify("Stopped — scene restored")
+            }
+            "createObject", "deleteObject", "setTransform", "setMaterial" -> refreshAll()
             "undo", "redo" -> refreshAll()
             else -> Unit
         }
@@ -205,6 +224,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             lightEnabled = light != null
         )
         _state.update { it.copy(inspector = inspector, selectedId = inspector.id) }
+    }
+
+    /** Folds a play/pause/resume/stop reply so the transport never waits for a poll. */
+    private fun applyPlayback(document: JSONObject) {
+        _state.update {
+            it.copy(
+                playing = document.optBoolean("playing", it.playing),
+                paused = document.optBoolean("paused", it.paused)
+            )
+        }
     }
 
     private fun applyStatus(document: JSONObject) {
@@ -359,9 +388,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun play() = send("play")
     fun pause() = send("pause")
+    fun resume() = send("resume")
     fun stop() {
         send("stop")
         refreshAll()
+    }
+
+    /**
+     * Called from the activity when the editor leaves the foreground.
+     *
+     * A running game is paused: rendering stops with the surface anyway, and pausing here
+     * means coming back does not drop an accumulated delta into the first physics step.
+     */
+    fun onBackgrounded() {
+        if (shouldAutoPauseOnBackground(_state.value.playing, _state.value.paused)) {
+            send("pause")
+        }
     }
 
     fun save() = send("saveScene")

@@ -49,6 +49,7 @@ fun EditorToolbar(
     onGizmoMode: (String) -> Unit,
     onPlay: () -> Unit,
     onPause: () -> Unit,
+    onResume: () -> Unit,
     onStop: () -> Unit,
     onSettings: () -> Unit,
     onExit: () -> Unit,
@@ -56,6 +57,8 @@ fun EditorToolbar(
     onToggleRight: (RightDockTab) -> Unit,
     onToggleConsole: () -> Unit,
 ) {
+    // Play state drives which transport chips exist and whether editing is allowed.
+    val transport = playbackUi(state.playing, state.paused)
     Column(modifier = Modifier.fillMaxWidth().background(BurhanPanel)) {
         Row(
             modifier = Modifier
@@ -67,16 +70,26 @@ fun EditorToolbar(
         ) {
             NamePlate(state)
             ToolbarRule()
-            PanelChip(label = "Save", selected = false, onClick = onSave)
-            PanelChip(label = "Undo", selected = state.undoDepth > 0, onClick = onUndo)
-            PanelChip(label = "Redo", selected = state.redoDepth > 0, onClick = onRedo)
+            PanelChip(label = "Save", selected = false, enabled = transport.canEdit, onClick = onSave)
+            PanelChip(
+                label = "Undo",
+                selected = state.undoDepth > 0,
+                enabled = transport.canEdit,
+                onClick = onUndo
+            )
+            PanelChip(
+                label = "Redo",
+                selected = state.redoDepth > 0,
+                enabled = transport.canEdit,
+                onClick = onRedo
+            )
             if (layout.toolbarRows == 1) {
                 ToolbarRule()
-                GizmoChips(state.gizmoMode, onGizmoMode)
+                GizmoChips(state.gizmoMode, transport.canEdit, onGizmoMode)
                 PanelToggleChips(panels, onToggleLeft, onToggleRight, onToggleConsole)
             }
             ToolbarRule()
-            PlaybackChips(state, onPlay, onPause, onStop)
+            PlaybackChips(transport, onPlay, onPause, onResume, onStop)
             PanelChip(label = "Settings", selected = false, onClick = onSettings)
             PanelChip(label = "Close", selected = false, onClick = onExit)
         }
@@ -90,7 +103,7 @@ fun EditorToolbar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                GizmoChips(state.gizmoMode, onGizmoMode)
+                GizmoChips(state.gizmoMode, transport.canEdit, onGizmoMode)
                 ToolbarRule()
                 PanelToggleChips(panels, onToggleLeft, onToggleRight, onToggleConsole)
             }
@@ -127,9 +140,14 @@ private fun ToolbarRule() {
 }
 
 @Composable
-private fun GizmoChips(mode: String, onGizmoMode: (String) -> Unit) {
+private fun GizmoChips(mode: String, enabled: Boolean, onGizmoMode: (String) -> Unit) {
     GizmoModeNames.forEach { (id, label) ->
-        PanelChip(label = label, selected = mode == id, onClick = { onGizmoMode(id) })
+        PanelChip(
+            label = label,
+            selected = mode == id,
+            enabled = enabled,
+            onClick = { onGizmoMode(id) }
+        )
     }
 }
 
@@ -159,23 +177,25 @@ private fun PanelToggleChips(
 
 @Composable
 private fun PlaybackChips(
-    state: EditorState,
+    transport: PlaybackUi,
     onPlay: () -> Unit,
     onPause: () -> Unit,
+    onResume: () -> Unit,
     onStop: () -> Unit,
 ) {
-    if (!state.playing) {
-        PanelChip(label = "Play", selected = false, onClick = onPlay)
-        return
+    transport.actions.forEach { action ->
+        when (action) {
+            TransportAction.Play ->
+                PanelChip(label = action.label, selected = false, onClick = onPlay)
+            TransportAction.Pause ->
+                PanelChip(label = action.label, selected = true, onClick = onPause)
+            TransportAction.Resume ->
+                PanelChip(label = action.label, selected = true, onClick = onResume)
+            TransportAction.Stop ->
+                PanelChip(label = action.label, selected = false, onClick = onStop)
+        }
     }
-    if (state.paused) {
-        // Resume semantics arrive with the play-mode snapshot stage; until then the bar must
-        // show the real state instead of offering a button that would silently restart physics.
-        StaticChip(label = "Paused", accent = true)
-    } else {
-        PanelChip(label = "Pause", selected = true, onClick = onPause)
-    }
-    PanelChip(label = "Stop", selected = false, onClick = onStop)
+    transport.badge?.let { StaticChip(label = it, accent = true) }
 }
 
 /** A chip-shaped label that is not a control. Used for state that has no action yet. */
