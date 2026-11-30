@@ -128,7 +128,7 @@ On a device (Developer options → "Smallest width" or a foldable/resizable wind
 
 * **Resume is not implemented.** While paused the toolbar shows a non-interactive `Paused` chip
   instead of a Resume button that would silently restart physics. Resume arrives with the
-  play-mode snapshot (Stage 2).
+  play-mode snapshot (Stage 2). — **Closed in Stage 2** (below).
 * **Console is still a plain list** — no filters, search, clear or timestamps until Stage 13.
   Errors do appear in it now, which they did not before. A closed console costs the viewport
   nothing (it is opened from the toolbar `Log` chip), so the 32 dp handle that used to sit there
@@ -145,3 +145,152 @@ On a device (Developer options → "Smallest width" or a foldable/resizable wind
   been validated on hardware.
 * **No device verification.** Not installed on a phone; touch feel, drawer ergonomics and the
   portrait layout are unverified on hardware.
+
+---
+
+## Stage 2 — Play mode, pause/resume, scene restoration
+
+Commits: `0cf00c6` (plan, written before any source change), `da147b2` (engine + bridge),
+`8f6587d` (editor UI), plus this report. Stage 1's "resume is not implemented" limitation is
+closed here.
+
+### Defects found in Phase 0 and fixed
+
+| # | Defect | Evidence | Fix |
+| --- | --- | --- | --- |
+| D4 | Stop never restored the scene; physics/Lua mutated editor data permanently | `Engine::stop()` only reset scripts, cleared physics, cleared the pose override | Snapshot at Play, exact restore at Stop |
+| S2-1 | `play()` had no state guard and no snapshot | any button press entered play | explicit state machine, errors on invalid transitions |
+| S2-2 | `pause(bool)` accepted any state; no resume path existed | session passed the payload straight through | `pause()` validates, is idempotent, `resume()` added |
+| S2-3 | Nothing stopped editor or AI commands from writing while playing | every command executed regardless of `playing_` | 24 commands rejected while playing, second guard inside `applyTool` |
+| S2-4 | Viewport gizmo drags could edit the runtime scene | only the *press* was guarded | viewport input is inert during play |
+| S2-5 | A 100 ms stall became one solver step after resume | delta clamped but never zeroed | first frame after Play/Resume steps with `dt = 0`; negative/NaN deltas ignored |
+| S2-6 | Backgrounding left the game running and accumulating time | nothing paused on `onPause` | activity auto-pauses a running game (pure predicate, tested) |
+
+### Why the snapshot is a `Scene` value copy, not JSON
+
+The first implementation serialised the scene with `SceneSerializer::toJson` and parsed it back
+on Stop. Local verification rejected it: rotations are stored as **Euler degrees** in the file
+format but as **quaternions** at runtime, so a round trip drifts ~1e-6° per cycle (the test
+oracle caught `50.0, 35.0` coming back as `49.999996, 34.999992`), and the material map came back
+in a different iteration order. "Exact restoration" is a requirement, so the snapshot became a
+value copy of the same `Scene` type: bit-exact floats, no string allocation, no parse, and a
+restore (`scene_ = std::move(*runtimeScene_)`) that cannot fail and cannot leave a half-written
+scene. It is not a second scene system — same type, same invariants, same serializer untouched.
+
+Cost: `sizeof(Entity)` plus its strings per entity, assets referenced by `AssetId` only. A
+200-entity scene snapshots to ~74 KB (estimate) with **no** mesh, texture or GPU duplication.
+
+### What changed
+
+**Engine (`runtime/engine.{hpp,cpp}`)**
+
+* `play()` — copies the scene into `std::optional<Scene>`, resets script errors, re-instantiates
+  scripts, syncs physics, applies the scene camera pose, measures its own cost.
+* `pause(bool)` / `resume()` / `stop()` — validated transitions; `stop()` tears down scripts and
+  physics **before** replacing the scene, then restores, re-syncs render settings and the render
+  camera, and frees the snapshot. Undo/redo and the editor camera are never touched.
+* `update(dt)` — nothing runs outside play or while paused; delta is rejected when
+  negative/NaN, clamped to 100 ms (physics clamps again at 50 ms), and zeroed on the first
+  frame after Play/Resume.
+* Status gains `playTime`, `runtimeSnapshotBytes` (estimate), `playStartCostMs`.
+
+**Bridge (`editor_bridge/editor_session.cpp`)**
+
+* `play` / `pause` / `resume` / `stop` return real state or an explicit error; `resume` is new.
+* A single `isSceneMutation()` list (18 tool-mapped commands + `tool`, `undo`, `redo`,
+  `saveScene`, `reloadScene`, `importAsset`) is rejected while playing, with a second guard in
+  `applyTool` for the AI path.
+* Viewport events are inert during play: no gizmo drags, no orbit/pan/zoom, no tap re-selection.
+
+**Editor (`shell/PlaybackState.kt`, `shell/EditorToolbar.kt`, `EditorViewModel`, `EditorActivity`)**
+
+* Pure mapping from `(playing, paused)` to mode, transport chips, editing permission and badge.
+* Play → Pause + Stop + `Playing` badge; Paused → Resume + Stop + `Paused` badge; Save, Undo,
+  Redo and gizmo chips are dimmed and inert while the game owns the scene. Panel toggles stay
+  live, because looking at a panel is not editing.
+* Replies fold into state immediately, so the transport never waits for a status poll.
+* `onPause` pauses a running game before the GL thread stops.
+
+### Tests added
+
+`app/src/main/cpp/tests/test_play_mode.cpp` — **18 native cases** covering the 14 required areas:
+snapshot creation and size, exact restore after physics, runtime-created entities removed,
+runtime-deleted entities restored with their components, component/material/name edits reverted,
+undo/redo depth and usability preserved, selection + scene name + editor camera preserved,
+pause freezes physics *and* script time, resume continues without a delta spike, pause
+idempotency, invalid transitions, 30-second frame clamped to 100 ms, negative/NaN deltas
+ignored, failing Lua script reported without breaking play or restore, five play/stop cycles
+byte-identical, session-level edit blocking (including viewport and AI commands), and the
+transport state document the toolbar consumes.
+
+`app/src/test/java/com/burhan/engine/editor/shell/PlaybackStateTest.kt` — **11 JVM cases**: every
+mode's chips, stale `paused` flag, Stop always reachable, no duplicate chips, no Play while
+playing, no Resume when running, editing allowed only in edit mode, background auto-pause.
+
+### Verification — this sandbox finally had a host compiler
+
+Earlier stages could only be verified by CI. This session `g++ 12.2` was present, so the whole
+suite was built and run locally before pushing:
+
+| Check | Result |
+| --- | --- |
+| Native suite (host, `-O2 -Wall -Wextra`) | **92 / 92** (74 preserved + 18 new), zero warnings from new code |
+| Native suite under AddressSanitizer | clean (no leaks, no UB reported) |
+| Shader checks | 8 / 8 (unchanged) |
+| Kotlin suite | 63 cases (52 + 11), compiled and run by CI |
+| APK (`debug-latest` at `8f6587d`) | 13,378,726 bytes · sha256 `7cc8a43c8b91cd07914611c18d397cef391d1a3cd52dc0f492424042b10aeab3` |
+
+The one real bug local verification caught in Stage 2 *before* CI was the lossy JSON round trip;
+the earlier local crash was a stale-object ABI mismatch in my own scratch build, not engine code
+(after a full rebuild the suite was green, and ASan agreed).
+
+### CI — automated
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| 46396882134 | `da147b2` engine + bridge | **success** |
+| 46397043837 | `8f6587d` editor UI | **success** — native tests, `assembleDebug testDebugUnitTest`, APK verify, release publish, wrapper smoke test all green |
+
+### Performance — measured vs estimated
+
+Measured on this host (x86-64, `g++ -O2`, 200-entity scene, 50 play/stop cycles):
+
+| Operation | Measured |
+| --- | --- |
+| `play()` (snapshot + script reset + physics sync) | 0.017 ms average, 0.047 ms worst |
+| `stop()` (teardown + restore + render settings) | 0.006 ms average, 0.007 ms worst |
+| `update()` while playing (physics + scripts) | 0.0056 ms per frame |
+| Snapshot footprint, 200 entities | ~74 KB (estimate, computed from `sizeof(Entity)` + strings) |
+
+**Not measured:** anything on a Galaxy A17 5G. These are desktop numbers with a different
+allocator and no ARM; treat them as an order-of-magnitude check, not a device result. The A17
+budget (≥30 fps, p95 ≤ 33 ms at 200 entities) remains unproven on hardware.
+
+### Manual device checklist for this stage
+
+1. Press Play: toolbar shows `Pause`, `Stop` and a `Playing` badge; Save/Undo/Redo/gizmos dim.
+2. Let the cubes fall, then press Stop: every cube returns to its authored position, name,
+   material and selection; undo/redo still work.
+3. Press Play, Pause: the frame freezes (no falling, no script motion). Resume: motion continues
+   from the paused pose, no jump.
+4. Press Pause twice, Resume twice, Stop twice: no crash, no stuck state, console shows the
+   rejected duplicate as an error where it is invalid.
+5. During play, drag in the viewport: nothing moves. Tap: selection does not change.
+6. Send the app to the background while playing, return: the game is paused, not merely frozen
+   mid-fall, and resuming is smooth.
+7. Rotate the device during play: transport stays reachable in both orientations.
+
+### Known limitations after this stage
+
+* **`on_destroy` is not invoked on Stop.** Script instances are unref'd (no leak) but a script's
+  teardown hook never runs; that needs an entity-lifetime pass, not a snapshot fix.
+* **Inspector fields stay enabled during play.** The engine rejects the write and the console
+  shows `editing is disabled in play mode`, but the field itself is not greyed out. Panel-level
+  read-only states land with the Inspector stage.
+* **Render settings are view-only during play, but the scene copy wins on Stop.** Toggling
+  shadows during play reverts with the restored scene, which is correct for content but
+  surprising for a preference; splitting view preferences from scene state is a later cleanup.
+* **Process death loses the session.** The engine (and therefore the snapshot) lives in the
+  Activity's ViewModel; configuration changes keep it, process death does not. The scene reloads
+  from disk, which is the right recovery, but a half-played session is not resumed.
+* **No device verification.** Nothing was installed or measured on a phone for this stage.
