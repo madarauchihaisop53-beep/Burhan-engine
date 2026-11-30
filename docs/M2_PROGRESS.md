@@ -213,15 +213,15 @@ Cost: `sizeof(Entity)` plus its strings per entity, assets referenced by `AssetI
 
 ### Tests added
 
-`app/src/main/cpp/tests/test_play_mode.cpp` — **18 native cases** covering the 14 required areas:
+`app/src/main/cpp/tests/test_play_mode.cpp` — **19 native cases** covering the 14 required areas:
 snapshot creation and size, exact restore after physics, runtime-created entities removed,
 runtime-deleted entities restored with their components, component/material/name edits reverted,
 undo/redo depth and usability preserved, selection + scene name + editor camera preserved,
 pause freezes physics *and* script time, resume continues without a delta spike, pause
 idempotency, invalid transitions, 30-second frame clamped to 100 ms, negative/NaN deltas
 ignored, failing Lua script reported without breaking play or restore, five play/stop cycles
-byte-identical, session-level edit blocking (including viewport and AI commands), and the
-transport state document the toolbar consumes.
+byte-identical, session-level edit blocking (including viewport and AI commands), a scene load
+refused while playing, and the transport state document the toolbar consumes.
 
 `app/src/test/java/com/burhan/engine/editor/shell/PlaybackStateTest.kt` — **11 JVM cases**: every
 mode's chips, stale `paused` flag, Stop always reachable, no duplicate chips, no Play while
@@ -234,7 +234,7 @@ suite was built and run locally before pushing:
 
 | Check | Result |
 | --- | --- |
-| Native suite (host, `-O2 -Wall -Wextra`) | **92 / 92** (74 preserved + 18 new), zero warnings from new code |
+| Native suite (host, `-O2 -Wall -Wextra`) | **93 / 93** (74 preserved + 19 new), zero warnings from new code |
 | Native suite under AddressSanitizer | clean (no leaks, no UB reported) |
 | Shader checks | 8 / 8 (unchanged) |
 | Kotlin suite | 63 cases (52 + 11), compiled and run by CI |

@@ -392,6 +392,10 @@ Status Engine::loadScene() {
     if (config_.projectFiles == nullptr) {
         return Status::failure("no project filesystem");
     }
+    if (playing_) {
+        // Replacing the scene under a live snapshot would resurrect the old scene on stop.
+        return Status::failure("cannot load a scene while playing");
+    }
     Scene loaded(scene_.name());
     const Status status = SceneSerializer::load(&loaded, *config_.projectFiles, config_.defaultScenePath);
     if (!status) {
@@ -423,6 +427,10 @@ Status Engine::saveAssetIndex() {
 }
 
 void Engine::createStarterScene() {
+    if (playing_) {
+        // Leaving play mode first restores the editor scene, which this then replaces.
+        stop();
+    }
     scene_.clear();
     scene_.setName("Starter Scene");
     SceneEnvironment env;

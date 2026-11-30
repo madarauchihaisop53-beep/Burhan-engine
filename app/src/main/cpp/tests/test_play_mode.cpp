@@ -408,6 +408,18 @@ TEST(a_failing_script_does_not_break_play_or_restore) {
     EXPECT_EQ(before, fixture.dump());
 }
 
+TEST(loading_a_scene_is_refused_while_playing) {
+    PlayFixture fixture;
+    const std::string before = fixture.dump();
+    EXPECT_TRUE(fixture.command("play")["ok"].get<bool>());
+    const Status load = fixture.engine().loadScene();
+    EXPECT_TRUE(!load);
+    EXPECT_TRUE(load.error.find("playing") != std::string::npos);
+    EXPECT_TRUE(fixture.engine().playing());
+    EXPECT_TRUE(fixture.command("stop")["ok"].get<bool>());
+    EXPECT_EQ(before, fixture.dump());
+}
+
 TEST(repeated_play_stop_cycles_leave_the_scene_identical) {
     PlayFixture fixture;
     const std::string before = fixture.dump();
