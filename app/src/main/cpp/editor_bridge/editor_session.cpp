@@ -21,6 +21,26 @@ Json okJson(Json data) {
     return result;
 }
 
+// Commands that change scene content. While play mode runs, the live scene belongs to
+// physics and Lua: the editor must not write to it, or Stop would restore a snapshot that
+// silently discards whatever the user changed during play.
+bool isSceneMutation(const std::string& cmd) {
+    static const char* kMutations[] = {
+        "createObject",  "setTransform",   "renameObject",   "deleteObject",
+        "duplicateObject", "createMaterial", "setMaterialProperty", "assignMaterial",
+        "setMaterial",   "addLight",       "setLightProperty", "setEnvironment",
+        "generateTerrain", "scatterVegetation", "createCamera", "createPlayerController",
+        "attachScript",  "setPhysicsProperty", "undo",       "redo",
+        "saveScene",     "reloadScene",    "importAsset",    "tool",
+    };
+    for (const char* name : kMutations) {
+        if (cmd == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 glm::vec3 readVec3(const Json& value, glm::vec3 fallback) {
     if (!value.is_array() || value.size() < 3) {
         return fallback;
@@ -163,6 +183,10 @@ Json EditorSession::buildConsole(uint64_t sinceSeq) {
 }
 
 Json EditorSession::applyTool(const std::string& name, const Json& args, AiPermissionMode mode) {
+    if (engine_.playing()) {
+        // Defence in depth: the command guard already rejects these in play mode.
+        return errorJson("editing is disabled in play mode");
+    }
     ToolContext context = engine_.makeToolContext(mode);
     const ToolResult result = engine_.tools().execute(context, name, args);
     if (!result.ok) {
@@ -179,6 +203,9 @@ Json EditorSession::handleCommand(const Json& command) {
     const std::string cmd = command.value("cmd", "");
     if (cmd.empty()) {
         return errorJson("missing 'cmd'");
+    }
+    if (engine_.playing() && isSceneMutation(cmd)) {
+        return errorJson("editing is disabled in play mode");
     }
     Scene& scene = engine_.scene();
     UndoStack& undo = engine_.undoStack();
@@ -374,15 +401,39 @@ Json EditorSession::handleCommand(const Json& command) {
     }
     if (cmd == "play") {
         const Status status = engine_.play();
-        return status ? okJson(Json{{"playing", true}}) : errorJson(status.error);
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true},
+                           {"paused", false},
+                           {"entities", engine_.scene().entityCount()},
+                           {"snapshotBytes", engine_.runtimeSnapshotBytesEstimate()},
+                           {"playStartCostMs", engine_.playStartCostMs()},
+                           {"scriptErrors", engine_.scripts().errors().size()}});
     }
     if (cmd == "pause") {
-        engine_.pause(command.value("paused", true));
-        return okJson(Json{{"paused", engine_.paused()}});
+        const Status status = engine_.pause(command.value("paused", true));
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true}, {"paused", engine_.paused()}});
+    }
+    if (cmd == "resume") {
+        const Status status = engine_.resume();
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true}, {"paused", false}});
     }
     if (cmd == "stop") {
-        engine_.stop();
-        return okJson(Json{{"playing", false}});
+        const Status status = engine_.stop();
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", false},
+                           {"paused", false},
+                           {"entities", engine_.scene().entityCount()},
+                           {"snapshotBytes", engine_.runtimeSnapshotBytesEstimate()}});
     }
     if (cmd == "scriptErrors") {
         return okJson(Json{{"errors", engine_.scripts().errors()}});
@@ -429,6 +480,16 @@ Json EditorSession::handleCommand(const Json& command) {
 
 Json EditorSession::viewportEvent(const Json& event) {
     const std::string type = event.value("type", "");
+    if (engine_.playing()) {
+        // The runtime owns the scene and the game camera owns the view: no gizmo drags,
+        // no orbit/pan/zoom, no taps changing the restored selection.
+        pointerDown_ = false;
+        activeGizmoAxis_ = kGizmoAxisNone;
+        if (type == "up") {
+            return okJson(Json{{"picked", false}, {"playing", true}});
+        }
+        return okJson(Json{{"playing", true}, {"gizmoAxis", kGizmoAxisNone}});
+    }
     Camera& camera = engine_.camera();
     Scene& scene = engine_.scene();
 

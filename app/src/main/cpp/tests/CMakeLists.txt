@@ -13,6 +13,7 @@ add_executable(burhan_tests
     test_physics.cpp
     test_ai_tools.cpp
     test_editor_session.cpp
+    test_play_mode.cpp
     test_native_bridge.cpp
 )
 target_link_libraries(burhan_tests PRIVATE burhan_engine_core)

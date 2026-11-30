@@ -23,14 +23,18 @@ modified when this was written.
 ## Design
 
 **One scene, one snapshot.** No parallel runtime scene. When Play is pressed the editor scene is
-serialised with the existing `SceneSerializer::toJson` into an in-memory `Json`; gameplay
-continues to mutate the live scene (physics and Lua already own it); Stop deserialises the
-snapshot into a temporary `Scene` and move-assigns it, so a failed restore cannot leave a
-half-written scene.
+copied into an `std::optional<Scene>` — the *same* `Scene` type, value semantics. Gameplay keeps
+mutating the live scene (physics and Lua already own it); Stop moves the copy back with
+`scene_ = std::move(*runtimeScene_)`, which cannot fail and cannot leave a half-written scene.
 
-**Validated at capture.** Play parses the snapshot back into a probe `Scene` before committing to
-play mode. If that ever fails, Play is refused — the user never enters a mode that cannot be
-exited cleanly.
+**Why a copy and not JSON (changed during Stage 2a).** The first implementation serialised the
+scene with `SceneSerializer::toJson` and parsed it back. Local verification (`g++`, 92 cases)
+proved that path lossy: rotations are stored as Euler degrees in the file format but as
+quaternions at runtime, so a round trip drifts ~1e-6 degrees, and the material map is rebuilt in
+a different iteration order. Exact restoration is a hard requirement, so the snapshot became a
+value copy: bit-exact floats, no string allocation, no parse, no failure branch. Meshes,
+textures and materials are referenced by `AssetId`, so no asset payload or GPU resource is
+duplicated — the snapshot is `sizeof(Entity)` per entity plus its strings.
 
 **Preserved across the session:** undo/redo stack (never touched), editor camera (never touched),
 selection (inside the snapshot), scene name, materials, environment, component values.
@@ -59,9 +63,9 @@ so a backgrounded game neither keeps simulating nor accumulates a delta to spend
 
 ## Deliverables by commit
 
-1. **`m2/stage-2a` — engine lifecycle.** `play/pause/resume/stop` with snapshot, validated
-   capture, atomic restore, delta guard, `runtimeSnapshotBytes` / `playTime` / `playStartCostMs`
-   in status; new native suite `tests/test_play_mode.cpp` (~16 cases).
+1. **`m2/stage-2a` — engine lifecycle.** `play/pause/resume/stop` with a value-copy snapshot,
+   infallible restore, delta guard, `runtimeSnapshotBytes` (estimate) / `playTime` /
+   `playStartCostMs` in status; new native suite `tests/test_play_mode.cpp` (18 cases).
 2. **`m2/stage-2b` — bridge.** `resume` command, explicit state validation, mutation guard for
    editor and AI paths, viewport gizmo guard; ~5 session tests.
 3. **`m2/stage-2c` — editor UI.** Pure `PlaybackState` mapping (mode badge, which button is shown,
@@ -71,8 +75,8 @@ so a backgrounded game neither keeps simulating nor accumulates a delta to spend
 
 ## Performance (Galaxy A17 5G reference)
 
-* No per-frame copies: the snapshot exists only between Play and Stop.
-* One serialise + one probe parse per Play, measured as `playStartCostMs` and reported.
+* No per-frame copies: the snapshot exists only between Play and Stop, and is freed on Stop.
+* One scene value copy per Play, measured as `playStartCostMs` and reported.
 * Stop releases the snapshot before returning (`runtimeSnapshotBytes` returns to 0).
 * Assets are untouched: no re-decode, no GPU resource churn; only transforms and scene
   membership change during play.

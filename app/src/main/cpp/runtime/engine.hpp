@@ -12,7 +12,9 @@
 // object; the runtime game loop uses the same update/render path in play mode.
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,11 +75,26 @@ public:
     const EngineConfig& config() const { return config_; }
 
     // --- play mode ------------------------------------------------------------
+    // Entering play mode snapshots the editable scene as a plain value copy of the same
+    // Scene type (no second scene system, no serialisation, no asset copies: meshes and
+    // materials are referenced by id). Physics and Lua then mutate the live scene; stop()
+    // move-assigns the snapshot back, so the editor scene returns bit-for-bit — including
+    // float rotations, which a JSON round trip cannot guarantee. The undo stack, the
+    // editor camera and the asset database are never touched.
     Status play();
-    void pause(bool paused);
-    void stop();
+    // Idempotent: pausing a paused session, or unpausing a running one, is a no-op.
+    Status pause(bool paused);
+    Status resume();
+    Status stop();
     bool playing() const { return playing_; }
     bool paused() const { return paused_; }
+    // True between a successful play() and the matching stop().
+    bool hasRuntimeSnapshot() const { return hasSnapshot_; }
+    // Estimated heap footprint of the held snapshot (computed, not measured).
+    std::size_t runtimeSnapshotBytesEstimate() const { return snapshotBytesEstimate_; }
+    double playTime() const { return playTime_; }
+    // Wall-clock cost of the last successful play() (snapshot + validation), in ms.
+    double playStartCostMs() const { return playStartCostMs_; }
 
     // --- persistence ----------------------------------------------------------
     Status saveScene();
@@ -118,9 +135,19 @@ private:
     bool initialized_ = false;
     bool playing_ = false;
     bool paused_ = false;
+    // Runtime snapshot of the editable scene, held only while playing.
+    std::optional<Scene> runtimeScene_;
+    bool hasSnapshot_ = false;
+    std::size_t snapshotBytesEstimate_ = 0;
+    double playStartCostMs_ = 0.0;
+    // Frames that advance simulation with dt = 0 (the first frame after play/resume),
+    // so a resume can never dump a clamped 100 ms step into the physics solver.
+    int skipSimulationFrames_ = 0;
     FrameTimer timer_;
     RenderStats lastStats_;
     double playTime_ = 0.0;
+    // Upper bound for a single simulation step. PhysicsWorld clamps further (0.05 s).
+    static constexpr double kMaxSimulationStep = 0.1;
 };
 
 }  // namespace burhan
