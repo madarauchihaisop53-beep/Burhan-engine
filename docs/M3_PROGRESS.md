@@ -106,8 +106,9 @@ owner's P0–P8 directive). No renderer behaviour changed: this slice is the con
 | Null (recording) backend | `rhi/null_device.{hpp,cpp}` | `rhi_null_device_accounts_for_resources` — bytes, uploads, refusals |
 | Failure behaviour | both backends | incomplete GL table names the missing entry point instead of crashing |
 
-Verification: **121 host cases, 0 failures** after a clean rebuild; TSan/ASan runs recorded below as
-they finish. Not in this slice: command lists, passes/pipelines, mip generation, and the renderer
+Verification: **121 host cases, 0 failures** after a clean rebuild with `-Wall -Wextra -Wpedantic`;
+ThreadSanitizer clean (0 warnings); ASan+UBSan clean (0 reports); CI run `46624981248` green on
+`72edaa1` (arm64 build + APK). Not in this slice: command lists, passes/pipelines, mip generation, and the renderer
 migration — those are P0.2b/P0.2c, listed in the master checklist.
 
 Honest gaps introduced by the slice: `Scene`/`Texture`/`Mesh`/`ShadowMap` still call GL directly, so

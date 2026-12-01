@@ -23,3 +23,4 @@ Rules for entries:
 
 ## Log
 - `2026-12-01 10:02Z` **meta-coordinator-ledger** (qa) — acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)
+- `2026-12-01 10:22Z` **p0b-rhi-resources** (rendering) — host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status.

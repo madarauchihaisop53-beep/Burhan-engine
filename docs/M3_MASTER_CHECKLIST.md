@@ -36,8 +36,8 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ## 3. Measured baseline (what the rest of the plan starts from)
 
-- 121 host cases, 0 failures; TSan clean; ASan+UBSan clean (re-run after P0.2a, see §16).
-  CI run `46622590860` green on `1519726`; the P0.2a commit is verified by the runs recorded in §16.
+- 121 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
+  (arm64 build + APK). See §16 for the per-slice evidence.
 - APK 13,517,233 B, arm64-v8a, sha256 `c25f184f…fd14a`; debug only, unsigned.
 - Engine 12,706 lines C++ (35 TUs) + 14 test TUs; Kotlin 4,151 lines / 29 files.
 - Host x86-64, 2 hardware threads (1 worker): 4k-draw frame 2.17 ms — `collect` 2.17 (opaque 1.06),
@@ -207,4 +207,4 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
-| 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan and ASan+UBSan runs recorded with this slice |
+| 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |

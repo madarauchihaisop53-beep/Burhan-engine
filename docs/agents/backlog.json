@@ -239,7 +239,7 @@
       "area": "rendering",
       "title": "P0.2a: RHI resource contract, GL backend and null backend",
       "objective": "Land the rendering abstraction's resource layer: formats with an explicit availability flag, generation-checked handles, capabilities, texture/buffer creation over GlApi, a recording null backend, shared validation and statistics. No renderer behaviour change.",
-      "status": "in_progress",
+      "status": "done",
       "approval": "owner",
       "approved_by": "owner's P0-P8 execution directive, 2026-12-01 (covers CMake wiring and the ADR 0002 status change)",
       "owned_paths": [
@@ -285,7 +285,9 @@
       ],
       "risks": [
         "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
-      ]
+      ],
+      "verified_at": "2026-12-01",
+      "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
     }
   ]
 }
