@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-01 (P0-a landed; P0.2a — RHI resource layer — landed).
+Last update: 2026-12-01 (P0-a landed; P0.2a RHI resources; P0.2b command lists; P0.2c next).
 
 ## 1. Reading this correctly
 
@@ -49,8 +49,8 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 114/114; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
-| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ◐ P0.2a landed, P0.2b command list landed; P0.2c resource migration next | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Gap:** command lists/pass scopes/pipelines (P0.2b), renderer migration + the `gl::`-free gate (P0.2c) | no `gl::` outside `rhi/gl` (test-enforced) — not yet true; renderer tests re-pointed at `rhi/null` — not yet | P0.1 |
+| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 127/127; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
+| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ◐ P0.2a landed, P0.2b command list landed; P0.2c resource migration next | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Gap:** pass scopes/pipelines (P1.1), resource creation migration + the `gl::`-free gate (P0.2c) | `CmdList` landed and shadow state moved onto it (40-event parity test unchanged); `gl::` outside `rhi/` still exists in `rendering/` — gate not yet enforceable | P0.1 |
 | P0.3 | Reflection registry (type/field metadata for inspector + tools) | ✲ | no `core/reflect` | a component's fields reach the inspector with zero Kotlin changes; registration is compile-time | P0.2 |
 | P0.4 | Binary serialization (versioned, chunk-framed) | ✲ | JSON only; 20k load 3388 ms | 20k scene load ≤ 150 ms; v1 JSON still readable; round-trip byte-identical content | P0.3 |
 | P0.5 | Allocation counters / tagged budgets | ✲ | arena exists, no counters | 0 allocations per frame for a static 5k scene at steady state (counter-driven test) | P0.2 |
@@ -132,7 +132,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | P6.1 | Android (arm64-v8a, GLES 3.0) | ✅ | CI builds the APK every push; device run unverified in this session | installs and renders on a phone | — |
-| P6.2 | Host build (Linux) of engine+tests | ✅ | 114 cases on x86-64 | — | — |
+| P6.2 | Host build (Linux) of engine+tests | ✅ | 127 cases on x86-64 | — | — |
 | P6.3 | Linux application shell (SDL3, window + GL context, input, audio later) | ✲ | no `main()`, no window | engine runs a scene in a Linux window | P0.2 |
 | P6.4 | Windows build | ✲ | untested | MSVC/clang-cl build in CI; same suite green | P6.3 |
 | P6.5 | Vulkan backend (`rhi/vk`) | ✲ | — | same scene renders on Vulkan and GL; image comparison | P0.2, P6.3 |
@@ -155,7 +155,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P8.1 | Automated test suite | ◐ | 114 cases; no coverage measurement; no golden images | coverage reported; renderer has image or call-order regression per pass | P1.1 |
+| P8.1 | Automated test suite | ◐ | 127 cases; no coverage measurement; no golden images; coverage reported; renderer has image or call-order regression per pass | P1.1 |
 | P8.2 | Sanitizers + static analysis in CI | ✗ manual only (packet `qa-ci-sanitizer-job`) | TSan/ASan run by hand each slice | CI fails on a sanitizer report; clang-tidy or cppcheck pass | — |
 | P8.3 | Profiling shipped to users (panel/HUD) | ◐ | `stats.cpu.zones` exported | panel or overlay; budgets asserted in CI | P4.9 |
 | P8.4 | Packaging & release (signed, versioned, changelog) | ◐ | debug APK on a stable URL; no signing, no release notes automation | signed release APK per tag; reproducible checklist | — |
@@ -183,7 +183,9 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 
 1. ~~**P0.2a — RHI resources**~~ landed 2026-12-01: formats, handles, capabilities, textures/buffers,
    stats, `rhi/null`, 7 tests, 121/121 host cases, sanitizers clean.
-2. **P0.2b — RHI command list + passes**: `CmdList`, pipeline state, draw calls, pass scopes; renderer
+2. ~~**P0.2b — RHI command list**~~ landed 2026-12-01 (`a2ed03a`): `CmdList`, pipeline state, shadow
+   pass moved onto it, 40-event parity test unchanged, 127/127 + sanitizers clean, CI green. Original text:
+   `CmdList`, pipeline state, draw calls, pass scopes; renderer
    tests re-pointed at the null backend.
 3. **P0.2c — move `Texture`/`ShadowMap`/`Mesh` creation behind the RHI**; delete direct GL calls from
    those files; enforce the "no `gl::` outside `rhi/gl`" test.

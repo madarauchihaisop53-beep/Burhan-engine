@@ -99,3 +99,39 @@ not silently skipped), and any `Renderer` change.
 - Existing native suite green; renderer tests re-pointed at the RHI mock.
 - A17 visual parity checklist passed and recorded.
 - P0 exit criteria in [../M3_ROADMAP.md](../M3_ROADMAP.md) §4 met.
+
+## Addendum (2026-12-01): what P0.2c needs, derived from the code
+
+Inspected `rendering/texture.cpp`, `rendering/mesh.cpp`, `rendering/shadow_map.cpp`. The three classes
+still call `gl.Gen*/Delete*/TexImage2D/BufferData/VertexAttribPointer/BindFramebuffer` themselves, so a
+`gl::`-free gate cannot pass until the RHI can express four things it does not express today. This is
+the gap list, not a wish list — each item exists because a current call site needs it:
+
+1. **Sampler state in `TextureDesc`** (`GpuTexture::create2D` sets wrap U/V, min/mag filter, mipmaps;
+   `ShadowMap` additionally needs compare mode `RefToTexture` + compare func `Lequal`). Without it,
+   textures created through the RHI would render differently — a silent behaviour change.
+2. **`createFramebuffer(desc)` / `destroyFramebuffer`**, where the desc names a depth `TextureHandle`
+   and the implementation performs the completeness check and reports it (`ShadowMap::create`
+   currently fails with the status code in the message; the same error text must survive).
+3. **`createVertexArray(desc)` / `destroyVertexArray`**: attribute index, component count, offset and
+   stride are declared, not issued. GL needs a VAO; the null backend must not.
+4. **Draw/state routing in `CmdList`**: `bindFramebuffer`, `bindTexture(unit, handle)`,
+   `drawIndexed(vertexArray, indexCount, topology)`. This is what removes `gl.BindVertexArray` /
+   `glDrawElements` from `mesh.cpp` and `gl.ActiveTexture`/`BindTexture` from `texture.cpp`.
+
+Deliberately *not* in P0.2c: the shader program and uniform path (`shader.cpp`, `renderer.cpp`). Those
+are draw-call submission, they belong with the render graph in P1.1, and moving them now would be the
+rewrite the owner prohibited. Consequence: the gate must be scoped to **resource ownership plus the
+three migrated classes**, not to every `gl::` token in the tree — with the remaining uses pinned by
+count so they can only shrink.
+
+Gate design (`scripts/check-gl-isolation.py`, wired into the sanitizers workflow):
+- fail on any ownership call (`Gen*`, `Delete*`, `BufferData`, `TexImage2D`, `FramebufferTexture2D`,
+  `VertexAttribPointer`) outside `rhi/`;
+- fail on any `gl::`/`GlApi` token in `texture.*`, `mesh.*`, `shadow_map.*`;
+- print the pinned inventory of remaining `gl::` uses (expected: `shader.cpp`, `renderer.cpp`,
+  `gl_api.cpp`) and fail if the count grows.
+
+Parity guard while migrating: `renderer_gl_call_sequence_is_stable` must keep passing unchanged, which
+means `CmdList::bindFramebuffer`/`bindTexture`/`drawIndexed` have to emit exactly the calls that are
+made today, in the same order — the same discipline that made P0.2b safe.

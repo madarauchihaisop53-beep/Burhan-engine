@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-12-01. P0-a (runtime foundation) and P0.2a (RHI resource layer) are landed.
+Last updated: 2026-12-01. P0-a (runtime foundation), P0.2a (RHI resource layer) and P0.2b (command lists) are landed; P0.2c (resource migration) is the next packet.
 
 ## 1. What is in the engine now
 
@@ -80,7 +80,11 @@ statement the previous code could not make, because nothing measured it.
 
 ## 4. What is deliberately not done
 
-- **No RHI.** `Renderer` still calls `GlApi` directly; `rhi/` does not exist. P0-b requires its own
+- ~~**No RHI.**~~ **Resolved for resources and state on 2026-12-01.** `rhi::Device` owns textures and
+  buffers; `rhi::CmdList` carries the shadow pass's pipeline state. What remains is resource *creation*
+  inside `rendering/` (GpuTexture/ShadowMap/GpuMesh still own GL handles) and the shader/uniform path.
+  The rest of this bullet is kept for history only:
+- **Old note.** `Renderer` used to call `GlApi` directly; `rhi/` did not exist. P0-b required its own
   approval (see roadmap §8).
 - No dependency graph, work stealing or fibers in the pool.
 - No allocation counters/tagged budgets. The arena has exactly one production user today — the
@@ -108,7 +112,7 @@ owner's P0–P8 directive). No renderer behaviour changed: this slice is the con
 
 Verification: **121 host cases, 0 failures** after a clean rebuild with `-Wall -Wextra -Wpedantic`;
 ThreadSanitizer clean (0 warnings); ASan+UBSan clean (0 reports); CI run `46624981248` green on
-`72edaa1` (arm64 build + APK). Not in this slice: command lists, passes/pipelines, mip generation, and the renderer
+`72edaa1` (arm64 build + APK). Delivered later: command lists (P0.2b, `a2ed03a`). Not in this slice: passes/pipelines, mip generation, and the renderer
 migration — those are P0.2b/P0.2c, listed in the master checklist.
 
 Honest gaps introduced by the slice: `Scene`/`Texture`/`Mesh`/`ShadowMap` still call GL directly, so
@@ -141,3 +145,25 @@ frustum can no longer cast into the visible area. Cascaded shadow maps (P1.4) ar
 P0-b (RHI + render-graph skeleton + `rhi/null` mock + moving the existing passes behind it) is
 designed in [ADR 0002](adr/0002-render-hardware-interface.md) and blocked on approval. If approved, it
 lands as its own sequence of commits with the 114 cases staying green and no visual change.
+
+## 4d. P0.2b — command lists (landed 2026-12-01, `a2ed03a`)
+
+`rhi::CmdList` + `rhi::PipelineState`, with `GlCmdList` issuing the calls and `NullCmdList` counting them.
+The shadow pass now declares one pipeline state (depth test + write, `Less`, no blend, front-face
+culling, polygon offset 1.5/3.0), clears depth and ends the pass through the command list; the `gl::`
+state calls left that function.
+
+**Parity is measured, not asserted.** `renderer_gl_call_sequence_is_stable` pins the 40-event GL
+sequence of a deterministic frame and was captured *before* the migration; it passes **unchanged**
+after it. It caught two real mistakes during the wiring (`GlApi` lives in `burhan`, and the
+depth-compare constants were incomplete).
+
+No redundant-state elimination, deliberately: dedup changes the emitted sequence, so it belongs to the
+render graph where it can be measured.
+
+Evidence: host 127/127 after a clean rebuild; ThreadSanitizer 127/127 with 0 warnings; ASan+UBSan
+127/127 with 0 reports and `detect_leaks=1`; CI `46658731143` (arm64 + APK) and `46658731223`
+(sanitizer workflow, first run) both success on `a2ed03a`.
+
+**Still open:** `GpuTexture`, `ShadowMap` and `GpuMesh` create and own GL objects directly — that is
+P0.2c, and it is what the `gl::`-free gate depends on.

@@ -328,7 +328,7 @@
       "area": "rendering",
       "title": "P0.2c: resource creation behind the RHI + the gl::-free gate",
       "objective": "Move GpuTexture, ShadowMap and GpuMesh creation onto rhi::Device, then add a test that fails if engine code outside rhi/gl* mentions gl:: state or handles. This is the acceptance criterion in ADR 0002.",
-      "status": "approved",
+      "status": "in_progress",
       "approval": "owner",
       "owned_paths": [
         "app/src/main/cpp/rendering/texture.*",
@@ -353,7 +353,7 @@
           "command": "grep -rn 'gl::' app/src/main/cpp/rendering --include=*.cpp | grep -v rhi | wc -l"
         }
       ],
-      "notes": "The gate test is the deliverable; without it this packet is not done."
+      "notes": "Scoped 2026-12-01 from the actual code (ADR 0002 addendum): TextureDesc sampler state, framebuffer create/destroy with completeness check, vertex arrays, and CmdList bindFramebuffer/bindTexture/drawIndexed. Then rewrite texture/mesh/shadow_map and land scripts/check-gl-isolation.py. Shader/uniform path stays until P1.1 by decision."
     },
     {
       "id": "p0-reflection",
