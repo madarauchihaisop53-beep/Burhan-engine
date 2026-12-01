@@ -23,6 +23,7 @@
 #include "rendering/gizmo.hpp"
 #include "rendering/gl_api.hpp"
 #include "rhi/cmd_list.hpp"
+#include "rhi/rhi.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
 #include "rendering/shader.hpp"
@@ -30,6 +31,10 @@
 #include "rendering/texture.hpp"
 
 namespace burhan {
+
+namespace rhi {
+class GlDevice;
+}
 
 class JobSystem;
 
@@ -82,9 +87,12 @@ struct RenderStats {
 class Renderer {
 public:
     Renderer() = default;
-    ~Renderer() = default;
+    ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
+
+    // The RHI device resources are created through. Null before initialize().
+    rhi::Device& device() { return *device_; }
 
     bool initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error);
     void shutdown();
@@ -139,6 +147,8 @@ private:
     void drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color);
     void configureMaterialUniforms(const PbrMaterial& material);
 
+    // Non-null after initialize(). Resources are created through it, not through gl::.
+    std::unique_ptr<rhi::Device> device_;
     const GlApi* gl_ = nullptr;
     // Non-null after initialize(); the shadow pass states its pipeline through this instead of
     // calling gl:: by hand. Resource creation still lives in the passes until P0.2c.

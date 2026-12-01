@@ -1,6 +1,7 @@
 #include "rhi/gl_cmd_list.hpp"
 
 #include "rendering/gl_api.hpp"
+#include "rhi/gl_device.hpp"
 
 namespace burhan::rhi {
 namespace {
@@ -71,6 +72,32 @@ void GlCmdList::setPipeline(const PipelineState& state) {
 void GlCmdList::endPass() {
     gl_.Disable(gl::kPolygonOffsetFill);
     gl_.CullFace(gl::kBack);
+}
+
+
+void GlCmdList::bindFramebuffer(FramebufferHandle framebuffer) {
+    if (device_ == nullptr) {
+        return;
+    }
+    const gl::Handle name = framebuffer ? device_->nativeFramebuffer(framebuffer) : 0;
+    gl_.BindFramebuffer(gl::kFramebuffer, name);
+}
+
+void GlCmdList::bindTexture(int unit, TextureHandle texture) {
+    if (device_ == nullptr) {
+        return;
+    }
+    gl_.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + unit));
+    gl_.BindTexture(gl::kTexture2D, device_->nativeTexture(texture));
+}
+
+void GlCmdList::drawIndexed(VertexArrayHandle vertexArray, int indexCount, bool lines) {
+    if (device_ == nullptr || indexCount <= 0) {
+        return;
+    }
+    gl_.BindVertexArray(device_->nativeVertexArray(vertexArray));
+    gl_.DrawElements(lines ? gl::kLines : gl::kTriangles, static_cast<gl::Sizei>(indexCount),
+                     gl::kUnsignedInt, nullptr);
 }
 
 std::unique_ptr<CmdList> makeGlCmdList(const burhan::GlApi& gl) {

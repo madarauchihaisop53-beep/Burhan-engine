@@ -106,8 +106,8 @@ public:
     Status restoreModelData();
 
     // --- GPU resources --------------------------------------------------------
-    const GpuMesh* mesh(const GlApi& gl, AssetId id, std::string* error = nullptr);
-    const GpuTexture* texture(const GlApi& gl, AssetId id, std::string* error = nullptr);
+    const GpuMesh* mesh(rhi::Device& device, AssetId id, std::string* error = nullptr);
+    const GpuTexture* texture(rhi::Device& device, AssetId id, std::string* error = nullptr);
     void releaseGpuResources(const GlApi& gl);
     size_t gpuMeshCount() const { return gpuMeshes_.size(); }
     size_t gpuTextureCount() const { return gpuTextures_.size(); }

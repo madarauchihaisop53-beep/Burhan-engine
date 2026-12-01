@@ -4,58 +4,59 @@
 
 namespace burhan {
 
-bool ShadowMap::create(const GlApi& gl, int size, std::string* error) {
-    destroy(gl);
+bool ShadowMap::create(rhi::Device& device, int size, std::string* error) {
+    destroy();
     size = size < 256 ? 256 : (size > 4096 ? 4096 : size);
     size_ = size;
+    device_ = &device;
 
-    gl.GenTextures(1, &depthTexture_);
-    gl.BindTexture(gl::kTexture2D, depthTexture_);
-    gl.TexImage2D(gl::kTexture2D, 0, static_cast<gl::Int>(gl::kDepthComponent24), size, size, 0,
-                  gl::kDepthComponent, gl::kUnsignedInt, nullptr);
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureMinFilter, static_cast<gl::Int>(gl::kLinear));
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureMagFilter, static_cast<gl::Int>(gl::kLinear));
+    rhi::TextureDesc depthDesc;
+    depthDesc.extent = rhi::Extent{size, size};
+    depthDesc.format = rhi::Format::Depth24;
+    depthDesc.linear = true;
+    depthDesc.repeat = false;
+    depthDesc.repeatV = false;
     // Compare mode turns the depth texture into a real shadow sampler in GLSL ES 3.0.
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureCompareMode, static_cast<gl::Int>(gl::kCompareRefToTexture));
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureCompareFunc, static_cast<gl::Int>(gl::kLequal));
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureWrapS, static_cast<gl::Int>(gl::kClampToEdge));
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureWrapT, static_cast<gl::Int>(gl::kClampToEdge));
+    depthDesc.compareRefToTexture = true;
+    depth_ = device.createTexture(depthDesc, error);
+    if (!depth_) {
+        destroy();
+        return false;
+    }
 
-    gl.GenFramebuffers(1, &framebuffer_);
-    gl.BindFramebuffer(gl::kFramebuffer, framebuffer_);
-    gl.FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D, depthTexture_, 0);
-    const gl::Enum status = gl.CheckFramebufferStatus(gl::kFramebuffer);
-    gl.BindFramebuffer(gl::kFramebuffer, 0);
-    gl.BindTexture(gl::kTexture2D, 0);
-
-    if (status != gl::kFramebufferComplete) {
-        if (error != nullptr) {
-            *error = "shadow framebuffer incomplete (status " + std::to_string(status) + ")";
-        }
-        destroy(gl);
+    rhi::FramebufferDesc framebufferDesc;
+    framebufferDesc.depth = depth_;
+    framebufferDesc.extent = rhi::Extent{size, size};
+    framebuffer_ = device.createFramebuffer(framebufferDesc, error);
+    if (!framebuffer_) {
+        destroy();
         return false;
     }
     return true;
 }
 
-void ShadowMap::destroy(const GlApi& gl) {
-    if (framebuffer_ != 0) {
-        gl.DeleteFramebuffers(1, &framebuffer_);
-        framebuffer_ = 0;
+void ShadowMap::destroy() {
+    if (device_ == nullptr) {
+        return;
     }
-    if (depthTexture_ != 0) {
-        gl.DeleteTextures(1, &depthTexture_);
-        depthTexture_ = 0;
+    if (framebuffer_) {
+        device_->destroyFramebuffer(framebuffer_);
+        framebuffer_ = {};
     }
+    if (depth_) {
+        device_->destroyTexture(depth_);
+        depth_ = {};
+    }
+    device_ = nullptr;
     size_ = 0;
 }
 
-void ShadowMap::beginPass(const GlApi& gl) const {
-    gl.BindFramebuffer(gl::kFramebuffer, framebuffer_);
-    gl.Viewport(0, 0, size_, size_);
+void ShadowMap::beginPass(rhi::CmdList& commands) const {
+    commands.bindFramebuffer(framebuffer_);
+    commands.setViewport(0, 0, size_, size_);
 }
 
-void ShadowMap::endPass(const GlApi& gl) const { gl.BindFramebuffer(gl::kFramebuffer, 0); }
+void ShadowMap::endPass(rhi::CmdList& commands) const { commands.bindFramebuffer(rhi::FramebufferHandle{}); }
 
 glm::mat4 ShadowMap::lightMatrix(const AABB& bounds, const glm::vec3& lightDirection) {
     AABB box = bounds;

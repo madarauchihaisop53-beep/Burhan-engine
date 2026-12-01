@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "core/log.hpp"
+#include "rhi/gl_cmd_list.hpp"
 
 namespace burhan {
 namespace rhi {
@@ -102,7 +103,19 @@ TextureHandle GlDevice::createTexture(const TextureDesc& desc, std::string* erro
     gl_->TexParameteri(gl::kTexture2D, gl::kTextureMinFilter, filter);
     gl_->TexParameteri(gl::kTexture2D, gl::kTextureMagFilter, filter);
     gl_->TexParameteri(gl::kTexture2D, gl::kTextureWrapS, wrap);
-    gl_->TexParameteri(gl::kTexture2D, gl::kTextureWrapT, wrap);
+    gl_->TexParameteri(gl::kTexture2D, gl::kTextureWrapT,
+                       desc.repeatV ? gl::kRepeat : gl::kClampToEdge);
+    if (desc.compareRefToTexture) {
+        // Without compare mode a depth texture cannot be sampled through `sampler2DShadow` at all.
+        gl_->TexParameteri(gl::kTexture2D, gl::kTextureCompareMode,
+                           static_cast<gl::Int>(gl::kCompareRefToTexture));
+        gl_->TexParameteri(gl::kTexture2D, gl::kTextureCompareFunc, static_cast<gl::Int>(gl::kLequal));
+    }
+    if (desc.mipmaps) {
+        gl_->GenerateMipmap(gl::kTexture2D);
+        gl_->TexParameteri(gl::kTexture2D, gl::kTextureMinFilter,
+                           desc.linear ? gl::kLinearMipmapLinear : gl::kNearest);
+    }
     // Mip levels beyond 0 are allocated by the P1 sampler work; requesting them here would report a
     // capability the device does not use yet.
     const uint32_t id = textures_.add(TextureSlot{name, desc});
@@ -238,8 +251,173 @@ void GlDevice::releaseAll() {
         gl_->DeleteBuffers(1, &name);
         buffers_.erase(id, nullptr);
     }
+    for (uint32_t id : vertexArrays_.liveIds()) {
+        const VertexArraySlot* slot = vertexArrays_.find(id);
+        if (slot == nullptr) {
+            continue;
+        }
+        gl::Handle name = slot->glHandle;
+        gl_->DeleteVertexArrays(1, &name);
+        vertexArrays_.erase(id, nullptr);
+    }
+    for (uint32_t id : framebuffers_.liveIds()) {
+        const FramebufferSlot* slot = framebuffers_.find(id);
+        if (slot == nullptr) {
+            continue;
+        }
+        gl::Handle name = slot->glHandle;
+        gl_->DeleteFramebuffers(1, &name);
+        framebuffers_.erase(id, nullptr);
+    }
     stats_ = DeviceStats{};
     initialized_ = false;
+}
+
+
+FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return FramebufferHandle{0};
+    }
+    if (!validateFramebufferDesc(desc, error)) {
+        return FramebufferHandle{0};
+    }
+    const TextureSlot* depth = textures_.find(desc.depth.id);
+    if (depth == nullptr) {
+        if (error != nullptr) {
+            *error = "framebuffer depth texture is stale";
+        }
+        return FramebufferHandle{0};
+    }
+    if (!formatInfo(depth->desc.format).depth) {
+        if (error != nullptr) {
+            *error = "framebuffer depth attachment must be a depth format";
+        }
+        return FramebufferHandle{0};
+    }
+    gl::Handle name = 0;
+    gl_->GenFramebuffers(1, &name);
+    if (name == 0) {
+        if (error != nullptr) {
+            *error = "glGenFramebuffers returned 0";
+        }
+        return FramebufferHandle{0};
+    }
+    gl_->BindFramebuffer(gl::kFramebuffer, name);
+    gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D, depth->glHandle, 0);
+    const gl::Enum status = gl_->CheckFramebufferStatus(gl::kFramebuffer);
+    gl_->BindFramebuffer(gl::kFramebuffer, 0);
+    if (status != gl::kFramebufferComplete) {
+        gl_->DeleteFramebuffers(1, &name);
+        if (error != nullptr) {
+            *error = "framebuffer incomplete (status " + std::to_string(status) + ")";
+        }
+        return FramebufferHandle{0};
+    }
+    const uint32_t id = framebuffers_.add(FramebufferSlot{name, desc});
+    if (id == 0) {
+        gl_->DeleteFramebuffers(1, &name);
+        if (error != nullptr) {
+            *error = "framebuffer table full";
+        }
+        return FramebufferHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.framebuffers;
+    return FramebufferHandle{id};
+}
+
+bool GlDevice::destroyFramebuffer(FramebufferHandle handle) {
+    FramebufferSlot slot;
+    if (!framebuffers_.erase(handle.id, &slot)) {
+        return false;
+    }
+    gl_->DeleteFramebuffers(1, &slot.glHandle);
+    ++stats_.destroys;
+    --stats_.framebuffers;
+    return true;
+}
+
+VertexArrayHandle GlDevice::createVertexArray(const VertexArrayDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return VertexArrayHandle{0};
+    }
+    const BufferSlot* vertexBuffer = buffers_.find(desc.vertexBuffer.id);
+    const BufferSlot* indexBuffer = buffers_.find(desc.indexBuffer.id);
+    if (vertexBuffer == nullptr || indexBuffer == nullptr) {
+        if (error != nullptr) {
+            *error = "vertex array buffer is stale";
+        }
+        return VertexArrayHandle{0};
+    }
+    if (desc.attributeCount <= 0 || desc.attributeCount > VertexArrayDesc::kMaxAttributes ||
+        desc.stride == 0) {
+        if (error != nullptr) {
+            *error = "vertex array needs at least one attribute and a stride";
+        }
+        return VertexArrayHandle{0};
+    }
+    gl::Handle name = 0;
+    gl_->GenVertexArrays(1, &name);
+    if (name == 0) {
+        if (error != nullptr) {
+            *error = "glGenVertexArrays returned 0";
+        }
+        return VertexArrayHandle{0};
+    }
+    gl_->BindVertexArray(name);
+    gl_->BindBuffer(gl::kArrayBuffer, vertexBuffer->glHandle);
+    for (int i = 0; i < desc.attributeCount; ++i) {
+        const VertexAttribute& attribute = desc.attributes[i];
+        gl_->EnableVertexAttribArray(attribute.location);
+        gl_->VertexAttribPointer(attribute.location, attribute.components, gl::kFloatType, 0,
+                                 static_cast<gl::Sizei>(desc.stride),
+                                 reinterpret_cast<const void*>(static_cast<uintptr_t>(attribute.offset)));
+    }
+    // Bound while the VAO is active so the VAO records it: that is what makes a later draw a single
+    // BindVertexArray instead of per-draw buffer binds.
+    gl_->BindBuffer(gl::kElementArrayBuffer, indexBuffer->glHandle);
+    gl_->BindVertexArray(0);
+
+    const uint32_t id = vertexArrays_.add(VertexArraySlot{name, desc});
+    if (id == 0) {
+        gl_->DeleteVertexArrays(1, &name);
+        if (error != nullptr) {
+            *error = "vertex array table full";
+        }
+        return VertexArrayHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.vertexArrays;
+    return VertexArrayHandle{id};
+}
+
+bool GlDevice::destroyVertexArray(VertexArrayHandle handle) {
+    VertexArraySlot slot;
+    if (!vertexArrays_.erase(handle.id, &slot)) {
+        return false;
+    }
+    gl_->DeleteVertexArrays(1, &slot.glHandle);
+    ++stats_.destroys;
+    --stats_.vertexArrays;
+    return true;
+}
+
+std::unique_ptr<CmdList> GlDevice::createCmdList() { return std::make_unique<GlCmdList>(*gl_, this); }
+
+gl::Handle GlDevice::nativeFramebuffer(FramebufferHandle handle) const {
+    const FramebufferSlot* slot = framebuffers_.find(handle.id);
+    return slot == nullptr ? 0 : slot->glHandle;
+}
+
+gl::Handle GlDevice::nativeVertexArray(VertexArrayHandle handle) const {
+    const VertexArraySlot* slot = vertexArrays_.find(handle.id);
+    return slot == nullptr ? 0 : slot->glHandle;
 }
 
 }  // namespace rhi

@@ -6,7 +6,8 @@
 #include <string>
 
 #include "math/math.hpp"
-#include "rendering/gl_api.hpp"
+#include "rhi/cmd_list.hpp"
+#include "rhi/rhi.hpp"
 
 namespace burhan {
 
@@ -26,23 +27,26 @@ struct PointLight {
 
 class ShadowMap {
 public:
-    bool create(const GlApi& gl, int size, std::string* error);
-    void destroy(const GlApi& gl);
+    bool create(rhi::Device& device, int size, std::string* error);
+    void destroy();
 
     // Binds the framebuffer and sets the viewport to the shadow resolution.
-    void beginPass(const GlApi& gl) const;
-    void endPass(const GlApi& gl) const;
+    void beginPass(rhi::CmdList& commands) const;
+    void endPass(rhi::CmdList& commands) const;
 
-    bool valid() const { return framebuffer_ != 0; }
-    gl::Handle depthTexture() const { return depthTexture_; }
+    bool valid() const { return static_cast<bool>(framebuffer_); }
+    rhi::TextureHandle depth() const { return depth_; }
+    // Sampling goes through the command list, so the pass never binds textures itself.
+    void bind(rhi::CmdList& commands, int unit) const { commands.bindTexture(unit, depth_); }
     int size() const { return size_; }
 
     // Orthographic light-space matrix covering `bounds` for the given direction.
     static glm::mat4 lightMatrix(const AABB& bounds, const glm::vec3& lightDirection);
 
 private:
-    gl::Handle framebuffer_ = 0;
-    gl::Handle depthTexture_ = 0;
+    rhi::Device* device_ = nullptr;
+    rhi::TextureHandle depth_{};
+    rhi::FramebufferHandle framebuffer_{};
     int size_ = 0;
 };
 

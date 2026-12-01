@@ -1,5 +1,7 @@
 #include "rhi/null_device.hpp"
 
+#include "rhi/null_cmd_list.hpp"
+
 #include <utility>
 
 namespace burhan {
@@ -110,6 +112,95 @@ const TextureDesc* NullDevice::textureDesc(TextureHandle handle) const {
     const TextureSlot* slot = textures_.find(handle.id);
     return slot == nullptr ? nullptr : &slot->desc;
 }
+
+
+FramebufferHandle NullDevice::createFramebuffer(const FramebufferDesc& desc, std::string* error) {
+    if (!validateFramebufferDesc(desc, error)) {
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    const TextureSlot* depth = textures_.find(desc.depth.id);
+    if (depth == nullptr) {
+        if (error != nullptr) {
+            *error = "framebuffer depth texture is stale";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    // Same rejection as the GL backend: a colour texture is not a depth attachment.
+    if (!formatInfo(depth->desc.format).depth) {
+        if (error != nullptr) {
+            *error = "framebuffer depth attachment must be a depth format";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    const uint32_t id = framebuffers_.add(FramebufferSlot{desc});
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "framebuffer table full";
+        }
+        return FramebufferHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.framebuffers;
+    calls_.push_back("createFramebuffer " + std::to_string(desc.extent.width) + "x" +
+                     std::to_string(desc.extent.height));
+    return FramebufferHandle{id};
+}
+
+bool NullDevice::destroyFramebuffer(FramebufferHandle handle) {
+    FramebufferSlot slot;
+    if (!framebuffers_.erase(handle.id, &slot)) {
+        return false;
+    }
+    ++stats_.destroys;
+    --stats_.framebuffers;
+    calls_.push_back("destroyFramebuffer");
+    return true;
+}
+
+VertexArrayHandle NullDevice::createVertexArray(const VertexArrayDesc& desc, std::string* error) {
+    if (buffers_.find(desc.vertexBuffer.id) == nullptr || buffers_.find(desc.indexBuffer.id) == nullptr) {
+        if (error != nullptr) {
+            *error = "vertex array buffer is stale";
+        }
+        calls_.push_back("createVertexArray rejected");
+        return VertexArrayHandle{0};
+    }
+    if (desc.attributeCount <= 0 || desc.attributeCount > VertexArrayDesc::kMaxAttributes ||
+        desc.stride == 0) {
+        if (error != nullptr) {
+            *error = "vertex array needs at least one attribute and a stride";
+        }
+        calls_.push_back("createVertexArray rejected");
+        return VertexArrayHandle{0};
+    }
+    const uint32_t id = vertexArrays_.add(VertexArraySlot{desc});
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "vertex array table full";
+        }
+        return VertexArrayHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.vertexArrays;
+    calls_.push_back("createVertexArray " + std::to_string(desc.attributeCount) + " attributes");
+    return VertexArrayHandle{id};
+}
+
+bool NullDevice::destroyVertexArray(VertexArrayHandle handle) {
+    VertexArraySlot slot;
+    if (!vertexArrays_.erase(handle.id, &slot)) {
+        return false;
+    }
+    ++stats_.destroys;
+    --stats_.vertexArrays;
+    calls_.push_back("destroyVertexArray");
+    return true;
+}
+
+std::unique_ptr<CmdList> NullDevice::createCmdList() { return std::make_unique<NullCmdList>(); }
 
 }  // namespace rhi
 }  // namespace burhan

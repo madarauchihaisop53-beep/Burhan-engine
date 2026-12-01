@@ -34,8 +34,11 @@ P0 remaining, in order, each one finished and verified before the next starts:
 
 ## Next action, exactly
 
+P0.2c is done. The next packet (`p0-reflection`) is **proposed and needs owner approval**; do not
+start it unprompted.
+
 ```
-python3 scripts/agent-task.py start p0b-rhi-migration
+python3 scripts/agent-task.py plan
 ```
 
 P0.2c: move `GpuTexture` / `ShadowMap` / `GpuMesh` creation onto `rhi::Device`, then add the test that

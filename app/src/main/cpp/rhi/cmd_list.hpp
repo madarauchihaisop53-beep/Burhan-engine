@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "rhi/rhi.hpp"
+
 namespace burhan {
 struct GlApi;
 }
@@ -49,6 +51,9 @@ public:
     virtual ~CmdList() = default;
 
     virtual void setViewport(int x, int y, int width, int height) = 0;
+    // Targeting: a null handle means the default framebuffer (the window surface).
+    virtual void bindFramebuffer(FramebufferHandle framebuffer) = 0;
+    virtual void bindTexture(int unit, TextureHandle texture) = 0;
     virtual void clear(std::uint32_t flags) = 0;
     virtual void setPipeline(const PipelineState& state) = 0;
 
@@ -56,6 +61,9 @@ public:
     // writes on. A pass that leaves state behind is the classic source of "the sky is inside out"
     // bugs, so end-of-pass cleanup is part of the contract rather than the caller's memory.
     virtual void endPass() = 0;
+
+    // One draw of `indexCount` indices from a vertex array the device built.
+    virtual void drawIndexed(VertexArrayHandle vertexArray, int indexCount, bool lines) = 0;
 };
 
 std::unique_ptr<CmdList> makeGlCmdList(const burhan::GlApi& gl);

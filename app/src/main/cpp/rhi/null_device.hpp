@@ -30,6 +30,14 @@ public:
     bool updateBuffer(BufferHandle handle, size_t offset, const void* data, size_t bytes) override;
     bool destroyBuffer(BufferHandle handle) override;
 
+    FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) override;
+    bool destroyFramebuffer(FramebufferHandle handle) override;
+
+    VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) override;
+    bool destroyVertexArray(VertexArrayHandle handle) override;
+
+    std::unique_ptr<CmdList> createCmdList() override;
+
     DeviceStats stats() const override { return stats_; }
     void waitIdle() override { ++idleCalls_; }
 
@@ -47,10 +55,18 @@ private:
         BufferDesc desc{};
         uint64_t bytes = 0;
     };
+    struct FramebufferSlot {
+        FramebufferDesc desc{};
+    };
+    struct VertexArraySlot {
+        VertexArrayDesc desc{};
+    };
 
     Capabilities capabilities_;
     detail::ResourceTable<TextureSlot> textures_;
     detail::ResourceTable<BufferSlot> buffers_;
+    detail::ResourceTable<FramebufferSlot> framebuffers_;
+    detail::ResourceTable<VertexArraySlot> vertexArrays_;
     DeviceStats stats_{};
     std::vector<std::string> calls_;
     int idleCalls_ = 0;

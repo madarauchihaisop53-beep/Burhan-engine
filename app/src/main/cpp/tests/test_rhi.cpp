@@ -342,3 +342,98 @@ TEST(cmd_list_pipeline_state_comparison_covers_every_field) {
     b.cull = rhi::CullMode::Front;
     EXPECT_TRUE(a != b);
 }
+
+// --- P0.2c: the resources the rendering systems now create through the device ---
+
+TEST(rhi_null_device_creates_depth_framebuffers_with_validation) {
+    rhi::NullDevice device;
+    std::string error;
+    rhi::TextureDesc colourDesc;
+    colourDesc.extent = rhi::Extent{16, 16};
+    colourDesc.format = rhi::Format::Rgba8Unorm;
+    const rhi::TextureHandle colour = device.createTexture(colourDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(colour));
+
+    rhi::FramebufferDesc desc;
+    desc.extent = rhi::Extent{16, 16};
+    desc.depth = colour;  // not a depth format: must be refused, not attached
+    EXPECT_TRUE(!static_cast<bool>(device.createFramebuffer(desc, &error)));
+    EXPECT_TRUE(error.find("depth") != std::string::npos);
+
+    rhi::TextureDesc depthDesc;
+    depthDesc.extent = rhi::Extent{16, 16};
+    depthDesc.format = rhi::Format::Depth24;
+    depthDesc.compareRefToTexture = true;
+    const rhi::TextureHandle depth = device.createTexture(depthDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(depth));
+    desc.depth = depth;
+    const rhi::FramebufferHandle framebuffer = device.createFramebuffer(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(framebuffer));
+    EXPECT_TRUE(device.stats().framebuffers == 1);
+    EXPECT_TRUE(device.destroyFramebuffer(framebuffer));
+    EXPECT_TRUE(device.stats().framebuffers == 0);
+    // A stale handle is refused, never dereferenced.
+    EXPECT_TRUE(!device.destroyFramebuffer(framebuffer));
+}
+
+TEST(rhi_null_device_creates_vertex_arrays_only_from_live_buffers) {
+    rhi::NullDevice device;
+    std::string error;
+    const float vertices[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    rhi::BufferDesc vertexDesc;
+    vertexDesc.usage = rhi::BufferUsage::Vertex;
+    vertexDesc.bytes = sizeof(vertices);
+    vertexDesc.data = vertices;
+    const rhi::BufferHandle vbo = device.createBuffer(vertexDesc, &error);
+    rhi::BufferDesc indexDesc;
+    indexDesc.usage = rhi::BufferUsage::Index;
+    indexDesc.bytes = sizeof(uint32_t) * 3;
+    const uint32_t indices[] = {0, 1, 2};
+    indexDesc.data = indices;
+    const rhi::BufferHandle ibo = device.createBuffer(indexDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(vbo) && static_cast<bool>(ibo));
+
+    rhi::VertexArrayDesc desc;
+    desc.vertexBuffer = vbo;
+    desc.indexBuffer = ibo;
+    desc.stride = sizeof(float) * 3;
+    rhi::VertexArrayDesc empty = desc;
+    EXPECT_TRUE(!static_cast<bool>(device.createVertexArray(empty, &error)));  // no attributes
+
+    desc.attributes[desc.attributeCount++] = rhi::VertexAttribute{0, 3, 0};
+    const rhi::VertexArrayHandle vao = device.createVertexArray(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(vao));
+    EXPECT_TRUE(device.stats().vertexArrays == 1);
+
+    // Destroying the buffers first leaves the array unresolvable but never crashes.
+    EXPECT_TRUE(device.destroyBuffer(vbo));
+    EXPECT_TRUE(device.destroyVertexArray(vao));
+    EXPECT_TRUE(device.stats().vertexArrays == 0);
+    EXPECT_TRUE(!device.destroyVertexArray(vao));
+}
+
+TEST(rhi_cmd_list_binds_and_draws_through_the_device) {
+    rhi::NullDevice device;
+    std::unique_ptr<rhi::CmdList> commands = device.createCmdList();
+    EXPECT_TRUE(commands != nullptr);
+    rhi::NullCmdList* nullList = dynamic_cast<rhi::NullCmdList*>(commands.get());
+    EXPECT_TRUE(nullList != nullptr);
+    std::string error;
+    rhi::TextureDesc textureDesc;
+    textureDesc.extent = rhi::Extent{8, 8};
+    const rhi::TextureHandle texture = device.createTexture(textureDesc, &error);
+    rhi::FramebufferDesc framebufferDesc;
+    framebufferDesc.extent = rhi::Extent{8, 8};
+    framebufferDesc.depth = texture;  // colour is fine for the null backend's bookkeeping
+    const rhi::FramebufferHandle framebuffer = device.createFramebuffer(framebufferDesc, &error);
+
+    commands->bindFramebuffer(framebuffer);
+    commands->bindTexture(2, texture);
+    commands->drawIndexed(rhi::VertexArrayHandle{}, 3, false);
+    commands->endPass();
+    EXPECT_TRUE(nullList->stats().framebufferBinds == 1);
+    EXPECT_TRUE(nullList->stats().textureBinds == 1);
+    EXPECT_TRUE(nullList->stats().lastTextureUnit == 2);
+    EXPECT_TRUE(nullList->stats().draws == 1);
+    EXPECT_TRUE(nullList->stats().endPasses == 1);
+}

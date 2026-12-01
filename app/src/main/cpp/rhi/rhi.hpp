@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "rendering/gl_api.hpp"
@@ -66,9 +67,13 @@ struct Handle {
 };
 
 struct TextureTag {};
+struct FramebufferTag {};
+struct VertexArrayTag {};
 struct BufferTag {};
 using TextureHandle = Handle<TextureTag>;
 using BufferHandle = Handle<BufferTag>;
+using FramebufferHandle = Handle<FramebufferTag>;
+using VertexArrayHandle = Handle<VertexArrayTag>;
 
 struct TextureDesc {
     Extent extent{};
@@ -76,7 +81,12 @@ struct TextureDesc {
     int mipLevels = 1;
     bool renderTarget = false;  // colour attachment or depth target
     bool linear = true;
-    bool repeat = false;
+    bool repeat = false;   // wrap U
+    bool repeatV = false;  // wrap V
+    bool mipmaps = false;  // generate the full mip chain after upload
+    // Shadow samplers: the depth texture is sampled by comparison (GLSL ES 3.0 requires this to make
+    // `sampler2DShadow` work at all).
+    bool compareRefToTexture = false;
     const void* pixels = nullptr;  // optional upload for mip 0
 };
 
@@ -87,6 +97,30 @@ struct BufferDesc {
     size_t bytes = 0;
     const void* data = nullptr;
     bool dynamic = false;
+};
+
+// A depth attachment alone is what the shadow pass needs; colour attachments arrive with the deferred
+// graph in P1.3.
+struct FramebufferDesc {
+    TextureHandle depth;
+    Extent extent{};
+};
+
+// Declarative vertex input. GL needs a VAO to bind attributes; the null backend needs nothing. Stating
+// the layout as data keeps that difference inside the backend instead of in `GpuMesh`.
+struct VertexAttribute {
+    uint8_t location = 0;
+    uint8_t components = 0;
+    uint32_t offset = 0;
+};
+
+struct VertexArrayDesc {
+    BufferHandle vertexBuffer;
+    BufferHandle indexBuffer;
+    uint32_t stride = 0;
+    static constexpr int kMaxAttributes = 8;
+    VertexAttribute attributes[kMaxAttributes]{};
+    int attributeCount = 0;
 };
 
 struct Capabilities {
@@ -108,11 +142,14 @@ struct DeviceStats {
     uint64_t destroys = 0;
     uint64_t uploads = 0;
     uint64_t uploadBytes = 0;
+    int framebuffers = 0;
+    int vertexArrays = 0;
 };
 
 // Identical rejection on every backend.
 bool validateTextureDesc(const TextureDesc& desc, const Capabilities& caps, std::string* error);
 bool validateBufferDesc(const BufferDesc& desc, std::string* error);
+bool validateFramebufferDesc(const FramebufferDesc& desc, std::string* error);
 
 // Bytes a texture occupies at mip 0 (mips are counted separately by the caller).
 uint64_t textureByteSize(const TextureDesc& desc);
@@ -131,6 +168,17 @@ public:
     virtual BufferHandle createBuffer(const BufferDesc& desc, std::string* error) = 0;
     virtual bool updateBuffer(BufferHandle handle, size_t offset, const void* data, size_t bytes) = 0;
     virtual bool destroyBuffer(BufferHandle handle) = 0;
+
+    // Depth-only framebuffer. Creation performs the backend completeness check and reports it.
+    virtual FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) = 0;
+    virtual bool destroyFramebuffer(FramebufferHandle handle) = 0;
+
+    // Vertex input state bound to two buffers created by this device.
+    virtual VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) = 0;
+    virtual bool destroyVertexArray(VertexArrayHandle handle) = 0;
+
+    // Command lists are created by the device because they need its resource names.
+    virtual std::unique_ptr<class CmdList> createCmdList() = 0;
 
     virtual DeviceStats stats() const = 0;
     // Blocks until the GPU no longer reads resources this device created. Both backends implement it

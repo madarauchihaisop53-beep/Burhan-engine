@@ -38,3 +38,15 @@ Rules for entries:
 - Verification: host 127/127 clean rebuild; TSan 127/127 0 warnings; ASan+UBSan 127/127 0 reports with
   `detect_leaks=1`; CI APK `46658731143`, sanitizers `46658731223`, both success on `a2ed03a`.
 - Ledger: `p0b-rhi-commands` done; `p0b-rhi-migration` now the only ready packet. P1 untouched.
+
+## 2026-12-01 — P0.2c: resource migration
+
+- RHI: sampler/compare state on `TextureDesc`, depth `FramebufferHandle` with completeness check,
+  `VertexArrayHandle` with declarative attributes, `CmdList::bindFramebuffer/bindTexture/drawIndexed`.
+- `GpuTexture`, `GpuMesh`, `ShadowMap` migrated; `destroy()` is argument-free (the handle knows its owner).
+- Gate landed: `scripts/check-gl-isolation.py`, wired into the sanitizer workflow. Shader programs are a
+  pinned, documented exception until P1.1.
+- Bugs found by the migration: null backend accepted a colour texture as a depth attachment; two tests
+  gave the asset database a device that did not outlive the engine.
+- Verification: 130/130 host, TSan 130/130 (0 warnings), ASan+UBSan 130/130 with `detect_leaks=1`,
+  40-event parity test unchanged, gate green.

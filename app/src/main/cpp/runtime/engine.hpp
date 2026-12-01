@@ -70,6 +70,7 @@ public:
     UndoStack& undoStack() { return undoStack_; }
     Camera& camera() { return camera_; }
     Renderer& renderer() { return renderer_; }
+    rhi::Device& device() { return renderer_.device(); }
     JobSystem& jobs() { return *jobs_; }
     AssetDatabase& assets() { return assets_; }
     PhysicsWorld& physics() { return physics_; }

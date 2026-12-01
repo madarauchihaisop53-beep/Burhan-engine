@@ -537,7 +537,7 @@ Status AssetDatabase::restoreModelData() {
     return Status::success();
 }
 
-const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* error) {
+const GpuMesh* AssetDatabase::mesh(rhi::Device& device, AssetId id, std::string* error) {
     const auto gpuIt = gpuMeshes_.find(id);
     if (gpuIt != gpuMeshes_.end()) {
         return gpuIt->second.get();
@@ -554,7 +554,7 @@ const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* err
     }
     auto gpuMesh = std::make_unique<GpuMesh>();
     std::string uploadError;
-    if (!gpuMesh->upload(gl, dataIt->second, &uploadError)) {
+    if (!gpuMesh->upload(device, dataIt->second, &uploadError)) {
         if (error != nullptr) {
             *error = uploadError;
         }
@@ -566,7 +566,7 @@ const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* err
     return raw;
 }
 
-const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::string* error) {
+const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::string* error) {
     if (id == 0) {
         return nullptr;
     }
@@ -605,7 +605,7 @@ const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::strin
     auto texture = std::make_unique<GpuTexture>();
     TextureSampler sampler;
     std::string uploadError;
-    if (!texture->create2D(gl, image, sampler, true, &uploadError)) {
+    if (!texture->create2D(device, image, sampler, true, &uploadError)) {
         if (error != nullptr) {
             *error = uploadError;
         }
@@ -620,13 +620,13 @@ const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::strin
 void AssetDatabase::releaseGpuResources(const GlApi& gl) {
     for (auto& entry : gpuMeshes_) {
         if (entry.second) {
-            entry.second->destroy(gl);
+            entry.second->destroy();
         }
     }
     gpuMeshes_.clear();
     for (auto& entry : gpuTextures_) {
         if (entry.second) {
-            entry.second->destroy(gl);
+            entry.second->destroy();
         }
     }
     gpuTextures_.clear();

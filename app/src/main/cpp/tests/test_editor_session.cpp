@@ -1,3 +1,4 @@
+#include "rhi/null_device.hpp"
 #include "editor_bridge/editor_session.hpp"
 #include "mock_gl.hpp"
 #include "test_framework.hpp"
@@ -271,8 +272,9 @@ TEST(editor_session_import_persists_scene_and_frames_camera) {
             continue;
         }
         meshAssetFound = true;
+
         std::string error;
-        const GpuMesh* uploaded = second.engine().assets().mesh(gl2, entity->mesh->meshAsset, &error);
+        const GpuMesh* uploaded = second.engine().assets().mesh(second.engine().device(), entity->mesh->meshAsset, &error);
         EXPECT_TRUE(uploaded != nullptr);
         EXPECT_TRUE(error.empty());
     }

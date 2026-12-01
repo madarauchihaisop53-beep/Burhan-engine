@@ -328,7 +328,7 @@
       "area": "rendering",
       "title": "P0.2c: resource creation behind the RHI + the gl::-free gate",
       "objective": "Move GpuTexture, ShadowMap and GpuMesh creation onto rhi::Device, then add a test that fails if engine code outside rhi/gl* mentions gl:: state or handles. This is the acceptance criterion in ADR 0002.",
-      "status": "in_progress",
+      "status": "done",
       "approval": "owner",
       "owned_paths": [
         "app/src/main/cpp/rendering/texture.*",
@@ -353,7 +353,7 @@
           "command": "grep -rn 'gl::' app/src/main/cpp/rendering --include=*.cpp | grep -v rhi | wc -l"
         }
       ],
-      "notes": "Scoped 2026-12-01 from the actual code (ADR 0002 addendum): TextureDesc sampler state, framebuffer create/destroy with completeness check, vertex arrays, and CmdList bindFramebuffer/bindTexture/drawIndexed. Then rewrite texture/mesh/shadow_map and land scripts/check-gl-isolation.py. Shader/uniform path stays until P1.1 by decision."
+      "notes": "Landed 2026-12-01. Framebuffers, vertex arrays, sampler/compare state and CmdList bind/draw added; GpuTexture/GpuMesh/ShadowMap migrated to rhi handles. Gate scripts/check-gl-isolation.py passes and is wired into the sanitizer workflow; shader programs are a pinned exception until P1.1. 130/130 host, TSan and ASan+UBSan clean with detect_leaks=1, 40-event parity test unchanged."
     },
     {
       "id": "p0-reflection",

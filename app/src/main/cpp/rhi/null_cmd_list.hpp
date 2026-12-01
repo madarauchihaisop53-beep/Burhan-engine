@@ -12,6 +12,10 @@ public:
         int viewports = 0;
         int clears = 0;
         int pipelineChanges = 0;
+        int framebufferBinds = 0;
+        int textureBinds = 0;
+        int draws = 0;
+        int lastTextureUnit = -1;
         int endPasses = 0;
         std::uint32_t lastClearFlags = 0;
         PipelineState lastPipeline;
@@ -27,6 +31,16 @@ public:
         ++stats_.pipelineChanges;
         stats_.lastPipeline = state;
         stats_.hasPipeline = true;
+    }
+    void bindFramebuffer(FramebufferHandle) override { ++stats_.framebufferBinds; }
+    void bindTexture(int unit, TextureHandle) override {
+        ++stats_.textureBinds;
+        stats_.lastTextureUnit = unit;
+    }
+    void drawIndexed(VertexArrayHandle, int indexCount, bool) override {
+        if (indexCount > 0) {
+            ++stats_.draws;
+        }
     }
     void endPass() override { ++stats_.endPasses; }
 

@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-12-01. P0-a (runtime foundation), P0.2a (RHI resource layer) and P0.2b (command lists) are landed; P0.2c (resource migration) is the next packet.
+Last updated: 2026-12-01. P0-a (runtime foundation), P0.2a (RHI resources), P0.2b (command lists) and P0.2c (resource migration) are landed. P0.3 (reflection) is next and needs owner approval.
 
 ## 1. What is in the engine now
 
@@ -167,3 +167,27 @@ Evidence: host 127/127 after a clean rebuild; ThreadSanitizer 127/127 with 0 war
 
 **Still open:** `GpuTexture`, `ShadowMap` and `GpuMesh` create and own GL objects directly — that is
 P0.2c, and it is what the `gl::`-free gate depends on.
+
+## 4e. P0.2c — resource migration (landed 2026-12-01)
+
+`GpuTexture`, `GpuMesh` and `ShadowMap` no longer own GL objects. They hold `rhi` handles and a device
+pointer; creation and destruction go through `rhi::Device`. The RHI gained what the call sites actually
+needed, no more: sampler/compare state on `TextureDesc`, depth framebuffers with a completeness check,
+vertex arrays with a declared attribute layout, and `bindFramebuffer` / `bindTexture` / `drawIndexed` on
+`CmdList`.
+
+**Rendering behaviour is unchanged, and that is measured:** `renderer_gl_call_sequence_is_stable` — the
+40-event frame sequence captured before P0.2b — still passes untouched through both migrations.
+
+The gate (`scripts/check-gl-isolation.py`, wired into the sanitizer workflow) fails on GL ownership
+calls outside `rhi/`, on any `gl::`/`GlApi` in the three migrated systems, and on any new file entering
+the pinned inventory. **Stated exception:** shader program objects in `shader.cpp` remain outside the
+RHI until the P1.1 pipeline work; they are pinned by file and count.
+
+Evidence: 130/130 host after a clean rebuild; ThreadSanitizer 130/130 with 0 warnings; ASan+UBSan
+130/130 with 0 reports and `detect_leaks=1`; `check-gl-isolation.py` passes.
+
+Two real bugs were found and fixed on the way: the null backend accepted a colour texture as a depth
+attachment (now rejected identically to the GL backend), and two tests handed the asset database a
+device that died before the engine's cached meshes — a lifetime bug the old `destroy(gl)` signature had
+been hiding.

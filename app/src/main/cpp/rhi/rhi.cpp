@@ -104,3 +104,25 @@ bool validateBufferDesc(const BufferDesc& desc, std::string* error) {
 
 }  // namespace rhi
 }  // namespace burhan
+
+namespace burhan {
+namespace rhi {
+
+bool validateFramebufferDesc(const FramebufferDesc& desc, std::string* error) {
+    if (!desc.depth) {
+        if (error != nullptr) {
+            *error = "framebuffer needs a depth texture";
+        }
+        return false;
+    }
+    if (desc.extent.width <= 0 || desc.extent.height <= 0) {
+        if (error != nullptr) {
+            *error = "framebuffer extent must be positive";
+        }
+        return false;
+    }
+    return true;
+}
+
+}  // namespace rhi
+}  // namespace burhan

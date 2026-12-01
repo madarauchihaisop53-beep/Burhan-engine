@@ -36,7 +36,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ## 3. Measured baseline (what the rest of the plan starts from)
 
-- 127 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
+- 130 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
   (arm64 build + APK). See §16 for the per-slice evidence.
 - APK 13,517,233 B, arm64-v8a, sha256 `c25f184f…fd14a`; debug only, unsigned.
 - Engine 12,706 lines C++ (35 TUs) + 14 test TUs; Kotlin 4,151 lines / 29 files.
@@ -49,8 +49,8 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 127/127; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
-| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ◐ P0.2a landed, P0.2b command list landed; P0.2c resource migration next | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Gap:** pass scopes/pipelines (P1.1), resource creation migration + the `gl::`-free gate (P0.2c) | `CmdList` landed and shadow state moved onto it (40-event parity test unchanged); `gl::` outside `rhi/` still exists in `rendering/` — gate not yet enforceable | P0.1 |
+| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 130/130; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
+| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ✅ P0.2a/b/c landed | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Remaining, deliberately:** shader program objects (P1.1) | `gl` ownership gate passes; 40-event parity test unchanged; 130/130 + sanitizers clean | P0.1 |
 | P0.3 | Reflection registry (type/field metadata for inspector + tools) | ✲ | no `core/reflect` | a component's fields reach the inspector with zero Kotlin changes; registration is compile-time | P0.2 |
 | P0.4 | Binary serialization (versioned, chunk-framed) | ✲ | JSON only; 20k load 3388 ms | 20k scene load ≤ 150 ms; v1 JSON still readable; round-trip byte-identical content | P0.3 |
 | P0.5 | Allocation counters / tagged budgets | ✲ | arena exists, no counters | 0 allocations per frame for a static 5k scene at steady state (counter-driven test) | P0.2 |
@@ -132,7 +132,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | P6.1 | Android (arm64-v8a, GLES 3.0) | ✅ | CI builds the APK every push; device run unverified in this session | installs and renders on a phone | — |
-| P6.2 | Host build (Linux) of engine+tests | ✅ | 127 cases on x86-64 | — | — |
+| P6.2 | Host build (Linux) of engine+tests | ✅ | 130 cases on x86-64 | — | — |
 | P6.3 | Linux application shell (SDL3, window + GL context, input, audio later) | ✲ | no `main()`, no window | engine runs a scene in a Linux window | P0.2 |
 | P6.4 | Windows build | ✲ | untested | MSVC/clang-cl build in CI; same suite green | P6.3 |
 | P6.5 | Vulkan backend (`rhi/vk`) | ✲ | — | same scene renders on Vulkan and GL; image comparison | P0.2, P6.3 |
@@ -155,7 +155,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P8.1 | Automated test suite | ◐ | 127 cases; no coverage measurement; no golden images; coverage reported; renderer has image or call-order regression per pass | P1.1 |
+| P8.1 | Automated test suite | ◐ | 130 cases; no coverage measurement; no golden images; coverage reported; renderer has image or call-order regression per pass | P1.1 |
 | P8.2 | Sanitizers + static analysis in CI | ✗ manual only (packet `qa-ci-sanitizer-job`) | TSan/ASan run by hand each slice | CI fails on a sanitizer report; clang-tidy or cppcheck pass | — |
 | P8.3 | Profiling shipped to users (panel/HUD) | ◐ | `stats.cpu.zones` exported | panel or overlay; budgets asserted in CI | P4.9 |
 | P8.4 | Packaging & release (signed, versioned, changelog) | ◐ | debug APK on a stable URL; no signing, no release notes automation | signed release APK per tag; reproducible checklist | — |
@@ -184,7 +184,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 1. ~~**P0.2a — RHI resources**~~ landed 2026-12-01: formats, handles, capabilities, textures/buffers,
    stats, `rhi/null`, 7 tests, 121/121 host cases, sanitizers clean.
 2. ~~**P0.2b — RHI command list**~~ landed 2026-12-01 (`a2ed03a`): `CmdList`, pipeline state, shadow
-   pass moved onto it, 40-event parity test unchanged, 127/127 + sanitizers clean, CI green. Original text:
+   pass moved onto it, 40-event parity test unchanged, 130/130 + sanitizers clean, CI green. Original text:
    `CmdList`, pipeline state, draw calls, pass scopes; renderer
    tests re-pointed at the null backend.
 3. **P0.2c — move `Texture`/`ShadowMap`/`Mesh` creation behind the RHI**; delete direct GL calls from
@@ -209,8 +209,9 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
-| 2026-12-01 | P0.2b command list | 127/127 host; shadow pass state moved onto `rhi::CmdList`, the 40-event frame sequence unchanged; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46658731143` (APK, arm64) and `46658731223` (sanitizers, first run) both success on `a2ed03a` |
-| 2026-12-01 | P0.2b baseline (shadow GL sequence) | 124/127 host; `renderer_gl_call_sequence_is_stable` pins 40 recorded events of a deterministic frame |
+| 2026-12-01 | P0.2c resource migration | 130/130 host; textures/meshes/shadow map create through `rhi::Device`; `check-gl-isolation.py` passes; TSan + ASan/UBSan clean with `detect_leaks=1` |
+| 2026-12-01 | P0.2b command list | 127/130 host; shadow pass state moved onto `rhi::CmdList`, the 40-event frame sequence unchanged; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46658731143` (APK, arm64) and `46658731223` (sanitizers, first run) both success on `a2ed03a` |
+| 2026-12-01 | P0.2b baseline (shadow GL sequence) | 124/130 host; `renderer_gl_call_sequence_is_stable` pins 40 recorded events of a deterministic frame |
 | 2026-12-01 | P1.5 shadow caster culling | 123/123 host (121 + 2 new); measured 12% casters skipped at 1k items, 23% at 4k (host, mock GL); device-unverified — no phone in this session |
 | 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |
 

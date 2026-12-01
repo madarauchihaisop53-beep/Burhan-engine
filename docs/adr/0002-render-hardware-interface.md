@@ -135,3 +135,19 @@ Gate design (`scripts/check-gl-isolation.py`, wired into the sanitizers workflow
 Parity guard while migrating: `renderer_gl_call_sequence_is_stable` must keep passing unchanged, which
 means `CmdList::bindFramebuffer`/`bindTexture`/`drawIndexed` have to emit exactly the calls that are
 made today, in the same order — the same discipline that made P0.2b safe.
+
+### As built (2026-12-01, P0.2c)
+
+Landed as designed, with one measured difference: the four gaps were exactly the four that blocked the
+migration (sampler/compare state, framebuffers, vertex arrays, and bind/draw on the command list).
+`GpuTexture`, `GpuMesh` and `ShadowMap` now hold RHI handles and a device pointer; `destroy()` takes no
+arguments because the handle knows its owner.
+
+The gate is `scripts/check-gl-isolation.py`, run in the sanitizer workflow. It fails on any
+`gl.Gen*/Delete*/BufferData/TexImage2D/TexParameteri/FramebufferTexture2D/VertexAttribPointer` outside
+`rhi/`, on any `gl::`/`GlApi` in the three migrated systems, and on any *new* file joining the pinned
+inventory.
+
+**Stated exception:** shader program objects (`gl.CreateShader`, `gl.CreateProgram` in `shader.cpp`) are
+still owned outside the RHI. Moving them needs a pipeline-object API that belongs with the render graph
+(P1.1); they are pinned by file and count so the exception cannot grow silently.

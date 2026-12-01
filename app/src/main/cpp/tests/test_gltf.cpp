@@ -1,3 +1,4 @@
+#include "rhi/null_device.hpp"
 #include <cstring>
 
 #include "assets/asset_database.hpp"
@@ -466,6 +467,10 @@ TEST(engine_reopens_imported_model_with_geometry) {
         engine.shutdown();
     }
 
+    // The asset cache keeps raw device pointers for teardown, so the device must outlive the engine
+    // (declared first, destroyed last). A null device is the honest choice here: no graphics context
+    // is involved, only the RHI contract.
+    auto nullDevice = std::make_unique<rhi::NullDevice>();
     Engine reopened;
     EngineConfig config;
     config.assetFiles = &assetFs;
@@ -484,10 +489,8 @@ TEST(engine_reopens_imported_model_with_geometry) {
     }
     EXPECT_TRUE(entityReferencesMesh);
 
-    GlApi gl;
-    burhan_test::installMockGl(&gl);
     std::string error;
-    const GpuMesh* uploaded = reopened.assets().mesh(gl, meshId, &error);
+    const GpuMesh* uploaded = reopened.assets().mesh(*nullDevice, meshId, &error);
     EXPECT_TRUE(uploaded != nullptr);
     EXPECT_TRUE(error.empty());
     if (uploaded != nullptr) {

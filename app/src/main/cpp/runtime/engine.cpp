@@ -94,7 +94,7 @@ Status Engine::initializeGraphics(const GlApi& gl) {
         BURHAN_ERROR(kTag, "renderer initialisation failed: " << error);
         return Status::failure(error);
     }
-    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(glApi_, id, nullptr); });
+    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(renderer_.device(), id, nullptr); });
     renderer_.setViewport(camera_.viewportWidth(), camera_.viewportHeight());
     syncRenderSettings();
     graphicsReady_ = true;
@@ -346,7 +346,7 @@ RenderStats Engine::renderFrame() {
                 mesh = &renderer_.cubeMesh();
             }
         } else {
-            mesh = assets_.mesh(glApi_, entity->mesh->meshAsset, nullptr);
+            mesh = assets_.mesh(renderer_.device(), entity->mesh->meshAsset, nullptr);
         }
         if (mesh == nullptr) {
             continue;

@@ -69,14 +69,15 @@ void MeshData::computeTangents() {
     }
 }
 
-bool GpuMesh::upload(const GlApi& gl, const MeshData& data, std::string* error) {
+bool GpuMesh::upload(rhi::Device& device, const MeshData& data, std::string* error) {
     if (data.vertices.empty() || data.indices.empty()) {
         if (error != nullptr) {
             *error = "mesh has no geometry";
         }
         return false;
     }
-    destroy(gl);
+    destroy();
+    device_ = &device;
     bounds_ = data.bounds.valid ? data.bounds : AABB{};
     if (!bounds_.valid) {
         AABB computed;
@@ -88,69 +89,76 @@ bool GpuMesh::upload(const GlApi& gl, const MeshData& data, std::string* error) 
     topology_ = data.topology;
     indexCount_ = static_cast<uint32_t>(data.indices.size());
 
-    gl.GenVertexArrays(1, &vao_);
-    gl.GenBuffers(1, &vbo_);
-    gl.GenBuffers(1, &ibo_);
-    if (vao_ == 0 || vbo_ == 0 || ibo_ == 0) {
-        if (error != nullptr) {
-            *error = "GL buffer allocation failed";
-        }
-        destroy(gl);
+    rhi::BufferDesc vertexDesc;
+    vertexDesc.usage = rhi::BufferUsage::Vertex;
+    vertexDesc.bytes = data.vertices.size() * sizeof(Vertex);
+    vertexDesc.data = data.vertices.data();
+    vbo_ = device.createBuffer(vertexDesc, error);
+    if (!vbo_) {
+        destroy();
         return false;
     }
 
-    gl.BindVertexArray(vao_);
-    gl.BindBuffer(gl::kArrayBuffer, vbo_);
-    gl.BufferData(gl::kArrayBuffer,
-                  static_cast<gl::Uintptr>(data.vertices.size() * sizeof(Vertex)),
-                  data.vertices.data(), gl::kStaticDraw);
+    rhi::BufferDesc indexDesc;
+    indexDesc.usage = rhi::BufferUsage::Index;
+    indexDesc.bytes = data.indices.size() * sizeof(uint32_t);
+    indexDesc.data = data.indices.data();
+    ibo_ = device.createBuffer(indexDesc, error);
+    if (!ibo_) {
+        destroy();
+        return false;
+    }
 
-    const gl::Sizei stride = static_cast<gl::Sizei>(sizeof(Vertex));
-    gl.EnableVertexAttribArray(kAttribPosition);
-    gl.VertexAttribPointer(kAttribPosition, 3, gl::kFloatType, 0, stride,
-                           reinterpret_cast<const void*>(offsetof(Vertex, position)));
-    gl.EnableVertexAttribArray(kAttribNormal);
-    gl.VertexAttribPointer(kAttribNormal, 3, gl::kFloatType, 0, stride,
-                           reinterpret_cast<const void*>(offsetof(Vertex, normal)));
-    gl.EnableVertexAttribArray(kAttribUv);
-    gl.VertexAttribPointer(kAttribUv, 2, gl::kFloatType, 0, stride,
-                           reinterpret_cast<const void*>(offsetof(Vertex, uv)));
-    gl.EnableVertexAttribArray(kAttribTangent);
-    gl.VertexAttribPointer(kAttribTangent, 3, gl::kFloatType, 0, stride,
-                           reinterpret_cast<const void*>(offsetof(Vertex, tangent)));
-
-    gl.BindBuffer(gl::kElementArrayBuffer, ibo_);
-    gl.BufferData(gl::kElementArrayBuffer,
-                  static_cast<gl::Uintptr>(data.indices.size() * sizeof(uint32_t)),
-                  data.indices.data(), gl::kStaticDraw);
-    gl.BindVertexArray(0);
+    rhi::VertexArrayDesc arrayDesc;
+    arrayDesc.vertexBuffer = vbo_;
+    arrayDesc.indexBuffer = ibo_;
+    arrayDesc.stride = static_cast<uint32_t>(sizeof(Vertex));
+    const struct {
+        uint8_t location;
+        uint8_t components;
+        size_t offset;
+    } layout[] = {
+        {kAttribPosition, 3, offsetof(Vertex, position)},
+        {kAttribNormal, 3, offsetof(Vertex, normal)},
+        {kAttribUv, 2, offsetof(Vertex, uv)},
+        {kAttribTangent, 3, offsetof(Vertex, tangent)},
+    };
+    for (const auto& attribute : layout) {
+        rhi::VertexAttribute& out = arrayDesc.attributes[arrayDesc.attributeCount++];
+        out.location = attribute.location;
+        out.components = attribute.components;
+        out.offset = static_cast<uint32_t>(attribute.offset);
+    }
+    vao_ = device.createVertexArray(arrayDesc, error);
+    if (!vao_) {
+        destroy();
+        return false;
+    }
     return true;
 }
 
-void GpuMesh::destroy(const GlApi& gl) {
-    if (ibo_ != 0) {
-        gl.DeleteBuffers(1, &ibo_);
-        ibo_ = 0;
-    }
-    if (vbo_ != 0) {
-        gl.DeleteBuffers(1, &vbo_);
-        vbo_ = 0;
-    }
-    if (vao_ != 0) {
-        gl.DeleteVertexArrays(1, &vao_);
-        vao_ = 0;
-    }
-    indexCount_ = 0;
+void GpuMesh::draw(rhi::CmdList& commands) const {
+    commands.drawIndexed(vao_, static_cast<int>(indexCount_), topology_ == PrimitiveTopology::Lines);
 }
 
-void GpuMesh::draw(const GlApi& gl) const {
-    if (vao_ == 0 || indexCount_ == 0) {
+void GpuMesh::destroy() {
+    if (device_ == nullptr) {
         return;
     }
-    gl.BindVertexArray(vao_);
-    const gl::Enum mode = topology_ == PrimitiveTopology::Lines ? gl::kLines : gl::kTriangles;
-    gl.DrawElements(mode, static_cast<gl::Sizei>(indexCount_), gl::kUnsignedInt, nullptr);
-    gl.BindVertexArray(0);
+    if (vao_) {
+        device_->destroyVertexArray(vao_);
+        vao_ = {};
+    }
+    if (ibo_) {
+        device_->destroyBuffer(ibo_);
+        ibo_ = {};
+    }
+    if (vbo_) {
+        device_->destroyBuffer(vbo_);
+        vbo_ = {};
+    }
+    device_ = nullptr;
 }
+
 
 }  // namespace burhan

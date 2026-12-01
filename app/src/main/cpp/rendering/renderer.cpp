@@ -1,6 +1,7 @@
 #include "rendering/renderer.hpp"
 
 #include "rhi/gl_cmd_list.hpp"
+#include "rhi/gl_device.hpp"
 
 #include "core/jobs.hpp"
 #include "core/profile.hpp"
@@ -68,7 +69,19 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         return false;
     }
     gl_ = &gl;
-    cmdList_ = rhi::makeGlCmdList(*gl_);
+    // The table is never mutated through the device; it is a struct of function pointers.
+    auto glDevice = std::make_unique<rhi::GlDevice>(const_cast<GlApi*>(gl_));
+    std::string deviceError;
+    if (!glDevice->initialize(&deviceError)) {
+        if (error != nullptr) {
+            *error = "rhi device: " + deviceError;
+        }
+        device_.reset();
+        gl_ = nullptr;
+        return false;
+    }
+    device_ = std::move(glDevice);
+    cmdList_ = device_->createCmdList();
     shaderProvider_ = provider;
     deviceInfo_ = queryGlDeviceInfo(gl);
     BURHAN_INFO(kTag, "GL " << deviceInfo_.version << " / " << deviceInfo_.renderer << " (max texture "
@@ -132,7 +145,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
 
     for (auto& entry : meshes) {
         std::string meshError;
-        if (!entry.target->upload(gl, entry.data, &meshError)) {
+        if (!entry.target->upload(*device_, entry.data, &meshError)) {
             if (error != nullptr) {
                 *error = std::string("built-in mesh ") + entry.name + ": " + meshError;
             }
@@ -141,9 +154,9 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         }
     }
 
-    if (!whiteTexture_.createSolid(gl, 1.0f, 1.0f, 1.0f, 1.0f) ||
-        !flatNormalTexture_.createSolid(gl, 0.5f, 1.0f, 0.5f, 1.0f) ||
-        !defaultMetalRoughTexture_.createSolid(gl, 0.0f, 1.0f, 0.0f, 1.0f)) {
+    if (!whiteTexture_.createSolid(*device_, 1.0f, 1.0f, 1.0f, 1.0f) ||
+        !flatNormalTexture_.createSolid(*device_, 0.5f, 1.0f, 0.5f, 1.0f) ||
+        !defaultMetalRoughTexture_.createSolid(*device_, 0.0f, 1.0f, 0.0f, 1.0f)) {
         if (error != nullptr) {
             *error = "fallback texture creation failed";
         }
@@ -152,7 +165,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
 
     if (settings_.shadowsEnabled) {
         std::string shadowError;
-        if (!shadowMap_.create(gl, settings_.shadowMapSize, &shadowError)) {
+        if (!shadowMap_.create(*device_, settings_.shadowMapSize, &shadowError)) {
             // Shadows are an enhancement: the viewport must still render without them.
             BURHAN_WARN(kTag, "shadow map unavailable: " << shadowError);
             settings_.shadowsEnabled = false;
@@ -164,6 +177,8 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
     return true;
 }
 
+Renderer::~Renderer() = default;
+
 void Renderer::shutdown() {
     if (gl_ == nullptr) {
         return;
@@ -173,24 +188,25 @@ void Renderer::shutdown() {
     shadowShader_.destroy(gl);
     unlitShader_.destroy(gl);
     skyShader_.destroy(gl);
-    cubeMesh_.destroy(gl);
-    sphereMesh_.destroy(gl);
-    planeMesh_.destroy(gl);
-    cylinderMesh_.destroy(gl);
-    gridMesh_.destroy(gl);
-    axesMesh_.destroy(gl);
-    arrowMesh_.destroy(gl);
-    ringMesh_.destroy(gl);
-    scaleHandleMesh_.destroy(gl);
-    selectionBoxMesh_.destroy(gl);
-    fullscreenMesh_.destroy(gl);
-    whiteTexture_.destroy(gl);
-    flatNormalTexture_.destroy(gl);
-    defaultMetalRoughTexture_.destroy(gl);
-    shadowMap_.destroy(gl);
+    cubeMesh_.destroy();
+    sphereMesh_.destroy();
+    planeMesh_.destroy();
+    cylinderMesh_.destroy();
+    gridMesh_.destroy();
+    axesMesh_.destroy();
+    arrowMesh_.destroy();
+    ringMesh_.destroy();
+    scaleHandleMesh_.destroy();
+    selectionBoxMesh_.destroy();
+    fullscreenMesh_.destroy();
+    whiteTexture_.destroy();
+    flatNormalTexture_.destroy();
+    defaultMetalRoughTexture_.destroy();
+    shadowMap_.destroy();
     drawList_.clear();
     ready_ = false;
     cmdList_.reset();
+    device_.reset();
     gl_ = nullptr;
 }
 
@@ -220,10 +236,10 @@ void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
     pbrShader_.setInt(gl, "uHasMetalRoughTex", metalRough ? 1 : 0);
     pbrShader_.setInt(gl, "uHasEmissiveTex", emissive ? 1 : 0);
 
-    (baseColor ? *baseColor : whiteTexture_).bind(gl, 0);
-    (normal ? *normal : flatNormalTexture_).bind(gl, 1);
-    (metalRough ? *metalRough : defaultMetalRoughTexture_).bind(gl, 2);
-    (emissive ? *emissive : whiteTexture_).bind(gl, 3);
+    (baseColor ? *baseColor : whiteTexture_).bind(*cmdList_, 0);
+    (normal ? *normal : flatNormalTexture_).bind(*cmdList_, 1);
+    (metalRough ? *metalRough : defaultMetalRoughTexture_).bind(*cmdList_, 2);
+    (emissive ? *emissive : whiteTexture_).bind(*cmdList_, 3);
 }
 
 void Renderer::drawSkyPass(const Camera& camera) {
@@ -239,7 +255,7 @@ void Renderer::drawSkyPass(const Camera& camera) {
     skyShader_.setVec3(gl, "uSkyHorizon", settings_.skyHorizon);
     skyShader_.setVec3(gl, "uGroundColor", settings_.groundAlbedo);
     skyShader_.setFloat(gl, "uExposure", settings_.exposure);
-    fullscreenMesh_.draw(gl);
+    fullscreenMesh_.draw(*cmdList_);
     gl.DepthMask(1);
     gl.Enable(gl::kDepthTest);
 }
@@ -271,7 +287,7 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
     (void)camera;
     (void)sun;
     const GlApi& gl = *gl_;
-    shadowMap_.beginPass(gl);
+    shadowMap_.beginPass(*cmdList_);
     cmdList_->clear(rhi::kClearDepth);
     rhi::PipelineState shadowState;
     shadowState.depthTest = true;
@@ -306,7 +322,7 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
             continue;
         }
         shadowShader_.setMat4(gl, "uModel", item.model);
-        item.mesh->draw(gl);
+        item.mesh->draw(*cmdList_);
         ++casters;
     }
     if (stats != nullptr) {
@@ -315,7 +331,7 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
     }
 
     cmdList_->endPass();
-    shadowMap_.endPass(gl);
+    shadowMap_.endPass(*cmdList_);
     cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
 }
 
@@ -371,7 +387,7 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
 
     if (settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid()) {
         gl.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + 4));
-        gl.BindTexture(gl::kTexture2D, shadowMap_.depthTexture());
+        cmdList_->bindTexture(3, shadowMap_.depth());
     }
 
     for (size_t index = 0; index < drawList_.size(); ++index) {
@@ -385,7 +401,7 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         pbrShader_.setMat3(gl, "uNormalMatrix", normalMatrix);
         static const PbrMaterial kDefaultMaterial;
         configureMaterialUniforms(item.material != nullptr ? *item.material : kDefaultMaterial);
-        item.mesh->draw(gl);
+        item.mesh->draw(*cmdList_);
         ++stats->drawn;
         ++stats->drawCalls;
         stats->triangles += static_cast<int>(item.mesh->triangleCount());
@@ -396,7 +412,7 @@ void Renderer::drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const g
     const GlApi& gl = *gl_;
     unlitShader_.setVec4(gl, "uColor", color);
     unlitShader_.setMat4(gl, "uModel", model);
-    mesh.draw(gl);
+    mesh.draw(*cmdList_);
 }
 
 void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
