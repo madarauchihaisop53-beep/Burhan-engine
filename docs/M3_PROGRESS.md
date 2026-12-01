@@ -114,6 +114,28 @@ migration — those are P0.2b/P0.2c, listed in the master checklist.
 Honest gaps introduced by the slice: `Scene`/`Texture`/`Mesh`/`ShadowMap` still call GL directly, so
 "no `gl::` outside `rhi/gl`" is **not** yet true and is not claimed.
 
+## 4c. P1.5 — shadow caster culling (landed 2026-12-01)
+
+The shadow pass used to draw every caster in the scene, and the light box was fitted to *all* of
+them — a box covering casters kilometres away spends its texels on nothing and makes culling
+impossible by construction. Both halves are fixed:
+
+- the light box is fitted to the **camera-visible** set (falling back to the whole scene when nothing
+  is visible), so shadow texels follow the image;
+- `drawShadowPass` tests each caster's world AABB against the fitted light frustum and skips it,
+  reporting `RenderStats::shadowCulled`.
+
+Measured on the host (mock GL, so this is geometry submission, not GPU time):
+
+| Items | drawn | shadow casters drawn | casters culled | skipped |
+| --- | --- | --- | --- | --- |
+| 1,000 | 438 | 882 | 118 | 12% |
+| 4,000 | 1,328 | 3,099 | 901 | 23% |
+
+Trade-off, stated because it is real and unverified on a device: an occluder just outside the camera
+frustum can no longer cast into the visible area. Cascaded shadow maps (P1.4) are the proper fix; the
+`frustumCulling` flag restores the previous behaviour exactly, and a test pins that.
+
 ## 5. Next step
 
 P0-b (RHI + render-graph skeleton + `rhi/null` mock + moving the existing passes behind it) is

@@ -305,8 +305,13 @@ TEST(renderer_parallel_culling_matches_serial_and_honours_cast_shadow) {
     EXPECT_TRUE(serial.drawn == parallel.drawn);
     EXPECT_TRUE(serial.culled == parallel.culled);
     EXPECT_EQ(serial.drawCalls, parallel.drawCalls);
-    // Three quarters of the items cast shadows, and the shadow pass must draw exactly those.
-    EXPECT_EQ(kItems - kItems / 4, serial.shadowDrawCalls);
+    // Three quarters of the items cast shadows. The shadow pass draws the casters inside the fitted
+    // light box and culls the rest; either way, nothing that opted out is ever drawn (P1.5).
+    const int expectedCasters = kItems - kItems / 4;
+    EXPECT_EQ(expectedCasters, serial.shadowDrawCalls + serial.shadowCulled);
+    EXPECT_TRUE(serial.shadowDrawCalls > 0);
+    EXPECT_TRUE(parallel.shadowDrawCalls == serial.shadowDrawCalls);
+    EXPECT_TRUE(parallel.shadowCulled == serial.shadowCulled);
 
     // With shadow casting disabled on every item the shadow pass still runs (the light casts) but
     // draws no casters.
@@ -316,4 +321,80 @@ TEST(renderer_parallel_culling_matches_serial_and_honours_cast_shadow) {
     EXPECT_EQ(0, none.shadowDrawCalls);
     // The main pass is unaffected by the castShadow flag.
     EXPECT_EQ(serial.drawn, none.drawn);
+}
+
+// P1.5: the light frustum is fitted to the visible scene bounds, so casters far outside it cannot
+// contribute a shadow. They must be culled — and the ones inside must still be drawn, or shadows
+// silently disappear (which is why this test asserts both directions).
+TEST(renderer_culls_shadow_casters_outside_the_light_frustum) {
+    RendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(1280, 720);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    camera.focusOn(glm::vec3(0.0f), 4.0f);
+
+    PbrMaterial material;
+    DirectionalLight sun;
+    sun.castShadow = true;
+    sun.direction = glm::normalize(glm::vec3(-0.3f, -1.0f, -0.2f));
+
+    fixture.renderer.beginFrame();
+    // Two clusters, both casting: one inside the camera's view near the origin, one far outside the
+    // camera frustum (so it is not in the scene bounds the light box is fitted to).
+    constexpr int kClusters = 12;
+    for (int cluster = 0; cluster < 2; ++cluster) {
+        const float offset = cluster == 0 ? 0.0f : 8000.0f;
+        for (int i = 0; i < kClusters; ++i) {
+            DrawItem item;
+            item.entity = static_cast<EntityId>(cluster * kClusters + i + 1);
+            item.mesh = &fixture.renderer.cubeMesh();
+            item.material = &material;
+            const float angle = static_cast<float>(i) * 0.5f;
+            item.model = glm::translate(
+                glm::mat4(1.0f),
+                glm::vec3(std::cos(angle) * 0.6f + offset, 0.0f, std::sin(angle) * 0.6f));
+            item.castShadow = true;
+            fixture.renderer.submit(item);
+        }
+    }
+
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.shadowPass);
+    // The near cluster is inside the fitted light box and must be drawn.
+    EXPECT_EQ(kClusters, stats.shadowDrawCalls);
+    // The far cluster is outside it and must be culled rather than drawn.
+    EXPECT_EQ(kClusters, stats.shadowCulled);
+    EXPECT_EQ(kClusters * 2, stats.shadowDrawCalls + stats.shadowCulled);
+}
+
+TEST(renderer_shadow_culling_can_be_disabled) {
+    RendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(1280, 720);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    camera.focusOn(glm::vec3(0.0f), 4.0f);
+
+    PbrMaterial material;
+    DirectionalLight sun;
+    sun.castShadow = true;
+
+    fixture.renderer.beginFrame();
+    for (int i = 0; i < 6; ++i) {
+        DrawItem item;
+        item.entity = static_cast<EntityId>(i + 1);
+        item.mesh = &fixture.renderer.cubeMesh();
+        item.material = &material;
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, static_cast<float>(i) * 0.4f));
+        item.castShadow = true;
+        fixture.renderer.submit(item);
+    }
+    // Setting the flag off must restore the old behaviour exactly: every caster is drawn.
+    RenderSettings settings = fixture.renderer.settings();
+    settings.frustumCulling = false;
+    fixture.renderer.setSettings(settings);
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_EQ(6, stats.shadowDrawCalls);
+    EXPECT_EQ(0, stats.shadowCulled);
 }

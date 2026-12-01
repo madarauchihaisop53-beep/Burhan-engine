@@ -70,6 +70,8 @@ struct RenderStats {
     int culled = 0;
     int drawCalls = 0;
     int shadowDrawCalls = 0;
+    // Casters skipped because they fall outside the light's frustum (P1.5).
+    int shadowCulled = 0;
     int triangles = 0;
     int pointLights = 0;
     bool shadowPass = false;
@@ -125,7 +127,7 @@ public:
 private:
     void drawSkyPass(const Camera& camera);
     void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
-                        int* drawnCasters);
+                        RenderStats* stats);
     void drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
                         std::span<const PointLight> lights, const glm::mat4& lightMatrix,
                         const std::vector<uint8_t>& visible, RenderStats* stats);

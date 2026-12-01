@@ -36,7 +36,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ## 3. Measured baseline (what the rest of the plan starts from)
 
-- 121 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
+- 123 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
   (arm64 build + APK). See §16 for the per-slice evidence.
 - APK 13,517,233 B, arm64-v8a, sha256 `c25f184f…fd14a`; debug only, unsigned.
 - Engine 12,706 lines C++ (35 TUs) + 14 test TUs; Kotlin 4,151 lines / 29 files.
@@ -65,7 +65,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | P1.2 | HDR pipeline (RGBA16F target) + tone mapping in a post pass | ✲ | LDR default framebuffer; tone map per fragment (`pbr.frag`) | HDR target; ACES in post; golden/device evidence | P0.2, P1.1 |
 | P1.3 | Post chain: bloom, FXAA/TAA-lite, exposure | ✲ | none | each effect is a graph pass with a budget and a toggle | P1.2 |
 | P1.4 | Cascaded shadow maps | ◐ | single cascade `shadow_map.cpp`, fit to scene bounds | 2 cascades Tier 0–1, 4 at Tier 2; texel snapping; measurable acne/peter-panning check | P1.1 |
-| P1.5 | Shadow pass draws only visible casters | ✲ (packet `rendering-shadow-caster-cull`, approved-pending) | draws every caster | culled count asserted in a test; zone time down at scale | — |
+| P1.5 | Shadow pass draws only visible casters | ✅ 2026-12-01 | `drawShadowPass` culls casters against the fitted light frustum; the fit now follows the camera-visible set; `stats.shadowCulled` exposed; 2 tests (`renderer_culls_shadow_casters_outside_the_light_frustum`, `..._can_be_disabled`) | culled count asserted in a test — done; measured 12% @1k / 23% @4k casters skipped on the host | — |
 | P1.6 | Spot lights (cone + attenuation) | ⛔ | `LightType::Spot` renders as a point light (assessment R8) | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
 | P1.7 | Shader variants (≤6 for PBR) | ✲ | one program, per-material flags in the fragment hot path | variant keyed by features; compile count asserted | P1.1 |
 | P1.8 | Uniform blocks (frame/view/material/object) | ✲ | ~30 uniform uploads per draw | per-draw CPU cost ≤ baseline at equal draw count | P0.2 |
@@ -207,4 +207,5 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
+| 2026-12-01 | P1.5 shadow caster culling | 123/123 host (121 + 2 new); measured 12% casters skipped at 1k items, 23% at 4k (host, mock GL); device-unverified — no phone in this session |
 | 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |

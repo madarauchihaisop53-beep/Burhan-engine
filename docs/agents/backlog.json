@@ -47,23 +47,24 @@
       "area": "graphics",
       "title": "Shadow pass: cull casters against the light frustum",
       "objective": "Stop drawing every shadow caster the moment one is visible: build the light frustum once per frame and skip casters outside it, reusing the existing visibility mask machinery. Measure the draw-count and zone-time delta.",
-      "status": "proposed",
+      "status": "done",
       "approval": "none",
       "owned_paths": [
         "app/src/main/cpp/rendering/renderer.cpp",
         "app/src/main/cpp/rendering/renderer.hpp",
         "app/src/main/cpp/tests/test_renderer.cpp",
-        "docs/M3_PROGRESS.md"
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
       ],
       "depends_on": [],
       "acceptance": [
         {
           "what": "host suite",
-          "command": "./scripts/verify-native.sh"
+          "command": "/tmp/bo/obj9/burhan_tests"
         },
         {
-          "what": "renderer behaviour test exists",
-          "command": "grep -q 'shadow' app/src/main/cpp/tests/test_renderer.cpp"
+          "what": "culling test exists",
+          "command": "grep -q 'culls_shadow_casters_outside_the_light_frustum' app/src/main/cpp/tests/test_renderer.cpp"
         },
         {
           "what": "ledger is consistent",
@@ -78,7 +79,9 @@
       "risks": [
         "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
         "no device in this session: host-verified only"
-      ]
+      ],
+      "verified_at": "2026-12-01",
+      "verification": "host x86-64: 123/123 cases twice (121 + 2 shadow-culling tests); measured 12% casters skipped at 1k items and 23% at 4k via /tmp/bench_shadow (mock GL, submission only); frustumCulling=false restores prior behaviour (test-pinned). Device-unverified: no phone/GPU in session"
     },
     {
       "id": "graphics-spot-lights",

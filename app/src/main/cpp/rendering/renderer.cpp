@@ -263,7 +263,7 @@ void Renderer::computeVisibility(const Camera& camera, JobSystem* jobs, std::vec
 }
 
 void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
-                              int* drawnCasters) {
+                              RenderStats* stats) {
     (void)camera;
     (void)sun;
     const GlApi& gl = *gl_;
@@ -281,19 +281,30 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
 
     shadowShader_.bind(gl);
     shadowShader_.setMat4(gl, "uLightViewProj", lightMatrix);
+    // The light frustum is fitted to the visible scene bounds, so anything outside it cannot
+    // contribute a shadow. Testing the same world AABB the camera pass uses keeps this conservative:
+    // an object that only partly intersects is still drawn.
+    Frustum lightFrustum;
+    lightFrustum.fromViewProjection(lightMatrix);
     int casters = 0;
+    int culledCasters = 0;
     for (const auto& item : drawList_) {
         // Honours MeshRendererComponent::castShadow, which used to be serialised and ignored.
-        // Light-frustum culling of casters arrives with the shadow-map work (M3 P1).
         if (!item.castShadow) {
+            continue;
+        }
+        if (settings_.frustumCulling &&
+            !lightFrustum.containsAABB(transformAABB(item.mesh->bounds(), item.model))) {
+            ++culledCasters;
             continue;
         }
         shadowShader_.setMat4(gl, "uModel", item.model);
         item.mesh->draw(gl);
         ++casters;
     }
-    if (drawnCasters != nullptr) {
-        *drawnCasters = casters;
+    if (stats != nullptr) {
+        stats->shadowDrawCalls = casters;
+        stats->shadowCulled = culledCasters;
     }
 
     gl.Disable(gl::kPolygonOffsetFill);
@@ -504,20 +515,41 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     glm::mat4 lightMatrix(1.0f);
     const bool useShadows = settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid();
     if (useShadows) {
+        // Fit the light box to what the camera can actually see, not to the whole scene: a box
+        // covering casters 8 km away spends its texels on nothing, and every caster inside it is
+        // "visible" to the shadow pass even when it cannot affect the image. Casters outside the
+        // fitted box are then culled in drawShadowPass.
+        //
+        // Trade-off, stated because it is real: an occluder just outside the camera frustum can no
+        // longer cast into the visible area. Cascades (P1.4) remove that limitation by covering the
+        // view distance in steps; until then the box follows the visible set and the culling flag
+        // turns the whole behaviour off.
         AABB sceneBounds;
-        for (const auto& item : drawList_) {
-            const AABB world = transformAABB(item.mesh->bounds(), item.model);
+        for (size_t index = 0; index < drawList_.size(); ++index) {
+            if (settings_.frustumCulling && index < visibility_.size() && visibility_[index] == 0) {
+                continue;
+            }
+            const AABB world = transformAABB(drawList_[index].mesh->bounds(), drawList_[index].model);
             if (!world.valid) {
                 continue;
             }
             sceneBounds.grow(world.min);
             sceneBounds.grow(world.max);
         }
+        if (!sceneBounds.valid) {
+            // Nothing visible (empty viewport, all-culled frame): fall back to the whole scene so the
+            // shadow map is still well defined.
+            for (const auto& item : drawList_) {
+                const AABB world = transformAABB(item.mesh->bounds(), item.model);
+                if (world.valid) {
+                    sceneBounds.grow(world.min);
+                    sceneBounds.grow(world.max);
+                }
+            }
+        }
         lightMatrix = ShadowMap::lightMatrix(sceneBounds, sun.direction);
         BURHAN_PROFILE("shadow");
-        int casters = 0;
-        drawShadowPass(camera, sun, lightMatrix, &casters);
-        stats.shadowDrawCalls = casters;
+        drawShadowPass(camera, sun, lightMatrix, &stats);
     }
     stats.shadowPass = useShadows;
 
