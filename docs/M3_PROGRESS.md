@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-11-30, after the P0-a slice below.
+Last updated: 2026-12-01. P0-a (runtime foundation) and P0.2a (RHI resource layer) are landed.
 
 ## 1. What is in the engine now
 
@@ -91,6 +91,27 @@ statement the previous code could not make, because nothing measured it.
 - Shadow pass still draws every caster inside the light's view (no light-frustum culling); spot lights
   still render as point lights; transparency, IBL, MSAA, HDR targets: unchanged (P1).
 - The 256-draw threshold and grain 128 are first guesses from measurement, to be re-tuned on device.
+
+## 4b. P0.2a — RHI resource layer (landed 2026-12-01)
+
+`rhi/` now exists — the first piece of the rendering abstraction (ADR 0002, now **accepted** under the
+owner's P0–P8 directive). No renderer behaviour changed: this slice is the contract plus two backends.
+
+| Piece | Files | Evidence |
+| --- | --- | --- |
+| Format table with an `available` flag and a reason | `rhi/rhi.cpp` | `rhi_format_table_is_self_consistent_and_honest` — `Rgba16f` is *unavailable* on purpose |
+| Generation-checked handles | `rhi/detail/resource_table.hpp` | `rhi_handles_are_generation_checked` — a destroyed handle never aliases a reused slot |
+| Shared validation | `rhi.cpp` | `rhi_rejects_invalid_descriptions_with_a_reason` — extent, format, max size, mip chain, depth uploads |
+| GL backend over `GlApi` | `rhi/gl_device.{hpp,cpp}` | `rhi_gl_backend_asks_the_driver_for_the_right_calls` — asserts `GL_SRGB8_ALPHA8`, `BufferData` size, `BufferSubData`, `Finish` |
+| Null (recording) backend | `rhi/null_device.{hpp,cpp}` | `rhi_null_device_accounts_for_resources` — bytes, uploads, refusals |
+| Failure behaviour | both backends | incomplete GL table names the missing entry point instead of crashing |
+
+Verification: **121 host cases, 0 failures** after a clean rebuild; TSan/ASan runs recorded below as
+they finish. Not in this slice: command lists, passes/pipelines, mip generation, and the renderer
+migration — those are P0.2b/P0.2c, listed in the master checklist.
+
+Honest gaps introduced by the slice: `Scene`/`Texture`/`Mesh`/`ShadowMap` still call GL directly, so
+"no `gl::` outside `rhi/gl`" is **not** yet true and is not claimed.
 
 ## 5. Next step
 

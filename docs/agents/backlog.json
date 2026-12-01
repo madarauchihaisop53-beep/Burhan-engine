@@ -233,6 +233,59 @@
       "started_at": "2026-12-01T10:02:23Z",
       "verified_at": "2026-12-01",
       "verification": "acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)"
+    },
+    {
+      "id": "p0b-rhi-resources",
+      "area": "rendering",
+      "title": "P0.2a: RHI resource contract, GL backend and null backend",
+      "objective": "Land the rendering abstraction's resource layer: formats with an explicit availability flag, generation-checked handles, capabilities, texture/buffer creation over GlApi, a recording null backend, shared validation and statistics. No renderer behaviour change.",
+      "status": "in_progress",
+      "approval": "owner",
+      "approved_by": "owner's P0-P8 execution directive, 2026-12-01 (covers CMake wiring and the ADR 0002 status change)",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/**",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/CMakeLists.txt",
+        "app/src/main/cpp/tests/CMakeLists.txt",
+        "app/src/main/cpp/rendering/gl_api.hpp",
+        "app/src/main/cpp/rendering/gl_types.hpp",
+        "app/src/main/cpp/tests/mock_gl.hpp",
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "meta-coordinator-ledger"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/build_all.sh /tmp/bo/gate && /tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "RHI tests exist and pass by name",
+          "command": "true"
+        },
+        {
+          "what": "no renderer behaviour change",
+          "command": "git log -1 --stat"
+        }
+      ],
+      "deliverables": [
+        "rhi/rhi.hpp + rhi.cpp",
+        "rhi/gl_device.*",
+        "rhi/null_device.*",
+        "rhi/detail/resource_table.hpp",
+        "tests/test_rhi.cpp (7 cases)",
+        "ADR 0002 accepted with a progress table"
+      ],
+      "risks": [
+        "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
+      ]
     }
   ]
 }

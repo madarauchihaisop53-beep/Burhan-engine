@@ -1,0 +1,246 @@
+#include "rhi/gl_device.hpp"
+
+#include <algorithm>
+
+#include "core/log.hpp"
+
+namespace burhan {
+namespace rhi {
+namespace {
+constexpr const char* kTag = "rhi.gl";
+
+const char* toString(const gl::Ubyte* value) {
+    return value == nullptr ? "" : reinterpret_cast<const char*>(value);
+}
+}  // namespace
+
+GlDevice::GlDevice(GlApi* gl) : gl_(gl) {}
+
+GlDevice::~GlDevice() { releaseAll(); }
+
+bool GlDevice::initialize(std::string* error) {
+    if (gl_ == nullptr) {
+        if (error != nullptr) {
+            *error = "GL table is null";
+        }
+        return false;
+    }
+    const struct {
+        const char* name;
+        const void* pointer;
+    } required[] = {
+        {"GenTextures", reinterpret_cast<const void*>(gl_->GenTextures)},
+        {"BindTexture", reinterpret_cast<const void*>(gl_->BindTexture)},
+        {"TexImage2D", reinterpret_cast<const void*>(gl_->TexImage2D)},
+        {"TexParameteri", reinterpret_cast<const void*>(gl_->TexParameteri)},
+        {"DeleteTextures", reinterpret_cast<const void*>(gl_->DeleteTextures)},
+        {"GenBuffers", reinterpret_cast<const void*>(gl_->GenBuffers)},
+        {"BindBuffer", reinterpret_cast<const void*>(gl_->BindBuffer)},
+        {"BufferData", reinterpret_cast<const void*>(gl_->BufferData)},
+        {"GetString", reinterpret_cast<const void*>(gl_->GetString)},
+        {"GetIntegerv", reinterpret_cast<const void*>(gl_->GetIntegerv)},
+    };
+    for (const auto& entry : required) {
+        if (entry.pointer == nullptr) {
+            if (error != nullptr) {
+                *error = std::string("missing GL entry point: ") + entry.name;
+            }
+            return false;
+        }
+    }
+    queryCapabilities();
+    initialized_ = true;
+    BURHAN_INFO(kTag, "device ready on " << capabilities_.renderer << " (max texture "
+                                         << capabilities_.maxTextureSize << ")");
+    return true;
+}
+
+void GlDevice::queryCapabilities() {
+    capabilities_.renderer = toString(gl_->GetString(gl::kRenderer));
+    capabilities_.vendor = toString(gl_->GetString(gl::kVendor));
+    capabilities_.version = toString(gl_->GetString(gl::kVersion));
+    int value = 0;
+    gl_->GetIntegerv(gl::kMaxTextureSize, &value);
+    capabilities_.maxTextureSize = value;
+    value = 0;
+    gl_->GetIntegerv(gl::kMaxTextureImageUnits, &value);
+    capabilities_.maxTextureUnits = value;
+    // GL ES 3.0 core supports sampling depth textures and instanced draws. These are recorded from
+    // the spec level we target, not probed per vendor quirk; the tier table in P1 refines this.
+    capabilities_.depthTextures = true;
+    capabilities_.instancing = true;
+}
+
+gl::Enum GlDevice::bufferTarget(BufferUsage usage) {
+    return usage == BufferUsage::Index ? gl::kElementArrayBuffer : gl::kArrayBuffer;
+}
+
+TextureHandle GlDevice::createTexture(const TextureDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return TextureHandle{0};
+    }
+    if (!validateTextureDesc(desc, capabilities_, error)) {
+        return TextureHandle{0};
+    }
+    const FormatInfo& info = formatInfo(desc.format);
+    gl::Handle name = 0;
+    gl_->GenTextures(1, &name);
+    if (name == 0) {
+        if (error != nullptr) {
+            *error = "glGenTextures returned 0";
+        }
+        return TextureHandle{0};
+    }
+    gl_->BindTexture(gl::kTexture2D, name);
+    gl_->TexImage2D(gl::kTexture2D, 0, static_cast<gl::Int>(info.internalFormat), desc.extent.width,
+                    desc.extent.height, 0, info.pixelFormat, info.pixelType, desc.pixels);
+    const gl::Int filter = desc.linear ? gl::kLinear : gl::kNearest;
+    const gl::Int wrap = desc.repeat ? gl::kRepeat : gl::kClampToEdge;
+    gl_->TexParameteri(gl::kTexture2D, gl::kTextureMinFilter, filter);
+    gl_->TexParameteri(gl::kTexture2D, gl::kTextureMagFilter, filter);
+    gl_->TexParameteri(gl::kTexture2D, gl::kTextureWrapS, wrap);
+    gl_->TexParameteri(gl::kTexture2D, gl::kTextureWrapT, wrap);
+    // Mip levels beyond 0 are allocated by the P1 sampler work; requesting them here would report a
+    // capability the device does not use yet.
+    const uint32_t id = textures_.add(TextureSlot{name, desc});
+    if (id == 0) {
+        gl_->DeleteTextures(1, &name);
+        if (error != nullptr) {
+            *error = "texture table full";
+        }
+        return TextureHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.textures;
+    stats_.textureBytes += textureByteSize(desc);
+    if (desc.pixels != nullptr) {
+        ++stats_.uploads;
+        stats_.uploadBytes += textureByteSize(desc);
+    }
+    return TextureHandle{id};
+}
+
+bool GlDevice::destroyTexture(TextureHandle handle) {
+    TextureSlot slot;
+    if (!textures_.erase(handle.id, &slot)) {
+        return false;
+    }
+    gl_->DeleteTextures(1, &slot.glHandle);
+    ++stats_.destroys;
+    --stats_.textures;
+    const uint64_t bytes = textureByteSize(slot.desc);
+    stats_.textureBytes = stats_.textureBytes > bytes ? stats_.textureBytes - bytes : 0;
+    return true;
+}
+
+BufferHandle GlDevice::createBuffer(const BufferDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return BufferHandle{0};
+    }
+    if (!validateBufferDesc(desc, error)) {
+        return BufferHandle{0};
+    }
+    const gl::Enum target = bufferTarget(desc.usage);
+    gl::Handle name = 0;
+    gl_->GenBuffers(1, &name);
+    if (name == 0) {
+        if (error != nullptr) {
+            *error = "glGenBuffers returned 0";
+        }
+        return BufferHandle{0};
+    }
+    gl_->BindBuffer(target, name);
+    gl_->BufferData(target, static_cast<gl::Uintptr>(desc.bytes), desc.data,
+                    desc.dynamic ? gl::kDynamicDraw : gl::kStaticDraw);
+    const uint32_t id = buffers_.add(BufferSlot{name, desc, target});
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "buffer table full";
+        }
+        return BufferHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.buffers;
+    stats_.bufferBytes += desc.bytes;
+    if (desc.data != nullptr) {
+        ++stats_.uploads;
+        stats_.uploadBytes += desc.bytes;
+    }
+    return BufferHandle{id};
+}
+
+bool GlDevice::updateBuffer(BufferHandle handle, size_t offset, const void* data, size_t bytes) {
+    BufferSlot* slot = buffers_.find(handle.id);
+    if (slot == nullptr || data == nullptr || bytes == 0 || offset + bytes > slot->desc.bytes) {
+        return false;
+    }
+    gl_->BindBuffer(slot->target, slot->glHandle);
+    gl_->BufferSubData(slot->target, static_cast<intptr_t>(offset), static_cast<gl::Uintptr>(bytes), data);
+    ++stats_.uploads;
+    stats_.uploadBytes += bytes;
+    return true;
+}
+
+bool GlDevice::destroyBuffer(BufferHandle handle) {
+    BufferSlot slot;
+    if (!buffers_.erase(handle.id, &slot)) {
+        return false;
+    }
+    gl_->DeleteBuffers(1, &slot.glHandle);
+    ++stats_.destroys;
+    --stats_.buffers;
+    stats_.bufferBytes = stats_.bufferBytes > slot.desc.bytes ? stats_.bufferBytes - slot.desc.bytes : 0;
+    return true;
+}
+
+void GlDevice::waitIdle() {
+    if (gl_ != nullptr && gl_->Finish != nullptr) {
+        gl_->Finish();
+    }
+}
+
+gl::Handle GlDevice::nativeTexture(TextureHandle handle) const {
+    const TextureSlot* slot = textures_.find(handle.id);
+    return slot == nullptr ? 0 : slot->glHandle;
+}
+
+gl::Handle GlDevice::nativeBuffer(BufferHandle handle) const {
+    const BufferSlot* slot = buffers_.find(handle.id);
+    return slot == nullptr ? 0 : slot->glHandle;
+}
+
+void GlDevice::releaseAll() {
+    if (gl_ == nullptr) {
+        return;
+    }
+    // Collect first: erase() mutates the table we would otherwise be walking.
+    for (uint32_t id : textures_.liveIds()) {
+        const TextureSlot* slot = textures_.find(id);
+        if (slot == nullptr) {
+            continue;
+        }
+        gl::Handle name = slot->glHandle;
+        gl_->DeleteTextures(1, &name);
+        textures_.erase(id, nullptr);
+    }
+    for (uint32_t id : buffers_.liveIds()) {
+        const BufferSlot* slot = buffers_.find(id);
+        if (slot == nullptr) {
+            continue;
+        }
+        gl::Handle name = slot->glHandle;
+        gl_->DeleteBuffers(1, &name);
+        buffers_.erase(id, nullptr);
+    }
+    stats_ = DeviceStats{};
+    initialized_ = false;
+}
+
+}  // namespace rhi
+}  // namespace burhan

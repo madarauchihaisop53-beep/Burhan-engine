@@ -33,6 +33,7 @@ namespace burhan {
     X(PolygonOffset)               \
     X(PixelStorei)                 \
     X(GetError)                    \
+    X(Finish)                      \
     X(GetString)                   \
     X(GetIntegerv)                 \
     X(GenVertexArrays)             \
@@ -108,6 +109,7 @@ struct GlApi {
     void (*PolygonOffset)(gl::Float, gl::Float) = nullptr;
     void (*PixelStorei)(gl::Enum, gl::Int) = nullptr;
     gl::Enum (*GetError)() = nullptr;
+    void (*Finish)() = nullptr;
     const gl::Ubyte* (*GetString)(gl::Enum) = nullptr;
     void (*GetIntegerv)(gl::Enum, gl::Int*) = nullptr;
 

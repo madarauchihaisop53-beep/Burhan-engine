@@ -34,6 +34,9 @@ set(BURHAN_CORE_SOURCES
     core/profile.cpp
     math/frustum.cpp
     math/ray.cpp
+    rhi/rhi.cpp
+    rhi/gl_device.cpp
+    rhi/null_device.cpp
     rendering/gl_api.cpp
     rendering/shader.cpp
     rendering/mesh.cpp

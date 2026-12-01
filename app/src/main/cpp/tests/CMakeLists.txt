@@ -16,6 +16,7 @@ add_executable(burhan_tests
     test_play_mode.cpp
     test_native_bridge.cpp
     test_core.cpp
+    test_rhi.cpp
 )
 target_link_libraries(burhan_tests PRIVATE burhan_engine_core)
 target_compile_definitions(burhan_tests PRIVATE

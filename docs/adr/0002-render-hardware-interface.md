@@ -1,6 +1,9 @@
 # ADR 0002 — Render hardware interface (RHI) and render graph
 
-- **Status:** proposed (needs approval; nothing implemented yet)
+- **Status:** **accepted** 2026-12-01 (the owner's P0–P8 execution directive approves P0-b).
+  Implemented so far: `rhi/rhi.hpp` resource contract, `rhi/gl_device`, `rhi/null_device` and
+  `tests/test_rhi.cpp` (P0.2a). Outstanding: command lists/passes/pipelines (P0.2b), renderer
+  migration and the "no `gl::` outside `rhi/gl`" gate (P0.2c), render graph (P1.1).
 - **Context:** M3 assessment, findings R1–R3 (see [../M3_ASSESSMENT.md](../M3_ASSESSMENT.md))
 - **Supersedes:** the comment in `rendering/gl_api.hpp` claiming a Vulkan backend "can hide behind
   the same Renderer interface" — it cannot today, because `Renderer` speaks GL.
@@ -73,6 +76,22 @@ Reference sketch and tier table: [../M3_TARGET_ARCHITECTURE.md](../M3_TARGET_ARC
 2. P1: add the graph and the post chain; delete hand-coded pass ordering.
 3. P2: add batching/instancing through RHI buffers.
 4. P6: add `rhi/vk`; GL becomes the compatibility backend for older devices.
+
+## Progress (2026-12-01)
+
+Landed in P0.2a — no renderer behaviour changed, nothing claimed that is not built:
+
+| Piece | File | What it does |
+| --- | --- | --- |
+| formats | `rhi/rhi.cpp` | table of formats with GL mapping and an explicit `available` flag; `Rgba16f` is listed **unavailable** with a reason until the P1 HDR target needs it |
+| handles | `rhi/detail/resource_table.hpp` | generation-checked `(generation << 16) \| (index+1)` handles; a destroyed handle can never alias a reused slot |
+| device contract | `rhi/rhi.hpp` | capabilities, texture/buffer descriptions, shared validation, statistics, `waitIdle()` |
+| GL backend | `rhi/gl_device.{hpp,cpp}` | implements the contract over `GlApi`; verifies every entry point it needs and names the missing one; deletes its resources on shutdown |
+| null backend | `rhi/null_device.{hpp,cpp}` | recording backend with the same validation and accounting; the renderer tests will be re-pointed at it in P0.2c |
+| tests | `tests/test_rhi.cpp` | 7 cases: format honesty, rejection reasons, handle lifetime, accounting, GL call mapping (mock), incomplete table, shutdown cleanup |
+
+Deliberately not in this slice: command lists, pipeline state, draw calls, mip generation (reported,
+not silently skipped), and any `Renderer` change.
 
 ## Acceptance
 

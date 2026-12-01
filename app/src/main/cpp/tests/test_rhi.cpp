@@ -1,0 +1,250 @@
+// RHI contract tests (P0.2a).
+//
+// These run with no GPU. The null backend proves the *contract* (validation, handle lifetime,
+// accounting) and the GL backend is driven through the recording mock, which proves the backend asks
+// the driver for the right things. Anything visual stays unverified here — that needs a device.
+
+#include "mock_gl.hpp"
+#include "rhi/gl_device.hpp"
+#include "rhi/null_device.hpp"
+#include "rhi/rhi.hpp"
+#include "test_framework.hpp"
+
+using namespace burhan;
+
+namespace {
+
+rhi::TextureDesc depthTarget(int size) {
+    rhi::TextureDesc desc;
+    desc.extent = {size, size};
+    desc.format = rhi::Format::Depth24;
+    desc.renderTarget = true;
+    return desc;
+}
+
+rhi::TextureDesc colourTarget(int width, int height, bool srgb) {
+    rhi::TextureDesc desc;
+    desc.extent = {width, height};
+    desc.format = srgb ? rhi::Format::Rgba8Srgb : rhi::Format::Rgba8Unorm;
+    desc.renderTarget = true;
+    return desc;
+}
+
+}  // namespace
+
+TEST(rhi_format_table_is_self_consistent_and_honest) {
+    for (int i = 0; i < static_cast<int>(rhi::Format::Count); ++i) {
+        const rhi::FormatInfo& info = rhi::formatInfo(static_cast<rhi::Format>(i));
+        EXPECT_TRUE(info.name != nullptr);
+        EXPECT_TRUE(info.bytesPerPixel > 0);
+        if (info.available) {
+            EXPECT_TRUE(info.internalFormat != 0);
+            EXPECT_TRUE(info.pixelFormat != 0);
+            EXPECT_TRUE(info.pixelType != 0);
+            EXPECT_STREQ(std::string(""), std::string(info.unavailableReason));
+        } else {
+            // An unavailable format must say why, and must not carry a made-up GL format.
+            EXPECT_TRUE(info.internalFormat == 0);
+            EXPECT_TRUE(std::string(info.unavailableReason).size() > 10);
+        }
+        if (info.depth) {
+            EXPECT_FALSE(info.srgb);
+        }
+    }
+    // Only the sRGB format is sRGB; HDR is not claimed.
+    EXPECT_TRUE(rhi::formatInfo(rhi::Format::Rgba8Srgb).srgb);
+    EXPECT_FALSE(rhi::formatInfo(rhi::Format::Rgba8Unorm).srgb);
+    EXPECT_FALSE(rhi::formatInfo(rhi::Format::Rgba16f).available);
+    EXPECT_STREQ(std::string("Rgba8Unorm"), std::string(rhi::formatName(rhi::Format::Rgba8Unorm)));
+}
+
+TEST(rhi_rejects_invalid_descriptions_with_a_reason) {
+    rhi::NullDevice device;
+    std::string error;
+
+    rhi::TextureDesc empty;
+    EXPECT_FALSE(device.createTexture(empty, &error));
+    EXPECT_TRUE(error.find("extent") != std::string::npos);
+
+    error.clear();
+    rhi::TextureDesc hdr;
+    hdr.extent = {256, 256};
+    hdr.format = rhi::Format::Rgba16f;
+    EXPECT_FALSE(device.createTexture(hdr, &error));
+    EXPECT_TRUE(error.find("not available") != std::string::npos);
+
+    error.clear();
+    rhi::TextureDesc tooBig;
+    tooBig.extent = {8192, 8192};  // null backend caps at 4096
+    EXPECT_FALSE(device.createTexture(tooBig, &error));
+    EXPECT_TRUE(error.find("max size") != std::string::npos);
+
+    error.clear();
+    rhi::TextureDesc badMips;
+    badMips.extent = {8, 8};
+    badMips.mipLevels = 9;  // an 8x8 chain has 4 levels
+    EXPECT_FALSE(device.createTexture(badMips, &error));
+    EXPECT_TRUE(error.find("chain") != std::string::npos);
+
+    error.clear();
+    rhi::TextureDesc depthWithPixels = depthTarget(64);
+    const unsigned char pixel = 0;
+    depthWithPixels.pixels = &pixel;
+    EXPECT_FALSE(device.createTexture(depthWithPixels, &error));
+    EXPECT_TRUE(error.find("depth") != std::string::npos);
+
+    error.clear();
+    rhi::BufferDesc emptyBuffer;
+    EXPECT_FALSE(device.createBuffer(emptyBuffer, &error));
+    EXPECT_TRUE(error.find("size") != std::string::npos);
+
+    // Nothing was created by any of the failures above.
+    EXPECT_TRUE(device.stats().creates == 0);
+    EXPECT_EQ(0, device.stats().textures);
+}
+
+TEST(rhi_handles_are_generation_checked) {
+    rhi::NullDevice device;
+    std::string error;
+    const rhi::TextureHandle first = device.createTexture(colourTarget(64, 64, false), &error);
+    EXPECT_TRUE(static_cast<bool>(first));
+    EXPECT_TRUE(device.destroyTexture(first));
+    // The same handle is dead, and stays dead while the slot is reused.
+    EXPECT_FALSE(device.destroyTexture(first));
+    EXPECT_TRUE(device.textureDesc(first) == nullptr);
+
+    const rhi::TextureHandle second = device.createTexture(colourTarget(64, 64, false), &error);
+    EXPECT_TRUE(static_cast<bool>(second));
+    EXPECT_TRUE(second != first);
+    EXPECT_FALSE(device.destroyTexture(first));
+    EXPECT_TRUE(device.textureDesc(second) != nullptr);
+    EXPECT_TRUE(device.destroyTexture(second));
+
+    // Handles a device never issued are refused, including id 0.
+    EXPECT_FALSE(device.destroyTexture(rhi::TextureHandle{0}));
+    EXPECT_FALSE(device.destroyTexture(rhi::TextureHandle{0xDEADBEEFu}));
+    EXPECT_FALSE(device.updateBuffer(rhi::BufferHandle{0}, 0, &first, 4));
+}
+
+TEST(rhi_null_device_accounts_for_resources) {
+    rhi::NullDevice device;
+    std::string error;
+    const rhi::TextureHandle colour = device.createTexture(colourTarget(128, 64, true), &error);
+    const rhi::TextureHandle depth = device.createTexture(depthTarget(256), &error);
+    EXPECT_TRUE(static_cast<bool>(colour));
+    EXPECT_TRUE(static_cast<bool>(depth));
+
+    const unsigned char data[16] = {};
+    rhi::BufferDesc buffer;
+    buffer.usage = rhi::BufferUsage::Vertex;
+    buffer.bytes = sizeof(data);
+    buffer.data = data;
+    const rhi::BufferHandle vb = device.createBuffer(buffer, &error);
+    EXPECT_TRUE(static_cast<bool>(vb));
+
+    rhi::DeviceStats stats = device.stats();
+    EXPECT_EQ(2, stats.textures);
+    EXPECT_EQ(1, stats.buffers);
+    EXPECT_TRUE(stats.creates == 3);
+    // 128x64x4 = 32768, 256x256x4 = 262144.
+    EXPECT_TRUE(stats.textureBytes == 32768u + 262144u);
+    EXPECT_TRUE(stats.bufferBytes == sizeof(data));
+    // Neither texture carried pixels; only the buffer was uploaded.
+    EXPECT_TRUE(stats.uploads == 1);
+    EXPECT_TRUE(stats.uploadBytes == sizeof(data));
+
+    // Out-of-range writes are refused, in-range ones are counted.
+    const unsigned char patch[4] = {};
+    EXPECT_FALSE(device.updateBuffer(vb, sizeof(data) - 2, patch, 4));
+    EXPECT_TRUE(device.updateBuffer(vb, 0, patch, 4));
+    EXPECT_FALSE(device.updateBuffer(vb, 0, nullptr, 4));
+    EXPECT_TRUE(device.stats().uploads == 2);
+
+    device.waitIdle();
+    EXPECT_EQ(1, device.idleCalls());
+    EXPECT_TRUE(device.destroyBuffer(vb));
+    EXPECT_EQ(0, device.stats().buffers);
+    EXPECT_TRUE(device.stats().bufferBytes == 0);
+    EXPECT_TRUE(!device.calls().empty());
+}
+
+TEST(rhi_gl_backend_asks_the_driver_for_the_right_calls) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_STREQ(std::string("MockRenderer"), std::string(device.capabilities().renderer));
+    EXPECT_EQ(4096, device.capabilities().maxTextureSize);
+    EXPECT_EQ(16, device.capabilities().maxTextureUnits);
+
+    const rhi::TextureHandle texture = device.createTexture(colourTarget(32, 16, true), &error);
+    EXPECT_TRUE(static_cast<bool>(texture));
+    EXPECT_TRUE(device.nativeTexture(texture) != 0);
+    EXPECT_EQ(1, burhan_test::MockGl::instance().textureCreations);
+    EXPECT_EQ(1, burhan_test::MockGl::instance().texImage2DCalls);
+    // sRGB format must map to GL_SRGB8_ALPHA8, not RGBA8.
+    EXPECT_EQ(static_cast<int>(gl::kSrgb8Alpha8),
+              burhan_test::MockGl::instance().lastTexImageInternalFormat);
+    EXPECT_TRUE(burhan_test::MockGl::instance().texParameteriCalls >= 4);
+
+    const unsigned char vertices[12] = {};
+    rhi::BufferDesc buffer;
+    buffer.usage = rhi::BufferUsage::Vertex;
+    buffer.bytes = sizeof(vertices);
+    buffer.data = vertices;
+    buffer.dynamic = true;
+    const rhi::BufferHandle vb = device.createBuffer(buffer, &error);
+    EXPECT_TRUE(static_cast<bool>(vb));
+    EXPECT_EQ(1, burhan_test::MockGl::instance().bufferDataCalls);
+    EXPECT_TRUE(burhan_test::MockGl::instance().lastBufferDataBytes == sizeof(vertices));
+    EXPECT_TRUE(device.updateBuffer(vb, 0, vertices, 4));
+    EXPECT_EQ(1, burhan_test::MockGl::instance().bufferSubDataCalls);
+
+    EXPECT_TRUE(device.destroyTexture(texture));
+    EXPECT_EQ(1, burhan_test::MockGl::instance().textureDeletions);
+    EXPECT_TRUE(device.destroyBuffer(vb));
+    EXPECT_EQ(1, burhan_test::MockGl::instance().bufferDeletions);
+    // Releasing twice is a no-op, not a double free.
+    EXPECT_FALSE(device.destroyTexture(texture));
+
+    device.waitIdle();
+    EXPECT_EQ(1, burhan_test::MockGl::instance().finishCalls);
+    EXPECT_EQ(0, device.stats().textures);
+    EXPECT_EQ(0, device.stats().buffers);
+}
+
+TEST(rhi_gl_backend_fails_loudly_without_a_function_table) {
+    rhi::GlDevice device(nullptr);
+    std::string error;
+    EXPECT_FALSE(device.initialize(&error));
+    EXPECT_TRUE(error.find("null") != std::string::npos);
+
+    // An incomplete table must be reported by name rather than crashing on a null pointer later.
+    GlApi partial;
+    burhan_test::installMockGl(&partial);
+    partial.TexImage2D = nullptr;
+    rhi::GlDevice incomplete(&partial);
+    error.clear();
+    EXPECT_FALSE(incomplete.initialize(&error));
+    EXPECT_TRUE(error.find("TexImage2D") != std::string::npos);
+}
+
+TEST(rhi_gl_backend_releases_resources_on_shutdown) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+    std::string error;
+    {
+        rhi::GlDevice device(&gl);
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_TRUE(static_cast<bool>(device.createTexture(colourTarget(16, 16, false), &error)));
+        EXPECT_TRUE(static_cast<bool>(device.createTexture(depthTarget(64), &error)));
+        EXPECT_EQ(2, device.stats().textures);
+    }  // destructor must delete both GL names, not leak them
+    EXPECT_EQ(2, burhan_test::MockGl::instance().textureDeletions);
+}
