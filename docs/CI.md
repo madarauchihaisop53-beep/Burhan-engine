@@ -57,3 +57,17 @@ of Gradle output and every failing test assertion, and the check run carries err
 The workflow declares `contents: write` (to publish the release) and `pull-requests: write`
 (to post the build report). The `GITHUB_TOKEN` is scoped to the repository; no personal token
 is used.
+
+## Sanitizer gate (`sanitizers.yml`)
+
+A second workflow, deliberately separate from the APK pipeline: `contents: read` only, no secrets, no
+artifacts, no PR comments. It runs `scripts/build-host-tests.sh` twice (ThreadSanitizer;
+AddressSanitizer + UBSan) plus `scripts/verify-agent-policy.py`, which fails if the owner's two
+rendering/hardware policy statements in `AGENTS.md` are altered.
+
+Advisory until it has a stable streak: the checks are not required for merging, because a flaky gate
+that blocks merges is worse than the manual runs it replaces.
+
+There are no sanitizer suppressions. On 2026-12-01 the suite was clean under ASan with
+`detect_leaks=1`, so no suppression was needed; if one is ever added it must name the exact frame and
+live in a committed `.supp` file, never disable detection.

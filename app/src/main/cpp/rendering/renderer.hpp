@@ -22,6 +22,7 @@
 #include "rendering/camera.hpp"
 #include "rendering/gizmo.hpp"
 #include "rendering/gl_api.hpp"
+#include "rhi/cmd_list.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
 #include "rendering/shader.hpp"
@@ -139,6 +140,9 @@ private:
     void configureMaterialUniforms(const PbrMaterial& material);
 
     const GlApi* gl_ = nullptr;
+    // Non-null after initialize(); the shadow pass states its pipeline through this instead of
+    // calling gl:: by hand. Resource creation still lives in the passes until P0.2c.
+    std::unique_ptr<rhi::CmdList> cmdList_;
     bool ready_ = false;
 
     Shader pbrShader_;

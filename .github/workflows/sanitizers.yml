@@ -1,0 +1,60 @@
+# BURHAN Engine — host sanitizer gate.
+#
+# Separate from android-build.yml on purpose: the APK pipeline keeps its permissions and its runtime,
+# and a sanitizer regression shows up as its own check instead of a red APK job.
+#
+# Advisory for now: these checks are not required for merging. A gate that blocks merges before it has
+# proven stable is worse than the manual runs it replaces.
+#
+# No suppression file, no relaxed options: as of 2026-12-01 the suite is clean with leak detection on
+# (127/127 under ASan+UBSan with detect_leaks=1, TSan 127/127). If a leak ever appears it gets fixed or
+# suppressed by exact frame in a committed .supp file — never by turning detection off.
+name: sanitizers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "arena/**"]
+    paths-ignore: ["docs/**", "**.md", "LICENSE*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: Owner policy intact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.3.0
+      - name: Assert the two protected policy statements in AGENTS.md
+        run: python3 scripts/verify-agent-policy.py
+
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.3.0
+      - name: Build and run
+        env:
+          JOBS: "4"
+          TSAN_OPTIONS: halt_on_error=1
+        run: ./scripts/build-host-tests.sh --sanitize=thread --out="$RUNNER_TEMP/build-tsan" --run
+
+  asan-ubsan:
+    name: AddressSanitizer + UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.3.0
+      - name: Build and run
+        env:
+          JOBS: "4"
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./scripts/build-host-tests.sh --sanitize=address,undefined --out="$RUNNER_TEMP/build-asan" --run

@@ -1,5 +1,7 @@
 #include "rendering/renderer.hpp"
 
+#include "rhi/gl_cmd_list.hpp"
+
 #include "core/jobs.hpp"
 #include "core/profile.hpp"
 
@@ -66,6 +68,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         return false;
     }
     gl_ = &gl;
+    cmdList_ = rhi::makeGlCmdList(*gl_);
     shaderProvider_ = provider;
     deviceInfo_ = queryGlDeviceInfo(gl);
     BURHAN_INFO(kTag, "GL " << deviceInfo_.version << " / " << deviceInfo_.renderer << " (max texture "
@@ -187,6 +190,7 @@ void Renderer::shutdown() {
     shadowMap_.destroy(gl);
     drawList_.clear();
     ready_ = false;
+    cmdList_.reset();
     gl_ = nullptr;
 }
 
@@ -268,16 +272,19 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
     (void)sun;
     const GlApi& gl = *gl_;
     shadowMap_.beginPass(gl);
-    gl.Clear(gl::kDepthBufferBit);
-    gl.Enable(gl::kDepthTest);
-    gl.DepthMask(1);
-    gl.DepthFunc(gl::kLess);
-    gl.Disable(gl::kBlend);
-    // Render back faces into the depth map to reduce peter-panning on thin geometry.
-    gl.Enable(gl::kCullFace);
-    gl.CullFace(gl::kFront);
-    gl.Enable(gl::kPolygonOffsetFill);
-    gl.PolygonOffset(1.5f, 3.0f);
+    cmdList_->clear(rhi::kClearDepth);
+    rhi::PipelineState shadowState;
+    shadowState.depthTest = true;
+    shadowState.depthWrite = true;
+    shadowState.depthCompare = rhi::CompareOp::Less;
+    shadowState.blend = false;
+    // Render front faces' backs into the depth map: culling front faces reduces peter-panning on
+    // thin geometry.
+    shadowState.cull = rhi::CullMode::Front;
+    shadowState.polygonOffset = true;
+    shadowState.polygonOffsetFactor = 1.5f;
+    shadowState.polygonOffsetUnits = 3.0f;
+    cmdList_->setPipeline(shadowState);
 
     shadowShader_.bind(gl);
     shadowShader_.setMat4(gl, "uLightViewProj", lightMatrix);
@@ -307,10 +314,9 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
         stats->shadowCulled = culledCasters;
     }
 
-    gl.Disable(gl::kPolygonOffsetFill);
-    gl.CullFace(gl::kBack);
+    cmdList_->endPass();
     shadowMap_.endPass(gl);
-    gl.Viewport(0, 0, viewportWidth_, viewportHeight_);
+    cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
 }
 
 void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,

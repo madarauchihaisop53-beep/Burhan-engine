@@ -51,6 +51,11 @@ constexpr Enum kCw = 0x0900;
 constexpr Enum kLess = 0x0201;
 constexpr Enum kLequal = 0x0203;
 constexpr Enum kEqual = 0x0202;
+constexpr Enum kNever = 0x0200;
+constexpr Enum kGreater = 0x0204;
+constexpr Enum kNotequal = 0x0205;
+constexpr Enum kGequal = 0x0206;
+constexpr Enum kAlways = 0x0207;
 
 // --- primitives ---------------------------------------------------------------
 constexpr Enum kPoints = 0x0000;
@@ -170,6 +175,11 @@ BURHAN_GL_CHECK(kCw, GL_CW);
 BURHAN_GL_CHECK(kLess, GL_LESS);
 BURHAN_GL_CHECK(kLequal, GL_LEQUAL);
 BURHAN_GL_CHECK(kEqual, GL_EQUAL);
+BURHAN_GL_CHECK(kNever, GL_NEVER);
+BURHAN_GL_CHECK(kGreater, GL_GREATER);
+BURHAN_GL_CHECK(kNotequal, GL_NOTEQUAL);
+BURHAN_GL_CHECK(kGequal, GL_GEQUAL);
+BURHAN_GL_CHECK(kAlways, GL_ALWAYS);
 BURHAN_GL_CHECK(kPoints, GL_POINTS);
 BURHAN_GL_CHECK(kLines, GL_LINES);
 BURHAN_GL_CHECK(kLineStrip, GL_LINE_STRIP);

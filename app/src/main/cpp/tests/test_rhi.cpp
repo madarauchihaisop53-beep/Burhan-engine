@@ -6,6 +6,9 @@
 
 #include "mock_gl.hpp"
 #include "rhi/gl_device.hpp"
+#include "rhi/gl_cmd_list.hpp"
+#include "rhi/null_cmd_list.hpp"
+#include "tests/mock_gl.hpp"
 #include "rhi/null_device.hpp"
 #include "rhi/rhi.hpp"
 #include "test_framework.hpp"
@@ -247,4 +250,95 @@ TEST(rhi_gl_backend_releases_resources_on_shutdown) {
         EXPECT_EQ(2, device.stats().textures);
     }  // destructor must delete both GL names, not leak them
     EXPECT_EQ(2, burhan_test::MockGl::instance().textureDeletions);
+}
+
+// The command list exists so passes stop calling gl:: by hand. That is only a refactor if the calls it
+// produces are the calls that were made before, so the expected sequence is written out rather than
+// compared against whatever the implementation happens to emit now.
+TEST(cmd_list_gl_emits_the_pipeline_state_in_the_documented_order) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+
+    auto commands = rhi::makeGlCmdList(gl);
+    rhi::PipelineState state;
+    state.depthTest = true;
+    state.depthWrite = true;
+    state.depthCompare = rhi::CompareOp::Less;
+    state.blend = false;
+    state.cull = rhi::CullMode::Front;
+    state.polygonOffset = true;
+    state.polygonOffsetFactor = 1.5f;
+    state.polygonOffsetUnits = 3.0f;
+
+    commands->clear(rhi::kClearDepth);
+    commands->setPipeline(state);
+    commands->endPass();
+    commands->setViewport(0, 0, 320, 240);
+
+    const std::vector<std::string> expected = {
+        "clear:" + std::to_string(gl::kDepthBufferBit),
+        "enable:" + std::to_string(gl::kDepthTest),
+        "depthmask:1",
+        "depthfunc:" + std::to_string(gl::kLess),
+        "disable:" + std::to_string(gl::kBlend),
+        "enable:" + std::to_string(gl::kCullFace),
+        "cull:" + std::to_string(gl::kFront),
+        "enable:" + std::to_string(gl::kPolygonOffsetFill),
+        "polygonoffset:1.500000:3.000000",
+        "disable:" + std::to_string(gl::kPolygonOffsetFill),
+        "cull:" + std::to_string(gl::kBack),
+    };
+    const std::vector<std::string>& actual = burhan_test::MockGl::instance().events;
+    EXPECT_EQ(expected.size(), actual.size());
+    const size_t count = std::min(expected.size(), actual.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (expected[i] != actual[i]) {
+            EXPECT_STREQ(std::string("event ") + std::to_string(i) + ": " + expected[i],
+                         std::string(actual[i]));
+            break;
+        }
+    }
+    EXPECT_TRUE(burhan_test::MockGl::instance().viewportWidth == 320);
+}
+
+TEST(cmd_list_null_records_state_without_a_context) {
+    rhi::NullCmdList null;
+    EXPECT_TRUE(null.stats().pipelineChanges == 0);
+    rhi::PipelineState state;
+    state.cull = rhi::CullMode::None;
+    state.blend = true;
+    null.clear(rhi::kClearColor | rhi::kClearDepth);
+    null.setPipeline(state);
+    null.endPass();
+    null.setViewport(0, 0, 16, 16);
+    EXPECT_TRUE(null.stats().clears == 1);
+    EXPECT_TRUE(null.stats().lastClearFlags == (rhi::kClearColor | rhi::kClearDepth));
+    EXPECT_TRUE(null.stats().pipelineChanges == 1);
+    EXPECT_TRUE(null.stats().endPasses == 1);
+    EXPECT_TRUE(null.stats().viewports == 1);
+    EXPECT_TRUE(null.stats().hasPipeline);
+    EXPECT_TRUE(null.stats().lastPipeline == state);
+    EXPECT_TRUE(null.stats().lastPipeline.cull == rhi::CullMode::None);
+    null.reset();
+    EXPECT_TRUE(null.stats().pipelineChanges == 0);
+    EXPECT_TRUE(null.stats().lastPipeline == rhi::PipelineState{});
+}
+
+TEST(cmd_list_pipeline_state_comparison_covers_every_field) {
+    rhi::PipelineState a;
+    rhi::PipelineState b;
+    EXPECT_TRUE(a == b);
+    b.depthWrite = false;
+    EXPECT_TRUE(a != b);
+    b = a;
+    b.depthCompare = rhi::CompareOp::Lequal;
+    EXPECT_TRUE(a != b);
+    b = a;
+    b.polygonOffsetUnits = 0.5f;
+    EXPECT_TRUE(a != b);
+    b = a;
+    b.cull = rhi::CullMode::Front;
+    EXPECT_TRUE(a != b);
 }

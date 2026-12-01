@@ -37,6 +37,8 @@ set(BURHAN_CORE_SOURCES
     rhi/rhi.cpp
     rhi/gl_device.cpp
     rhi/null_device.cpp
+    rhi/cmd_list.cpp
+    rhi/gl_cmd_list.cpp
     rendering/gl_api.cpp
     rendering/shader.cpp
     rendering/mesh.cpp
