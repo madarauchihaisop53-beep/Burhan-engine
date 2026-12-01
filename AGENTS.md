@@ -31,7 +31,7 @@ Most useful entry points by task: rendering and lighting → `forge-basic-lighti
 - **arm64-v8a**, Android 8.0+ (minSdk 26), reference device Samsung Galaxy A17 5G / Mali-G68.
 - All GL access goes through the engine's own `GlApi` table — never add direct `<GLES3/gl3.h>` calls.
 - Every native change must keep `./scripts/verify-native.sh` green and must not regress the
-  74-case native suite.
+  123-case native suite.
 
 ## Build and verify
 

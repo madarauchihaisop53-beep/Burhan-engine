@@ -30,7 +30,7 @@ documented command surface (`docs/EDITOR_COMMANDS.md`). Benefits that decided th
 - **One code path.** A button and an AI tool call end up in the same native function, so they
   cannot diverge in behaviour, permission checks or undo semantics.
 - **Testability.** The bridge is plain C++; `tests/test_native_bridge.cpp` drives the exact
-  entry points JNI exposes, with a mock GL table. 114 host tests run without a device.
+  entry points JNI exposes, with a mock GL table. 123 host tests run without a device.
 - **Thread discipline.** GL state is thread-affine. Kotlin pushes commands onto the
   GLSurfaceView thread and receives replies on the main thread, so no engine call can race
   the renderer.

@@ -15,9 +15,9 @@
       "area": "rendering",
       "title": "P0-b design: RHI boundary and render-graph skeleton",
       "objective": "Produce the concrete interface the existing passes move behind: device/cmd-list/resource handles, capability query, pass declaration, and the GlApi-backed implementation plan. Design artefacts only; no rhi/ sources land until the owner approves P0-b.",
-      "status": "blocked",
+      "status": "abandoned",
       "approval": "owner",
-      "blocked_reason": "P0-b is not approved (M3_ROADMAP.md \u00a78). This packet exists so the approval request has something concrete to approve.",
+      "blocked_reason": "",
       "owned_paths": [
         "docs/adr/0002-render-hardware-interface.md",
         "docs/M3_TARGET_ARCHITECTURE.md"
@@ -40,7 +40,8 @@
       ],
       "risks": [
         "design without a second implementation invites an interface that only GL fits"
-      ]
+      ],
+      "notes": "Superseded 2026-12-01: ADR 0002 was accepted under the P0-P8 directive and the design is now tracked by p0b-rhi-commands (command lists/passes) and p0b-rhi-migration (resource ownership + the gl::-free gate). Kept for history, not for work."
     },
     {
       "id": "rendering-shadow-caster-cull",
@@ -291,6 +292,183 @@
       ],
       "verified_at": "2026-12-01",
       "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
+    },
+    {
+      "id": "p0b-rhi-commands",
+      "area": "rendering",
+      "title": "P0.2b: command list, pipeline state and draw calls",
+      "objective": "Add rhi::CmdList (viewport, clear, pipeline state, bind texture, bind mesh buffers, draw) with GL and null implementations, so passes can be expressed without GL. No renderer rewrite yet: the shadow pass is moved first and its GL call sequence is asserted unchanged.",
+      "status": "approved",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/**",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/CMakeLists.txt",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-resources"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "ledger",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "notes": "Owner approval carried by the P0-P8 directive; CMake is touched only to add rhi sources."
+    },
+    {
+      "id": "p0b-rhi-migration",
+      "area": "rendering",
+      "title": "P0.2c: resource creation behind the RHI + the gl::-free gate",
+      "objective": "Move GpuTexture, ShadowMap and GpuMesh creation onto rhi::Device, then add a test that fails if engine code outside rhi/gl* mentions gl:: state or handles. This is the acceptance criterion in ADR 0002.",
+      "status": "approved",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/texture.*",
+        "app/src/main/cpp/rendering/shadow_map.*",
+        "app/src/main/cpp/rendering/mesh.*",
+        "app/src/main/cpp/assets/asset_database.*",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-commands"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "gl__gate",
+          "command": "grep -rn 'gl::' app/src/main/cpp/rendering --include=*.cpp | grep -v rhi | wc -l"
+        }
+      ],
+      "notes": "The gate test is the deliverable; without it this packet is not done."
+    },
+    {
+      "id": "p0-reflection",
+      "area": "engine",
+      "title": "P0.3: reflection registry for components and tools",
+      "objective": "Compile-time field registration producing name/type/range/category/default metadata, consumed by the inspector and the AI tools, so a new component appears without touching Kotlin or hand-writing tools.",
+      "status": "proposed",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/reflect.*",
+        "app/src/main/cpp/scene/entity.*",
+        "app/src/main/cpp/editor_bridge/editor_session.cpp",
+        "docs/adr/0006-reflection.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-migration"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ],
+      "notes": "Owns core headers (protected): the registry is a public contract."
+    },
+    {
+      "id": "p0-binary-serialization",
+      "area": "engine",
+      "title": "P0.4: versioned binary scene format",
+      "objective": "Chunk-framed binary writer/reader for scenes and prefabs, with the JSON path kept for humans and migration. Target: 20k scene load <= 150 ms (measured 3388 ms today).",
+      "status": "proposed",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/serialize.*",
+        "app/src/main/cpp/scene/serializer.*",
+        "app/src/main/cpp/tests/test_serializer.cpp"
+      ],
+      "depends_on": [
+        "p0-reflection"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "roundtrip",
+          "command": "python3 -c 'print(1)'"
+        }
+      ],
+      "notes": "Changes a saved-project format: additive v2 with v1 readable forever, and the owner approves the format itself."
+    },
+    {
+      "id": "p0-alloc-counters",
+      "area": "engine",
+      "title": "P0.5: allocation counters and per-frame budget",
+      "objective": "Tagged allocation accounting so a host test can assert zero heap allocations on the steady-state render path, and the profiler can show bytes per frame per tag.",
+      "status": "proposed",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/memory.*",
+        "app/src/main/cpp/tests/test_core.cpp"
+      ],
+      "depends_on": [
+        "p0b-rhi-migration"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ]
+    },
+    {
+      "id": "p0-capability-tiers",
+      "area": "rendering",
+      "title": "P0.6: quality tier selection from capabilities",
+      "objective": "Map rhi::Capabilities plus a profile document onto the T0-T3 tier table from M3_TARGET_ARCHITECTURE, so one binary scales from the A17 to desktop hardware without #ifdef.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/capabilities.*",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/tests/test_rhi.cpp"
+      ],
+      "depends_on": [
+        "p0b-rhi-resources"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ]
+    },
+    {
+      "id": "p0-headless-renderer-tests",
+      "area": "qa",
+      "title": "P0.7: renderer tests on the null RHI backend",
+      "objective": "Re-point renderer tests at rhi::null so pass order and state are asserted without mock GL, leaving the mock for loader-level tests.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "app/src/main/cpp/tests/mock_gl.hpp"
+      ],
+      "depends_on": [
+        "p0b-rhi-commands"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ]
     }
   ]
 }

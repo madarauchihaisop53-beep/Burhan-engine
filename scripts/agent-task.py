@@ -202,7 +202,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
     data = load()
     tasks = data.get("tasks", [])
     status = {task["id"]: task.get("status") for task in tasks}
-    live = [task for task in tasks if task.get("status") in LIVE]
+    # "In flight" means started. An approved-but-unstarted packet is a candidate, not a holder of
+    # the lease: treating it as in flight made the planner report each packet colliding with itself.
+    live = [task for task in tasks if task.get("status") == "in_progress"]
+    queued = [task for task in tasks if task.get("status") == "approved"]
 
     print("in flight:")
     if not live:
@@ -210,21 +213,21 @@ def cmd_plan(args: argparse.Namespace) -> int:
     for task in live:
         print(f"  {task['id']:<32} {task.get('status'):<12} {task.get('area')}")
 
-    print("\nready:")
+    print("\nready (approved, dependencies done; overlapping ones serialise):")
     ready = []
-    for task in tasks:
-        if task.get("status") != "approved":
-            continue
+    claimed = list(live)
+    for task in queued:
         unmet = [dep for dep in task.get("depends_on", []) if status.get(dep) != "done"]
         if unmet:
             continue
-        blockers = [(other, overlap(task, other)) for other in live]
+        blockers = [(other, overlap(task, other)) for other in claimed]
         blockers = [(other, shared) for other, shared in blockers if shared]
         if blockers:
             for other, shared in blockers:
                 print(f"  {task['id']}: serialised behind {other['id']} (shared: {', '.join(shared[:3])})")
             continue
         ready.append(task["id"])
+        claimed.append(task)
         print(f"  {task['id']}  ({task.get('area')})")
     if not ready:
         print("  (nothing approved and unblocked)")

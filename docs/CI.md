@@ -23,7 +23,7 @@ packaged native libraries, so a build can be audited without downloading anythin
 | Checkout, JDK 17 | Ubuntu 24.04 image, Temurin 17 |
 | Install pinned Android SDK packages | `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.0.12077973`, `cmake;3.22.1` — installed explicitly with `sdkmanager --sdk_root`, with a fallback download of the official command-line tools |
 | Set up Gradle | `gradle/actions/setup-gradle` pinned to Gradle 8.11.1 |
-| Native tests | CMake + Ninja host build of the engine, then the 74-case test binary (also type-checks the Android translation units) |
+| Native tests | CMake + Ninja host build of the engine, then the test binary (123 cases today) (also type-checks the Android translation units) |
 | Build APK | `gradle assembleDebug testDebugUnitTest --continue` |
 | Verify APK contents | asserts the file exists, prints badging, native libraries and packaged shaders |
 | Upload APK / publish release | artifact + rolling `debug-latest` release |

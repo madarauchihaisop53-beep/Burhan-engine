@@ -209,3 +209,27 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
 | 2026-12-01 | P1.5 shadow caster culling | 123/123 host (121 + 2 new); measured 12% casters skipped at 1k items, 23% at 4k (host, mock GL); device-unverified — no phone in this session |
 | 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |
+
+## 17. Documentation contradictions — reconciled 2026-12-01
+
+Rule 11 (docs must match code) applied to the whole tree. Fixed here, because the evidence was
+unambiguous:
+
+| Document | Contradiction | Resolution |
+| --- | --- | --- |
+| `README.md` | "114 host tests" ×2 | 123 (the suite grew by the RHI and shadow-culling cases) |
+| `docs/ARCHITECTURE.md` | "114 host tests" | 123 |
+| `docs/CI.md` | "the 74-case test binary" | "the test binary (123 cases today)" |
+| `AGENTS.md` | "must not regress the 74-case native suite" | 123 — a factual count, not a policy change |
+
+**Deliberately not changed — they are policy, not fact, and they contradict approved direction:**
+
+| Document | Line | Why it needs the owner |
+| --- | --- | --- |
+| `AGENTS.md` | "OpenGL ES 3.0 is the target (no Vulkan requirement)" | the approved M3 plan has a Vulkan backend at P6 and the RHI exists to make that a backend, not a rewrite. Changing the stated constraint changes what every future agent may do. |
+| `AGENTS.md` | "reference device Samsung Galaxy A17 5G / Mali-G68" | the owner explicitly ruled out designing around that phone; the tier system exists so it is a floor, not a ceiling. |
+| `docs/M2_*.md`, `docs/ROADMAP.md` | older counts and the pre-M3 ordering | historical records, already banner-marked as such; rewriting history would be worse than keeping it. |
+
+Action needed: one yes to rewrite those two `AGENTS.md` lines (they are in
+`docs/agents/protected-paths.txt`). Until then they stand, and every packet in the ledger defers to
+`M3_ROADMAP.md` §8 where they conflict.
