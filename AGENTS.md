@@ -27,8 +27,16 @@ Most useful entry points by task: rendering and lighting → `forge-basic-lighti
 
 ## Project constraints that override any skill advice
 
-- **OpenGL ES 3.0 is the target** (no Vulkan requirement, no ES 3.1/3.2-only features).
-- **arm64-v8a**, Android 8.0+ (minSdk 26), reference device Samsung Galaxy A17 5G / Mali-G68.
+- **Rendering architecture (owner policy, 2026-12-01).** The engine must use a scalable,
+  backend-independent rendering architecture. OpenGL ES 3.0 is the current Android backend, not the
+  engine's graphics ceiling. The architecture must accommodate future Vulkan and other rendering
+  backends without requiring them to be implemented immediately.
+- **Reference hardware (owner policy, 2026-12-01).** Samsung Galaxy A17 5G / Mali-G68 is the minimum
+  development and compatibility reference, not the engine's performance or graphics ceiling. The
+  engine must scale to more capable hardware.
+- **arm64-v8a**, Android 8.0+ (minSdk 26).
+- These two policy statements are asserted verbatim by `scripts/verify-agent-policy.py`; changing
+  them requires the owner's explicit decision, and `docs/agents/protected-paths.txt` lists this file.
 - All GL access goes through the engine's own `GlApi` table — never add direct `<GLES3/gl3.h>` calls.
 - Every native change must keep `./scripts/verify-native.sh` green and must not regress the
   123-case native suite.

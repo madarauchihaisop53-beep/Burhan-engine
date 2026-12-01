@@ -56,24 +56,36 @@ namespace mock {
 inline MockGl& m() { return MockGl::instance(); }
 
 inline void Enable(burhan::gl::Enum cap) {
+    m().events.push_back("enable:" + std::to_string(cap));
     (void)cap;
 }
 inline void Disable(burhan::gl::Enum cap) {
-    (void)cap;
+    m().events.push_back("disable:" + std::to_string(cap));
 }
 inline void ClearColor(float, float, float, float) {}
-inline void Clear(burhan::gl::Bitfield bits) { m().lastClearBits = static_cast<int>(bits); }
+inline void Clear(burhan::gl::Bitfield bits) {
+    m().lastClearBits = static_cast<int>(bits);
+    m().events.push_back("clear:" + std::to_string(bits));
+}
 inline void Viewport(int, int, int width, int height) {
     m().viewportWidth = width;
     m().viewportHeight = height;
 }
 inline void Scissor(int, int, int, int) {}
-inline void DepthFunc(burhan::gl::Enum) {}
-inline void DepthMask(burhan::gl::Boolean) {}
+inline void DepthFunc(burhan::gl::Enum func) {
+    m().events.push_back("depthfunc:" + std::to_string(func));
+}
+inline void DepthMask(burhan::gl::Boolean flag) {
+    m().events.push_back(std::string("depthmask:") + (flag != 0 ? "1" : "0"));
+}
 inline void BlendFunc(burhan::gl::Enum, burhan::gl::Enum) {}
-inline void CullFace(burhan::gl::Enum) {}
+inline void CullFace(burhan::gl::Enum mode) {
+    m().events.push_back("cull:" + std::to_string(mode));
+}
 inline void FrontFace(burhan::gl::Enum) {}
-inline void PolygonOffset(float, float) {}
+inline void PolygonOffset(float factor, float units) {
+    m().events.push_back("polygonoffset:" + std::to_string(factor) + ":" + std::to_string(units));
+}
 inline void PixelStorei(burhan::gl::Enum, int) {}
 inline burhan::gl::Enum GetError() { return burhan::gl::kNoError; }
 inline void Finish() { ++m().finishCalls; }

@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "core/jobs.hpp"
 #include "mock_gl.hpp"
 #include "platform/file_system.hpp"
@@ -397,4 +399,98 @@ TEST(renderer_shadow_culling_can_be_disabled) {
     const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
     EXPECT_EQ(6, stats.shadowDrawCalls);
     EXPECT_EQ(0, stats.shadowCulled);
+}
+
+// Captured 2026-12-01 from the pre-migration implementation by rendering this exact frame and
+// recording every state call the mock GL receives. It is the baseline for P0.2b: moving the shadow
+// pass onto `rhi::CmdList` must reproduce this sequence exactly, or the migration changed rendering
+// behaviour. Deliberate changes update this list in their own commit, which is the point.
+TEST(renderer_gl_call_sequence_is_stable) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    ShaderSourceProvider provider;
+    provider.load = [](const std::string& name, std::string* out) {
+        DiskFileSystem fs(BURHAN_SHADER_DIR);
+        return fs.readText(name, out);
+    };
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(gl, provider, &error));
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 4.0f, 25.0f, 15.0f);
+    camera.focusOn(glm::vec3(0.0f), 2.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    sun.castShadow = true;
+
+    renderer.beginFrame();
+    for (int i = 0; i < 3; ++i) {
+        DrawItem item;
+        item.entity = static_cast<EntityId>(i + 1);
+        item.mesh = &renderer.cubeMesh();
+        item.material = &material;
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(i) * 2.0f - 2.0f, 0.0f, 0.0f));
+        item.castShadow = i != 1;
+        renderer.submit(item);
+    }
+    renderer.render(camera, sun, {}, nullptr);
+
+    const std::vector<std::string> expected = {
+        "disable:3089",
+        "clear:16640",
+        "enable:2884",
+        "disable:2929",
+        "depthmask:0",
+        "disable:2884",
+        "draw-triangles",
+        "depthmask:1",
+        "enable:2929",
+        "clear:256",
+        "enable:2929",
+        "depthmask:1",
+        "depthfunc:513",
+        "disable:3042",
+        "enable:2884",
+        "cull:1028",
+        "enable:32823",
+        "polygonoffset:1.500000:3.000000",
+        "draw-triangles",
+        "draw-triangles",
+        "disable:32823",
+        "cull:1029",
+        "enable:2929",
+        "depthfunc:515",
+        "depthmask:1",
+        "enable:2884",
+        "cull:1029",
+        "disable:3042",
+        "draw-triangles",
+        "draw-triangles",
+        "draw-triangles",
+        "enable:2929",
+        "depthmask:1",
+        "disable:2884",
+        "enable:3042",
+        "draw-lines",
+        "draw-lines",
+        "draw-lines",
+        "draw-lines",
+        "disable:3042",
+    };
+    const std::vector<std::string>& actual = burhan_test::MockGl::instance().events;
+    EXPECT_EQ(expected.size(), actual.size());
+    const size_t count = std::min(expected.size(), actual.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (expected[i] != actual[i]) {
+            EXPECT_STREQ(std::string("event ") + std::to_string(i) + ": " + expected[i],
+                         std::string(actual[i]));
+            break;
+        }
+    }
+    renderer.shutdown();
 }

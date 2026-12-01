@@ -298,7 +298,7 @@
       "area": "rendering",
       "title": "P0.2b: command list, pipeline state and draw calls",
       "objective": "Add rhi::CmdList (viewport, clear, pipeline state, bind texture, bind mesh buffers, draw) with GL and null implementations, so passes can be expressed without GL. No renderer rewrite yet: the shadow pass is moved first and its GL call sequence is asserted unchanged.",
-      "status": "approved",
+      "status": "in_progress",
       "approval": "owner",
       "owned_paths": [
         "app/src/main/cpp/rhi/**",
@@ -321,7 +321,7 @@
           "command": "python3 scripts/agent-task.py validate"
         }
       ],
-      "notes": "Owner approval carried by the P0-P8 directive; CMake is touched only to add rhi sources."
+      "notes": "Baseline captured 2026-12-01: tests/test_renderer.cpp::renderer_gl_call_sequence_is_stable pins the 40 state calls of a deterministic frame, recorded from the pre-migration code. Remaining work: rhi/cmd_list.hpp + GL/null implementations, shadow pass state moved onto it, sequence test must stay identical."
     },
     {
       "id": "p0b-rhi-migration",

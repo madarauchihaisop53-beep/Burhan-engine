@@ -36,7 +36,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ## 3. Measured baseline (what the rest of the plan starts from)
 
-- 123 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
+- 124 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
   (arm64 build + APK). See §16 for the per-slice evidence.
 - APK 13,517,233 B, arm64-v8a, sha256 `c25f184f…fd14a`; debug only, unsigned.
 - Engine 12,706 lines C++ (35 TUs) + 14 test TUs; Kotlin 4,151 lines / 29 files.
@@ -50,7 +50,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 114/114; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
-| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ◐ P0.2a landed | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Gap:** command lists/pass scopes/pipelines (P0.2b), renderer migration + the `gl::`-free gate (P0.2c) | no `gl::` outside `rhi/gl` (test-enforced) — not yet true; renderer tests re-pointed at `rhi/null` — not yet | P0.1 |
+| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ◐ P0.2a landed, P0.2b baseline pinned | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Gap:** command lists/pass scopes/pipelines (P0.2b), renderer migration + the `gl::`-free gate (P0.2c) | no `gl::` outside `rhi/gl` (test-enforced) — not yet true; renderer tests re-pointed at `rhi/null` — not yet | P0.1 |
 | P0.3 | Reflection registry (type/field metadata for inspector + tools) | ✲ | no `core/reflect` | a component's fields reach the inspector with zero Kotlin changes; registration is compile-time | P0.2 |
 | P0.4 | Binary serialization (versioned, chunk-framed) | ✲ | JSON only; 20k load 3388 ms | 20k scene load ≤ 150 ms; v1 JSON still readable; round-trip byte-identical content | P0.3 |
 | P0.5 | Allocation counters / tagged budgets | ✲ | arena exists, no counters | 0 allocations per frame for a static 5k scene at steady state (counter-driven test) | P0.2 |
@@ -207,6 +207,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
+| 2026-12-01 | P0.2b baseline (shadow GL sequence) | 124/124 host; `renderer_gl_call_sequence_is_stable` pins 40 recorded events of a deterministic frame |
 | 2026-12-01 | P1.5 shadow caster culling | 123/123 host (121 + 2 new); measured 12% casters skipped at 1k items, 23% at 4k (host, mock GL); device-unverified — no phone in this session |
 | 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |
 
