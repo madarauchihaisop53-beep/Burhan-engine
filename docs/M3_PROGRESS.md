@@ -185,7 +185,8 @@ the pinned inventory. **Stated exception:** shader program objects in `shader.cp
 RHI until the P1.1 pipeline work; they are pinned by file and count.
 
 Evidence: 130/130 host after a clean rebuild; ThreadSanitizer 130/130 with 0 warnings; ASan+UBSan
-130/130 with 0 reports and `detect_leaks=1`; `check-gl-isolation.py` passes.
+130/130 with 0 reports and `detect_leaks=1`; `check-gl-isolation.py` passes; CI `46671213248`
+(arm64 + APK) and `46671213392` (sanitizers, gate included) both success on `0050a79`.
 
 Two real bugs were found and fixed on the way: the null backend accepted a colour texture as a depth
 attachment (now rejected identically to the GL backend), and two tests handed the asset database a

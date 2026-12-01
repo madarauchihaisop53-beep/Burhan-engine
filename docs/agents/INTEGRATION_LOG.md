@@ -50,3 +50,5 @@ Rules for entries:
   gave the asset database a device that did not outlive the engine.
 - Verification: 130/130 host, TSan 130/130 (0 warnings), ASan+UBSan 130/130 with `detect_leaks=1`,
   40-event parity test unchanged, gate green.
+- CI on `0050a79`: `46671213248` (android-build, arm64 + APK) and `46671213392` (sanitizers, including the
+  new isolation gate) — both success.
