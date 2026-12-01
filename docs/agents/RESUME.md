@@ -35,8 +35,12 @@ P0 remaining, in order, each one finished and verified before the next starts:
 ## Next action, exactly
 
 ```
-python3 scripts/agent-task.py start p0b-rhi-commands
+python3 scripts/agent-task.py start p0b-rhi-migration
 ```
+
+P0.2c: move `GpuTexture` / `ShadowMap` / `GpuMesh` creation onto `rhi::Device`, then add the test that
+fails if `gl::` appears outside `rhi/gl*` — the gate is the deliverable, the migration is what makes it
+pass. Resource handles must be freed through the device (no raw `glDelete*` left in `rendering/`).
 
 Then, in this order: write `rhi/cmd_list.hpp` + `rhi/gl_cmd_list.*` + `rhi/null_cmd_list.*`, move
 `drawShadowPass` onto the command list **without changing its GL call sequence**, and add a test that
@@ -49,8 +53,12 @@ Finish with: clean rebuild, full suite, TSan, ASan, ledger `check`/`done`, check
   relinking stale objects produced a segfault that looked like a logic bug. `build_all.sh` starts with
   `rm -rf`; never link incrementally across a header change.
 - **`/tmp` does not survive between sessions.** Build/bench/sanitizer scripts are throwaway.
-- **`git` drifts** in this sandbox (HEAD was back at `fb1f0df` twice). Always
-  `git fetch origin && git reset --hard origin/arena/79a9944e-burhan-engine` before committing.
+- **`git` drifts** in this sandbox (HEAD was back at `fb1f0df` a third time on 2026-12-01). Always
+  `git fetch origin && git reset --hard origin/arena/79a9944e-burhan-engine` **before working**, not
+  before committing. A commit made after drift has `fb1f0df` as parent and contains the whole tree;
+  rebasing it conflicts. Recovery that works: `git rebase --abort`, then
+  `git reset --soft origin/arena/79a9944e-burhan-engine` and commit — the working tree is still the
+  real current state, so the resulting diff is exactly the work done since the last push.
 - **Fitting beats culling.** Caster culling only became effective once the light box followed the
   visible set; if cascades (P1.4) land, revisit both together.
 - Mock GL counts texture/buffer/draw calls (`tests/mock_gl.hpp`) — assert on counters, not on hope.

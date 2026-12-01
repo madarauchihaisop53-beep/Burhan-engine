@@ -207,7 +207,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
-| 2026-12-01 | P0.2b command list | 127/127 host; shadow pass state moved onto `rhi::CmdList`, the 40-event frame sequence unchanged; TSan + ASan/UBSan clean (leak detection on) |
+| 2026-12-01 | P0.2b command list | 127/127 host; shadow pass state moved onto `rhi::CmdList`, the 40-event frame sequence unchanged; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46658731143` (APK, arm64) and `46658731223` (sanitizers, first run) both success on `a2ed03a` |
 | 2026-12-01 | P0.2b baseline (shadow GL sequence) | 124/127 host; `renderer_gl_call_sequence_is_stable` pins 40 recorded events of a deterministic frame |
 | 2026-12-01 | P1.5 shadow caster culling | 123/123 host (121 + 2 new); measured 12% casters skipped at 1k items, 23% at 4k (host, mock GL); device-unverified — no phone in this session |
 | 2026-12-01 | P0.2a RHI resources | 121/121 host after clean rebuild, `-Wall -Wextra -Wpedantic`; TSan clean (0 warnings, 121/121); ASan+UBSan clean (0 reports, 121/121); CI `46624981248` green on `72edaa1` |

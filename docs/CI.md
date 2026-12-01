@@ -65,6 +65,9 @@ artifacts, no PR comments. It runs `scripts/build-host-tests.sh` twice (ThreadSa
 AddressSanitizer + UBSan) plus `scripts/verify-agent-policy.py`, which fails if the owner's two
 rendering/hardware policy statements in `AGENTS.md` are altered.
 
+First run: `46658731223` on `a2ed03a` — success (policy, ThreadSanitizer, AddressSanitizer + UBSan).
+The APK workflow also passed on the same commit (`46658731143`).
+
 Advisory until it has a stable streak: the checks are not required for merging, because a flaky gate
 that blocks merges is worse than the manual runs it replaces.
 

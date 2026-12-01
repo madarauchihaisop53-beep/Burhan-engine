@@ -25,3 +25,16 @@ Rules for entries:
 - `2026-12-01 10:02Z` **meta-coordinator-ledger** (qa) — acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)
 - `2026-12-01 10:22Z` **p0b-rhi-resources** (rendering) — host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status.
 - `2026-12-01 10:46Z` **rendering-shadow-caster-cull** (graphics) — host x86-64: 123/123 cases twice (121 + 2 shadow-culling tests); measured 12% casters skipped at 1k items and 23% at 4k via /tmp/bench_shadow (mock GL, submission only); frustumCulling=false restores prior behaviour (test-pinned). Device-unverified: no phone/GPU in session
+
+## 2026-12-01 — P0.2b: command lists (commit `a2ed03a`)
+
+- `rhi::CmdList` + `PipelineState`, `GlCmdList` (issues the calls), `NullCmdList` (counts them).
+- The shadow pass states its pipeline through the command list; `gl::` state calls left that function.
+- **Parity proof**: the 40-event frame sequence test was captured *before* the migration and passed
+  *unchanged* after it. Two real bugs surfaced during the wiring (wrong namespace for `GlApi`, missing
+  depth-compare constants) — exactly what an unchanged expectation is for.
+- No state deduplication, by design and by comment: it changes the emitted sequence and needs the
+  render graph plus a measurement.
+- Verification: host 127/127 clean rebuild; TSan 127/127 0 warnings; ASan+UBSan 127/127 0 reports with
+  `detect_leaks=1`; CI APK `46658731143`, sanitizers `46658731223`, both success on `a2ed03a`.
+- Ledger: `p0b-rhi-commands` done; `p0b-rhi-migration` now the only ready packet. P1 untouched.
