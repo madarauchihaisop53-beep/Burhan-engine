@@ -1,0 +1,25 @@
+# Integration log
+
+Append-only record of what was integrated into `arena/79a9944e-burhan-engine`, when, and what was
+actually run to verify it. Written by `python3 scripts/agent-task.py done <id> --verified "…"`; the
+entries below the line predate the ledger and were backfilled from the commit history so the record
+starts from the truth rather than from an empty file.
+
+Rules for entries:
+
+- **What was run, on which machine, with what result.** "Tests pass" is not an entry.
+- If something was verified only on the host (no device), say so.
+- If a packet was discarded or redone, say why. Silent rewrites are what this log exists to prevent.
+
+## Backfilled — M3 P0-a (runtime foundation)
+
+- `2026-11-30` **core runtime + integration + docs** (`196ecef`, `ff73192`, `cc5707b`, `c4a408c`,
+  `a40fbc9`) — host x86-64, 2 hardware threads: 114/114 cases after a clean rebuild with
+  `-Wall -Wextra -Wpedantic`; ThreadSanitizer clean (0 warnings); ASan+UBSan clean (0 reports);
+  3 stable runs. CI run `46463716465` succeeded (arm64 build + APK 13,517,233 B). Not verified on a
+  device: no phone, NDK or GPU in this session.
+  Discarded along the way: the first `JobSystem::parallelFor` completion protocol (TSan found a
+  use-after-scope; rewritten, ADR 0005 §"The interesting failure").
+
+## Log
+- `2026-12-01 10:02Z` **meta-coordinator-ledger** (qa) — acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)

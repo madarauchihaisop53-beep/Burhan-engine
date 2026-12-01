@@ -1,0 +1,32 @@
+# Paths that a work packet may propose but not land without the owner's explicit approval.
+#
+# Rationale: these files define contracts other code and other sessions depend on. Changing them
+# silently is how an "agent" turns into an unannounced architecture change. `scripts/agent-task.py
+# check` fails when a diff touches them unless it is invoked with --allow-protected *and* the log
+# entry names the approval.
+#
+# One glob per line, '#' comments, blank lines ignored. Matching is against repository-relative paths.
+
+# Build system: sources, targets, dependency wiring, test registration.
+app/src/main/cpp/CMakeLists.txt
+app/src/main/cpp/tests/CMakeLists.txt
+build.gradle.kts
+settings.gradle.kts
+app/build.gradle.kts
+gradle/wrapper/gradle-wrapper.properties
+
+# Public runtime contracts other subsystems compile against (Arena, JobSystem, Profiler, results).
+app/src/main/cpp/core/*.hpp
+
+# On-disk and wire formats: a silent change here orphans saved projects or breaks the editor.
+app/src/main/cpp/scene/serializer.cpp
+app/src/main/cpp/scene/serializer.hpp
+docs/adr/**
+
+# Verification gates: weakening a gate must be a deliberate, visible decision.
+scripts/verify-native.sh
+scripts/verify-arm64-abi.sh
+.github/**
+
+# Instructions to every agent that touches this repository.
+AGENTS.md

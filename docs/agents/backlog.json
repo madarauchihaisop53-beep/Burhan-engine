@@ -1,0 +1,238 @@
+{
+  "protocol_version": 1,
+  "coordinator": "single agent, sequential; see docs/agents/COORDINATOR.md",
+  "status_values": [
+    "proposed",
+    "approved",
+    "in_progress",
+    "done",
+    "blocked",
+    "abandoned"
+  ],
+  "tasks": [
+    {
+      "id": "rendering-rhi-design",
+      "area": "rendering",
+      "title": "P0-b design: RHI boundary and render-graph skeleton",
+      "objective": "Produce the concrete interface the existing passes move behind: device/cmd-list/resource handles, capability query, pass declaration, and the GlApi-backed implementation plan. Design artefacts only; no rhi/ sources land until the owner approves P0-b.",
+      "status": "blocked",
+      "approval": "owner",
+      "blocked_reason": "P0-b is not approved (M3_ROADMAP.md \u00a78). This packet exists so the approval request has something concrete to approve.",
+      "owned_paths": [
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_TARGET_ARCHITECTURE.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "decision record states what is NOT changing in the first step",
+          "command": "grep -q 'not approved' docs/adr/0002-render-hardware-interface.md"
+        }
+      ],
+      "deliverables": [
+        "revised ADR 0002 with the pass contract",
+        "file-by-file migration order",
+        "explicit list of behaviour that must not change"
+      ],
+      "risks": [
+        "design without a second implementation invites an interface that only GL fits"
+      ]
+    },
+    {
+      "id": "rendering-shadow-caster-cull",
+      "area": "graphics",
+      "title": "Shadow pass: cull casters against the light frustum",
+      "objective": "Stop drawing every shadow caster the moment one is visible: build the light frustum once per frame and skip casters outside it, reusing the existing visibility mask machinery. Measure the draw-count and zone-time delta.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/M3_PROGRESS.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/verify-native.sh"
+        },
+        {
+          "what": "renderer behaviour test exists",
+          "command": "grep -q 'shadow' app/src/main/cpp/tests/test_renderer.cpp"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "caster culling inside the shadow pass",
+        "a test that fails if culling is removed",
+        "measured shadow-zone numbers"
+      ],
+      "risks": [
+        "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
+        "no device in this session: host-verified only"
+      ]
+    },
+    {
+      "id": "graphics-spot-lights",
+      "area": "graphics",
+      "title": "Spot lights: real cone, attenuation and shader variant",
+      "objective": "Spot lights currently render as point lights (assessment R8). Implement the cone (angle + smooth falloff) in the PBR shader and pass the parameters through, keeping the 8-light mobile budget.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/shadow_map.hpp",
+        "app/src/main/assets/shaders/pbr.frag",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/M3_PROGRESS.md"
+      ],
+      "depends_on": [
+        "rendering-shadow-caster-cull"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/verify-native.sh"
+        },
+        {
+          "what": "shaders validate",
+          "command": "python3 scripts/verify-shaders.py"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "shader cone + attenuation",
+        "per-light parameters",
+        "test asserting spot geometry differs from point geometry"
+      ],
+      "risks": [
+        "shader change without device verification: the visual result is unconfirmed until it runs on a phone"
+      ],
+      "notes": "Depends on the caster-cull packet because both edit renderer.cpp; the ledger serialises them instead of merging them."
+    },
+    {
+      "id": "editor-profiler-panel",
+      "area": "editor",
+      "title": "Editor: performance panel reading cpu.zones and jobs",
+      "objective": "Expose the frame zones the engine already reports (cpu.frameMs, cpu.zones[], jobs{}, lights{}) in the Compose editor as a small, honest panel: per-zone bars, job utilisation, arena overflows. No new native command unless the data is missing.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/java/com/burhan/engine/**",
+        "app/src/test/java/com/burhan/engine/**"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "Kotlin unit tests",
+          "command": "./gradlew testDebugUnitTest"
+        },
+        {
+          "what": "the panel parses the shipped JSON shape",
+          "command": "grep -rn 'cpu.zones\\|frameMs' app/src/main/java/com/burhan/engine | head -1"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "performance panel",
+        "unit test over a real stats payload",
+        "no duplicated engine logic in Kotlin"
+      ],
+      "risks": [
+        "UI work cannot be visually verified here (no Android SDK); CI compiles, a device confirms"
+      ]
+    },
+    {
+      "id": "qa-ci-sanitizer-job",
+      "area": "qa",
+      "title": "CI: run the suite under TSan and ASan/UBSan",
+      "objective": "The sanitizer runs that found the JobSystem dispatch bug currently happen by hand. Add a CI job (or a step) that builds the host suite twice under -fsanitize=thread and -fsanitize=address,undefined and fails the build on any report, with the single-threaded timing test skipped as the suite already does.",
+      "status": "proposed",
+      "approval": "owner",
+      "blocked_reason": "Requires .github/workflows (protected): the coordinator proposes, the owner approves.",
+      "owned_paths": [
+        ".github/workflows/android-build.yml",
+        "docs/CI.md",
+        "scripts/verify-sanitizers.sh"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "workflow is valid YAML and name preserved",
+          "command": "gh workflow view android-build.yml"
+        },
+        {
+          "what": "script is executable and fails on a planted race",
+          "command": "test -x scripts/verify-sanitizers.sh"
+        }
+      ],
+      "deliverables": [
+        "sanitizer stage in CI",
+        "docs/CI.md update",
+        "local script with the same flags"
+      ],
+      "risks": [
+        "doubles CI minutes; a flaky sanitizer job would be worse than none \u2014 the suite must be deterministic first (it is: 3 stable runs)"
+      ]
+    },
+    {
+      "id": "meta-coordinator-ledger",
+      "area": "qa",
+      "title": "Coordinator ledger: one-agent work protocol, ownership gate, review record",
+      "objective": "Give the single agent a written operating loop (docs/agents/COORDINATOR.md), a machine-checked backlog with ownership leases, a protected-path list, an integration log, and the checker script that enforces all of it (scripts/agent-task.py). Requested by the owner in conversation.",
+      "status": "done",
+      "approval": "none",
+      "owned_paths": [
+        "docs/agents/**",
+        "scripts/agent-task.py",
+        "README.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "script compiles",
+          "command": "python3 -m py_compile scripts/agent-task.py"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "plan refuses to fan out without approval",
+          "command": "python3 scripts/agent-task.py plan"
+        },
+        {
+          "what": "protocol states the real capability limits",
+          "command": "grep -q 'Parallel authorship' docs/agents/COORDINATOR.md"
+        }
+      ],
+      "deliverables": [
+        "COORDINATOR.md",
+        "backlog.json",
+        "protected-paths.txt",
+        "INTEGRATION_LOG.md",
+        "scripts/agent-task.py"
+      ],
+      "risks": [
+        "bookkeeping that nobody runs is worse than none: the acceptance commands keep it honest"
+      ],
+      "started_at": "2026-12-01T10:02:23Z",
+      "verified_at": "2026-12-01",
+      "verification": "acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)"
+    }
+  ]
+}

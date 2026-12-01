@@ -105,6 +105,10 @@ Status and the exact list of what is and is not verified: [`docs/STATUS.md`](doc
 current engine milestone (M3) has its own plan, decisions and evidence:
 [`docs/M3_ROADMAP.md`](docs/M3_ROADMAP.md) and [`docs/M3_PROGRESS.md`](docs/M3_PROGRESS.md).
 
+How work is planned, reviewed and integrated — one coordinator, no sub-agents, with an ownership and
+approval gate — is written down in [`docs/agents/COORDINATOR.md`](docs/agents/COORDINATOR.md) and
+enforced by `python3 scripts/agent-task.py` (`validate`, `plan`, `check`, `status`).
+
 ## Design principles
 
 1. **One command surface.** Buttons, gestures and AI tools all call the same native functions,
