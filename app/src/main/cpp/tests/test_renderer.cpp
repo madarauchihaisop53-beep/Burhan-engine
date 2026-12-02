@@ -4,6 +4,7 @@
 #include "mock_gl.hpp"
 #include "platform/file_system.hpp"
 #include "rendering/procedural.hpp"
+#include "rendering/capability_tier.hpp"
 #include "rendering/renderer.hpp"
 #include "test_framework.hpp"
 
@@ -493,4 +494,74 @@ TEST(renderer_gl_call_sequence_is_stable) {
         }
     }
     renderer.shutdown();
+}
+
+// --- P0.6: capabilities actually change what the renderer asks for ---
+
+namespace {
+rhi::Capabilities tierCaps(int maxTextureSize, int textureUnits, bool depthTextures) {
+    rhi::Capabilities caps;
+    caps.renderer = "tier-test";
+    caps.maxTextureSize = maxTextureSize;
+    caps.maxTextureUnits = textureUnits;
+    caps.depthTextures = depthTextures;
+    return caps;
+}
+}  // namespace
+
+TEST(capability_tier_disables_shadows_when_depth_textures_are_missing) {
+    RenderSettings settings;
+    settings.shadowsEnabled = true;
+    std::string notes;
+    const CapabilityClamp clamp =
+        applyCapabilityTier(tierCaps(4096, 8, false), &settings, &notes);
+    EXPECT_TRUE(!settings.shadowsEnabled);
+    EXPECT_TRUE(clamp.shadowsDisabled);
+    EXPECT_TRUE(clamp.any());
+    EXPECT_TRUE(notes.find("shadows disabled") != std::string::npos);
+}
+
+TEST(capability_tier_clamps_the_shadow_map_and_never_raises_it) {
+    RenderSettings small;
+    small.shadowMapSize = 4096;
+    std::string notes;
+    applyCapabilityTier(tierCaps(2048, 16, true), &small, &notes);
+    EXPECT_TRUE(small.shadowMapSize == 2048);  // clamped down to the device maximum
+    EXPECT_TRUE(notes.find("2048") != std::string::npos);
+
+    RenderSettings modest;
+    modest.shadowMapSize = 512;
+    notes.clear();
+    const CapabilityClamp clamp = applyCapabilityTier(tierCaps(4096, 16, true), &modest, &notes);
+    EXPECT_TRUE(modest.shadowMapSize == 512);  // a capable device must not inflate the request
+    EXPECT_TRUE(!clamp.any());
+    EXPECT_TRUE(notes.empty());
+}
+
+TEST(capability_tier_leaves_a_capable_device_untouched) {
+    RenderSettings settings;
+    const RenderSettings desired = settings;
+    std::string notes;
+    applyCapabilityTier(tierCaps(8192, 16, true), &settings, &notes);
+    EXPECT_TRUE(settings.shadowsEnabled == desired.shadowsEnabled);
+    EXPECT_TRUE(settings.shadowMapSize == desired.shadowMapSize);
+    EXPECT_TRUE(settings.maxPointLights == desired.maxPointLights);
+    EXPECT_TRUE(notes.empty());
+}
+
+TEST(capability_tier_clamps_point_lights_to_the_sampler_budget) {
+    RenderSettings settings;
+    settings.maxPointLights = 8;
+    std::string notes;
+    // Six texture units minus the four material samplers leaves room for two lights.
+    const CapabilityClamp clamp = applyCapabilityTier(tierCaps(2048, 6, true), &settings, &notes);
+    EXPECT_TRUE(settings.maxPointLights == 2);
+    EXPECT_TRUE(clamp.pointLightsFrom == 8 && clamp.pointLightsTo == 2);
+    EXPECT_TRUE(clamp.describe().find("point lights 8 -> 2") != std::string::npos);
+    // The material samplers are never sacrificed to make room for lights.
+    RenderSettings starved;
+    starved.maxPointLights = 8;
+    notes.clear();
+    applyCapabilityTier(tierCaps(2048, 3, true), &starved, &notes);
+    EXPECT_TRUE(starved.maxPointLights == 0);
 }

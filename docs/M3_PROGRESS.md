@@ -192,3 +192,16 @@ Two real bugs were found and fixed on the way: the null backend accepted a colou
 attachment (now rejected identically to the GL backend), and two tests handed the asset database a
 device that died before the engine's cached meshes — a lifetime bug the old `destroy(gl)` signature had
 been hiding.
+
+## 4f. P0.6 — capability tiers (landed 2026-12-01)
+
+`rhi::Capabilities` was collected and never read. `rendering/capability_tier.*` now maps it onto
+`RenderSettings`: shadows are disabled when the device reports no depth textures, the shadow map is
+clamped to the device's maximum texture size, and point lights are clamped to the sampler budget with
+the four material samplers reserved. It never raises a requested value, it records exactly what it
+changed, and `Renderer::initialize` logs the clamp instead of rendering differently in silence.
+
+Evidence: 134/134 host on a clean rebuild; TSan 134/134 with 0 warnings; ASan+UBSan 134/134 with 0
+reports and `detect_leaks=1`; isolation gate green. The 40-event frame-sequence test is untouched and
+still passing — with the mock device's capabilities no clamp fires, which is itself the check that a
+capable device is left alone.

@@ -45,6 +45,7 @@ set(BURHAN_CORE_SOURCES
     rendering/texture.cpp
     rendering/material.cpp
     rendering/camera.cpp
+    rendering/capability_tier.cpp
     rendering/procedural.cpp
     rendering/gizmo.cpp
     rendering/shadow_map.cpp

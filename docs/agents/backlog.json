@@ -432,7 +432,7 @@
       "area": "rendering",
       "title": "P0.6: quality tier selection from capabilities",
       "objective": "Map rhi::Capabilities plus a profile document onto the T0-T3 tier table from M3_TARGET_ARCHITECTURE, so one binary scales from the A17 to desktop hardware without #ifdef.",
-      "status": "proposed",
+      "status": "done",
       "approval": "none",
       "owned_paths": [
         "app/src/main/cpp/rhi/capabilities.*",
@@ -447,7 +447,8 @@
           "what": "host suite",
           "command": "/tmp/bo/gate/burhan_tests"
         }
-      ]
+      ],
+      "notes": "Landed 2026-12-01: rendering/capability_tier.* maps rhi::Capabilities onto RenderSettings (shadows off without depth textures, shadow map clamped to max texture size, point lights clamped to texture-unit budget with four material samplers reserved). 4 tests, 134/134 host, TSan/ASan+UBSan clean, isolation gate green."
     },
     {
       "id": "p0-headless-renderer-tests",

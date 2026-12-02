@@ -52,3 +52,9 @@ Rules for entries:
   40-event parity test unchanged, gate green.
 - CI on `0050a79`: `46671213248` (android-build, arm64 + APK) and `46671213392` (sanitizers, including the
   new isolation gate) — both success.
+
+## 2026-12-01 — P0.6 capability tiers
+
+- `rendering/capability_tier.{hpp,cpp}`: capabilities -> render settings, clamp-down only, every change logged.
+- Wired into `Renderer::initialize`; a capable device is provably untouched (test-pinned).
+- Verification: 134/134 host, TSan 134/134, ASan+UBSan 134/134 with leak detection, isolation gate green.

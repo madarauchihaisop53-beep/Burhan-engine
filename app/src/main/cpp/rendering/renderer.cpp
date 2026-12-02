@@ -2,6 +2,7 @@
 
 #include "rhi/gl_cmd_list.hpp"
 #include "rhi/gl_device.hpp"
+#include "rendering/capability_tier.hpp"
 
 #include "core/jobs.hpp"
 #include "core/profile.hpp"
@@ -82,6 +83,12 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
     }
     device_ = std::move(glDevice);
     cmdList_ = device_->createCmdList();
+    // Capabilities are data, not decoration: clamp the requested settings to what this device can do.
+    std::string tierNotes;
+    const CapabilityClamp clamp = applyCapabilityTier(device_->capabilities(), &settings_, &tierNotes);
+    if (clamp.any()) {
+        BURHAN_INFO(kTag, "capability tier: " << clamp.describe());
+    }
     shaderProvider_ = provider;
     deviceInfo_ = queryGlDeviceInfo(gl);
     BURHAN_INFO(kTag, "GL " << deviceInfo_.version << " / " << deviceInfo_.renderer << " (max texture "
