@@ -69,11 +69,15 @@ struct Handle {
 struct TextureTag {};
 struct FramebufferTag {};
 struct VertexArrayTag {};
+struct ShaderTag {};
+struct PipelineTag {};
 struct BufferTag {};
 using TextureHandle = Handle<TextureTag>;
 using BufferHandle = Handle<BufferTag>;
 using FramebufferHandle = Handle<FramebufferTag>;
 using VertexArrayHandle = Handle<VertexArrayTag>;
+using ShaderHandle = Handle<ShaderTag>;
+using PipelineHandle = Handle<PipelineTag>;
 
 struct TextureDesc {
     Extent extent{};
@@ -123,6 +127,48 @@ struct VertexArrayDesc {
     int attributeCount = 0;
 };
 
+// Mirrors the depth comparisons any backend can express. `Lequal` is the default for opaque geometry.
+enum class CompareOp : std::uint8_t { Never, Less, Equal, Lequal, Greater, Notequal, Gequal, Always };
+
+enum class CullMode : std::uint8_t { None, Front, Back };
+
+// Plain data: comparison is the API, so a backend can skip redundant work when it is allowed to.
+struct PipelineState {
+    bool depthTest = true;
+    bool depthWrite = true;
+    CompareOp depthCompare = CompareOp::Less;
+    bool blend = false;
+    CullMode cull = CullMode::Back;
+    bool polygonOffset = false;
+    float polygonOffsetFactor = 0.0f;
+    float polygonOffsetUnits = 0.0f;
+
+    bool operator==(const PipelineState& other) const;
+    bool operator!=(const PipelineState& other) const { return !(*this == other); }
+};
+
+
+struct ShaderProgramDesc {
+    const char* vertexSource = nullptr;
+    const char* fragmentSource = nullptr;
+    const char* debugName = "";  // error messages must say which pass failed
+};
+
+enum class UniformType : uint8_t { Int, Float, Vec2, Vec3, Vec4, Mat3, Mat4, Vec4Array };
+
+// One entry point instead of nine virtuals: the set of uniform kinds is open-ended.
+struct UniformValue {
+    UniformType type = UniformType::Float;
+    int count = 1;
+    const float* floats = nullptr;
+    const int* ints = nullptr;
+};
+
+struct PipelineDesc {
+    ShaderHandle shader;
+    PipelineState state;
+};
+
 struct Capabilities {
     std::string renderer;
     std::string vendor;
@@ -144,6 +190,8 @@ struct DeviceStats {
     uint64_t uploadBytes = 0;
     int framebuffers = 0;
     int vertexArrays = 0;
+    int shaderPrograms = 0;
+    int pipelines = 0;
 };
 
 // Identical rejection on every backend.
@@ -176,6 +224,19 @@ public:
     // Vertex input state bound to two buffers created by this device.
     virtual VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) = 0;
     virtual bool destroyVertexArray(VertexArrayHandle handle) = 0;
+
+    // Shader programs own a GPU program object; the null backend validates instead of compiling.
+    virtual ShaderHandle createShaderProgram(const ShaderProgramDesc& desc, std::string* error) = 0;
+    virtual bool destroyShaderProgram(ShaderHandle handle) = 0;
+    virtual void bindShaderProgram(ShaderHandle handle) = 0;
+    // Unknown names and stale handles are refused, not ignored silently.
+    virtual bool setUniform(ShaderHandle handle, const char* name, const UniformValue& value) = 0;
+
+    virtual PipelineHandle createPipeline(const PipelineDesc& desc, std::string* error) = 0;
+    virtual bool destroyPipeline(PipelineHandle handle) = 0;
+    // Binds the program and applies the pipeline state: state first, then the program, matching the
+    // order the shadow pass has always used.
+    virtual void bindPipeline(PipelineHandle handle) = 0;
 
     // Command lists are created by the device because they need its resource names.
     virtual std::unique_ptr<class CmdList> createCmdList() = 0;

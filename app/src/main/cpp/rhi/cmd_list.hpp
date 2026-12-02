@@ -22,26 +22,6 @@ struct GlApi;
 
 namespace burhan::rhi {
 
-// Mirrors the depth comparisons any backend can express. `Lequal` is the default for opaque geometry.
-enum class CompareOp : std::uint8_t { Never, Less, Equal, Lequal, Greater, Notequal, Gequal, Always };
-
-enum class CullMode : std::uint8_t { None, Front, Back };
-
-// Plain data: comparison is the API, so a backend can skip redundant work when it is allowed to.
-struct PipelineState {
-    bool depthTest = true;
-    bool depthWrite = true;
-    CompareOp depthCompare = CompareOp::Less;
-    bool blend = false;
-    CullMode cull = CullMode::Back;
-    bool polygonOffset = false;
-    float polygonOffsetFactor = 0.0f;
-    float polygonOffsetUnits = 0.0f;
-
-    bool operator==(const PipelineState& other) const;
-    bool operator!=(const PipelineState& other) const { return !(*this == other); }
-};
-
 inline constexpr std::uint32_t kClearColor = 1u << 0;
 inline constexpr std::uint32_t kClearDepth = 1u << 1;
 inline constexpr std::uint32_t kClearStencil = 1u << 2;
@@ -56,6 +36,7 @@ public:
     virtual void bindTexture(int unit, TextureHandle texture) = 0;
     virtual void clear(std::uint32_t flags) = 0;
     virtual void setPipeline(const PipelineState& state) = 0;
+    virtual void bindPipeline(PipelineHandle pipeline) = 0;
 
     // Restores the state the following pass assumes: polygon offset off, back-face culling, depth
     // writes on. A pass that leaves state behind is the classic source of "the sky is inside out"

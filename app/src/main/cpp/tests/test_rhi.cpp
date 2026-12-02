@@ -437,3 +437,108 @@ TEST(rhi_cmd_list_binds_and_draws_through_the_device) {
     EXPECT_TRUE(nullList->stats().draws == 1);
     EXPECT_TRUE(nullList->stats().endPasses == 1);
 }
+
+namespace {
+constexpr const char* VERTEX_SOURCE = "void main(){}";
+constexpr const char* FRAGMENT_SOURCE = "void main(){}";
+}  // namespace
+
+// --- P0.2d: shader programs and pipeline objects ---
+
+TEST(rhi_null_backend_validates_shader_programs_like_a_driver) {
+    rhi::NullDevice device;
+    std::string error;
+    rhi::ShaderProgramDesc empty;
+    empty.vertexSource = "";
+    empty.fragmentSource = "void main(){}";
+    EXPECT_TRUE(!static_cast<bool>(device.createShaderProgram(empty, &error)));
+    EXPECT_TRUE(error.find("empty") != std::string::npos);
+
+    rhi::ShaderProgramDesc desc;
+    desc.vertexSource = "void main(){}";
+    desc.fragmentSource = "void main(){}";
+    desc.debugName = "test-pass";
+    const rhi::ShaderHandle shader = device.createShaderProgram(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(shader));
+    EXPECT_TRUE(device.stats().shaderPrograms == 1);
+
+    rhi::UniformValue value;
+    value.type = rhi::UniformType::Mat4;
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    value.floats = identity;
+    EXPECT_TRUE(device.setUniform(shader, "uLightViewProj", value));
+
+    EXPECT_TRUE(device.destroyShaderProgram(shader));
+    EXPECT_TRUE(device.stats().shaderPrograms == 0);
+    // Stale handles are refused, and a uniform set on one is a refusal rather than a silent no-op.
+    EXPECT_TRUE(!device.destroyShaderProgram(shader));
+    EXPECT_TRUE(!device.setUniform(shader, "uLightViewProj", value));
+}
+
+TEST(rhi_null_backend_requires_a_live_shader_for_a_pipeline) {
+    rhi::NullDevice device;
+    std::string error;
+    rhi::PipelineDesc desc;
+    desc.shader = rhi::ShaderHandle{1234};
+    EXPECT_TRUE(!static_cast<bool>(device.createPipeline(desc, &error)));
+    EXPECT_TRUE(error.find("stale") != std::string::npos);
+
+    rhi::ShaderProgramDesc program;
+    program.vertexSource = "void main(){}";
+    program.fragmentSource = "void main(){}";
+    desc.shader = device.createShaderProgram(program, &error);
+    desc.state.cull = rhi::CullMode::Front;
+    desc.state.polygonOffset = true;
+    const rhi::PipelineHandle pipeline = device.createPipeline(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(pipeline));
+    EXPECT_TRUE(device.stats().pipelines == 1);
+
+    std::unique_ptr<rhi::CmdList> commands = device.createCmdList();
+    commands->bindPipeline(pipeline);
+    rhi::NullCmdList* list = dynamic_cast<rhi::NullCmdList*>(commands.get());
+    EXPECT_TRUE(list != nullptr && list->stats().pipelineBinds == 1);
+
+    EXPECT_TRUE(device.destroyPipeline(pipeline));
+    EXPECT_TRUE(!device.destroyPipeline(pipeline));
+}
+
+TEST(rhi_pipeline_binding_applies_state_then_program) {
+    // The GL backend must emit state before UseProgram: that is the order the shadow pass has always
+    // used, and the 40-event frame test depends on it. The mock does not record UseProgram, so this
+    // asserts the state half exactly.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+
+    rhi::ShaderProgramDesc program;
+    program.vertexSource = VERTEX_SOURCE;
+    program.fragmentSource = FRAGMENT_SOURCE;
+    program.debugName = "pipeline-test";
+    const rhi::ShaderHandle shader = device.createShaderProgram(program, &error);
+    EXPECT_TRUE(static_cast<bool>(shader));
+    if (!shader) {
+        return;
+    }
+    rhi::PipelineDesc desc;
+    desc.shader = shader;
+    desc.state.depthTest = true;
+    desc.state.depthWrite = true;
+    desc.state.depthCompare = rhi::CompareOp::Less;
+    desc.state.cull = rhi::CullMode::Front;
+    const rhi::PipelineHandle pipeline = device.createPipeline(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(pipeline));
+    burhan_test::MockGl::instance().reset();
+    device.bindPipeline(pipeline);
+
+    const std::vector<std::string>& events = burhan_test::MockGl::instance().events;
+    EXPECT_TRUE(!events.empty());
+    if (!events.empty()) {
+        EXPECT_STREQ("enable:" + std::to_string(gl::kDepthTest), events[0]);
+        EXPECT_STREQ("depthfunc:" + std::to_string(gl::kLess), events[2]);
+    }
+    device.releaseAll();
+}

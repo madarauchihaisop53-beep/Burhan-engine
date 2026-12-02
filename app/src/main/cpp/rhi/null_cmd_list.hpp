@@ -15,6 +15,7 @@ public:
         int framebufferBinds = 0;
         int textureBinds = 0;
         int draws = 0;
+        int pipelineBinds = 0;
         int lastTextureUnit = -1;
         int endPasses = 0;
         std::uint32_t lastClearFlags = 0;
@@ -42,6 +43,7 @@ public:
             ++stats_.draws;
         }
     }
+    void bindPipeline(PipelineHandle) override { ++stats_.pipelineBinds; }
     void endPass() override { ++stats_.endPasses; }
 
     const Stats& stats() const { return stats_; }

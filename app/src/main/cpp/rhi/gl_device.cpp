@@ -5,6 +5,8 @@
 #include "core/log.hpp"
 #include "rhi/gl_cmd_list.hpp"
 
+#include <vector>
+
 namespace burhan {
 namespace rhi {
 namespace {
@@ -269,6 +271,20 @@ void GlDevice::releaseAll() {
         gl_->DeleteFramebuffers(1, &name);
         framebuffers_.erase(id, nullptr);
     }
+    for (uint32_t id : pipelines_.liveIds()) {
+        pipelines_.erase(id, nullptr);
+    }
+    for (uint32_t id : shaders_.liveIds()) {
+        const ShaderSlot* slot = shaders_.find(id);
+        if (slot == nullptr) {
+            continue;
+        }
+        gl::Handle name = slot->glHandle;
+        if (name != 0) {
+            gl_->DeleteProgram(name);
+        }
+        shaders_.erase(id, nullptr);
+    }
     stats_ = DeviceStats{};
     initialized_ = false;
 }
@@ -418,6 +434,223 @@ gl::Handle GlDevice::nativeFramebuffer(FramebufferHandle handle) const {
 gl::Handle GlDevice::nativeVertexArray(VertexArrayHandle handle) const {
     const VertexArraySlot* slot = vertexArrays_.find(handle.id);
     return slot == nullptr ? 0 : slot->glHandle;
+}
+
+
+namespace {
+std::string infoLog(const burhan::GlApi& gl, gl::Handle object, bool program) {
+    gl::Int length = 0;
+    if (program) {
+        gl.GetProgramiv(object, gl::kInfoLogLength, &length);
+    } else {
+        gl.GetShaderiv(object, gl::kInfoLogLength, &length);
+    }
+    if (length <= 0) {
+        return {};
+    }
+    std::vector<char> buffer(static_cast<size_t>(length) + 1, '\0');
+    gl::Sizei written = 0;
+    if (program) {
+        gl.GetProgramInfoLog(object, length, &written, buffer.data());
+    } else {
+        gl.GetShaderInfoLog(object, length, &written, buffer.data());
+    }
+    return std::string(buffer.data(), static_cast<size_t>(written > 0 ? written : 0));
+}
+
+gl::Handle compileStage(const burhan::GlApi& gl, gl::Enum type, const char* source,
+                        std::string* error) {
+    const gl::Handle shader = gl.CreateShader(type);
+    if (shader == 0) {
+        if (error != nullptr) {
+            *error = "glCreateShader failed";
+        }
+        return 0;
+    }
+    gl.ShaderSource(shader, 1, &source, nullptr);
+    gl.CompileShader(shader);
+    gl::Int compiled = 0;
+    gl.GetShaderiv(shader, gl::kCompileStatus, &compiled);
+    if (compiled == 0) {
+        if (error != nullptr) {
+            *error = infoLog(gl, shader, false);
+        }
+        gl.DeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+}  // namespace
+
+int GlDevice::uniformLocation(ShaderSlot& slot, const char* name) {
+    const auto it = slot.uniforms.find(name);
+    if (it != slot.uniforms.end()) {
+        return it->second;
+    }
+    const int location = static_cast<int>(gl_->GetUniformLocation(slot.glHandle, name));
+    slot.uniforms.emplace(name, location);
+    return location;
+}
+
+ShaderHandle GlDevice::createShaderProgram(const ShaderProgramDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return ShaderHandle{0};
+    }
+    if (desc.vertexSource == nullptr || desc.fragmentSource == nullptr ||
+        desc.vertexSource[0] == '\0' || desc.fragmentSource[0] == '\0') {
+        if (error != nullptr) {
+            *error = "shader source is empty";
+        }
+        return ShaderHandle{0};
+    }
+    std::string stageError;
+    const gl::Handle vs = compileStage(*gl_, gl::kVertexShader, desc.vertexSource, &stageError);
+    if (vs == 0) {
+        if (error != nullptr) {
+            *error = std::string(desc.debugName) + " vertex shader: " + stageError;
+        }
+        return ShaderHandle{0};
+    }
+    const gl::Handle fs = compileStage(*gl_, gl::kFragmentShader, desc.fragmentSource, &stageError);
+    if (fs == 0) {
+        if (error != nullptr) {
+            *error = std::string(desc.debugName) + " fragment shader: " + stageError;
+        }
+        gl_->DeleteShader(vs);
+        return ShaderHandle{0};
+    }
+    const gl::Handle program = gl_->CreateProgram();
+    gl_->AttachShader(program, vs);
+    gl_->AttachShader(program, fs);
+    gl_->LinkProgram(program);
+    gl_->DeleteShader(vs);
+    gl_->DeleteShader(fs);
+    gl::Int linked = 0;
+    gl_->GetProgramiv(program, gl::kLinkStatus, &linked);
+    if (linked == 0) {
+        if (error != nullptr) {
+            *error = std::string(desc.debugName) + " link: " + infoLog(*gl_, program, true);
+        }
+        gl_->DeleteProgram(program);
+        return ShaderHandle{0};
+    }
+    ShaderSlot slot;
+    slot.glHandle = program;
+    slot.debugName = desc.debugName != nullptr ? desc.debugName : "";
+    const uint32_t id = shaders_.add(slot);
+    if (id == 0) {
+        gl_->DeleteProgram(program);
+        if (error != nullptr) {
+            *error = "shader table full";
+        }
+        return ShaderHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.shaderPrograms;
+    return ShaderHandle{id};
+}
+
+bool GlDevice::destroyShaderProgram(ShaderHandle handle) {
+    ShaderSlot slot;
+    if (!shaders_.erase(handle.id, &slot)) {
+        return false;
+    }
+    gl_->DeleteProgram(slot.glHandle);
+    ++stats_.destroys;
+    --stats_.shaderPrograms;
+    return true;
+}
+
+void GlDevice::bindShaderProgram(ShaderHandle handle) {
+    const ShaderSlot* slot = shaders_.find(handle.id);
+    gl_->UseProgram(slot == nullptr ? 0 : slot->glHandle);
+}
+
+bool GlDevice::setUniform(ShaderHandle handle, const char* name, const UniformValue& value) {
+    ShaderSlot* slot = shaders_.find(handle.id);
+    if (slot == nullptr || name == nullptr) {
+        return false;
+    }
+    const int location = uniformLocation(*slot, name);
+    if (location < 0) {
+        return false;  // an inactive uniform: reported to the caller, never silently dropped
+    }
+    switch (value.type) {
+        case UniformType::Int:
+            gl_->Uniform1i(location, value.ints != nullptr ? value.ints[0] : 0);
+            break;
+        case UniformType::Float:
+            gl_->Uniform1f(location, value.floats != nullptr ? value.floats[0] : 0.0f);
+            break;
+        case UniformType::Vec2:
+            gl_->Uniform2f(location, value.floats[0], value.floats[1]);
+            break;
+        case UniformType::Vec3:
+            gl_->Uniform3f(location, value.floats[0], value.floats[1], value.floats[2]);
+            break;
+        case UniformType::Vec4:
+            gl_->Uniform4f(location, value.floats[0], value.floats[1], value.floats[2], value.floats[3]);
+            break;
+        case UniformType::Mat3:
+            gl_->UniformMatrix3fv(location, 1, 0, value.floats);
+            break;
+        case UniformType::Mat4:
+            gl_->UniformMatrix4fv(location, 1, 0, value.floats);
+            break;
+        case UniformType::Vec4Array:
+            gl_->Uniform4fv(location, value.count, value.floats);
+            break;
+    }
+    return true;
+}
+
+PipelineHandle GlDevice::createPipeline(const PipelineDesc& desc, std::string* error) {
+    if (!initialized_) {
+        if (error != nullptr) {
+            *error = "device not initialized";
+        }
+        return PipelineHandle{0};
+    }
+    if (shaders_.find(desc.shader.id) == nullptr) {
+        if (error != nullptr) {
+            *error = "pipeline shader is stale";
+        }
+        return PipelineHandle{0};
+    }
+    const uint32_t id = pipelines_.add(PipelineSlot{desc.shader, desc.state});
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "pipeline table full";
+        }
+        return PipelineHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.pipelines;
+    return PipelineHandle{id};
+}
+
+bool GlDevice::destroyPipeline(PipelineHandle handle) {
+    PipelineSlot slot;
+    if (!pipelines_.erase(handle.id, &slot)) {
+        return false;
+    }
+    ++stats_.destroys;
+    --stats_.pipelines;
+    return true;
+}
+
+void GlDevice::bindPipeline(PipelineHandle handle) {
+    const PipelineSlot* slot = pipelines_.find(handle.id);
+    if (slot == nullptr) {
+        return;
+    }
+    // State first, program second: this is the order the shadow pass has always used.
+    applyGlPipelineState(*gl_, slot->state);
+    const ShaderSlot* shader = shaders_.find(slot->shader.id);
+    gl_->UseProgram(shader == nullptr ? 0 : shader->glHandle);
 }
 
 }  // namespace rhi

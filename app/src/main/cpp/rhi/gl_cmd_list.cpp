@@ -40,33 +40,42 @@ void GlCmdList::clear(std::uint32_t flags) {
     }
 }
 
-void GlCmdList::setPipeline(const PipelineState& state) {
+void applyGlPipelineState(const burhan::GlApi& gl, const PipelineState& state) {
     // Order matters: the frame's GL sequence is pinned by a regression test, so this emits the calls
     // the renderer used to make by hand, in the order it made them.
     if (state.depthTest) {
-        gl_.Enable(gl::kDepthTest);
+        gl.Enable(gl::kDepthTest);
     } else {
-        gl_.Disable(gl::kDepthTest);
+        gl.Disable(gl::kDepthTest);
     }
-    gl_.DepthMask(state.depthWrite ? 1 : 0);
-    gl_.DepthFunc(toGlCompare(state.depthCompare));
+    gl.DepthMask(state.depthWrite ? 1 : 0);
+    gl.DepthFunc(toGlCompare(state.depthCompare));
     if (state.blend) {
-        gl_.Enable(gl::kBlend);
+        gl.Enable(gl::kBlend);
     } else {
-        gl_.Disable(gl::kBlend);
+        gl.Disable(gl::kBlend);
     }
     if (state.cull == CullMode::None) {
-        gl_.Disable(gl::kCullFace);
+        gl.Disable(gl::kCullFace);
     } else {
-        gl_.Enable(gl::kCullFace);
-        gl_.CullFace(toGlCull(state.cull));
+        gl.Enable(gl::kCullFace);
+        gl.CullFace(toGlCull(state.cull));
     }
     if (state.polygonOffset) {
-        gl_.Enable(gl::kPolygonOffsetFill);
-        gl_.PolygonOffset(state.polygonOffsetFactor, state.polygonOffsetUnits);
+        gl.Enable(gl::kPolygonOffsetFill);
+        gl.PolygonOffset(state.polygonOffsetFactor, state.polygonOffsetUnits);
     } else {
-        gl_.Disable(gl::kPolygonOffsetFill);
+        gl.Disable(gl::kPolygonOffsetFill);
     }
+}
+
+void GlCmdList::setPipeline(const PipelineState& state) { applyGlPipelineState(gl_, state); }
+
+void GlCmdList::bindPipeline(PipelineHandle pipeline) {
+    if (device_ == nullptr) {
+        return;
+    }
+    device_->bindPipeline(pipeline);
 }
 
 void GlCmdList::endPass() {

@@ -64,3 +64,12 @@ Rules for entries:
 - `memoryStats()` / `resetMemoryPeaks()` in `core/memory.*`; atomics updated by the allocator, CAS peak.
 - 3 tests; the aggregate test asserts monotonic totals because absolute live bytes raced with worker threads.
 - Verification: 137/137 host, TSan 137/137 (0 warnings), ASan+UBSan 137/137 with leak detection.
+
+## 2026-12-01 — P0.2d shader programs and pipeline objects
+
+- RHI: `ShaderProgramDesc` + `ShaderHandle`, tagged `UniformValue`, `PipelineDesc`/`PipelineHandle`,
+  `CmdList::bindPipeline`; GL backend compiles/links with per-program location cache and applies state
+  before `UseProgram`; null backend validates instead of compiling.
+- `Shader` is now a handle over the device; renderer call sites changed mechanically.
+- Gate: `shader.*` removed from `PINNED`; verified green with them absent.
+- Verification: 140/140 host, TSan 140/140 (0 warnings), ASan+UBSan 140/140 with leak detection.

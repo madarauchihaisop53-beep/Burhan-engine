@@ -13,7 +13,7 @@ class GlDevice;
 // of silently drawing nothing.
 class GlCmdList final : public CmdList {
 public:
-    explicit GlCmdList(const burhan::GlApi& gl, const GlDevice* device = nullptr)
+    explicit GlCmdList(const burhan::GlApi& gl, GlDevice* device = nullptr)
         : gl_(gl), device_(device) {}
 
     void setViewport(int x, int y, int width, int height) override;
@@ -21,13 +21,17 @@ public:
     void bindTexture(int unit, TextureHandle texture) override;
     void clear(std::uint32_t flags) override;
     void setPipeline(const PipelineState& state) override;
+    void bindPipeline(PipelineHandle pipeline) override;
     void drawIndexed(VertexArrayHandle vertexArray, int indexCount, bool lines) override;
     void endPass() override;
 
 private:
     const burhan::GlApi& gl_;
-    const GlDevice* device_;
+    GlDevice* device_;
 };
+
+// Shared by the command list and by pipeline binding so the two can never drift apart.
+void applyGlPipelineState(const burhan::GlApi& gl, const PipelineState& state);
 
 std::unique_ptr<CmdList> makeGlCmdList(const burhan::GlApi& gl);
 

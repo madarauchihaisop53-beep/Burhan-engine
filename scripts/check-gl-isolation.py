@@ -34,9 +34,6 @@ OWNERSHIP = [
 ALLOWED_PREFIXES = ("rhi/", "tests/")
 ALLOWED_FILES = {"rendering/gl_api.hpp", "rendering/gl_types.hpp", "rendering/gl_api.cpp"}
 PINNED = {
-    # Shader programs and uniforms: draw submission, leaving with the render graph in P1.1.
-    "rendering/shader.cpp": 48,
-    "rendering/shader.hpp": 20,
     # The renderer still binds shaders and sets uniforms; its resource and state paths go through rhi.
     "rendering/renderer.cpp": 44,
     "rendering/renderer.hpp": 4,

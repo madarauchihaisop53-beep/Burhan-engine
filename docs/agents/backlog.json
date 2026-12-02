@@ -477,7 +477,7 @@
       "title": "Shader programs and pipeline objects behind rhi::Device",
       "area": "rendering",
       "objective": "Move shader program creation, binding and uniform updates out of rendering/shader.cpp and into rhi::Device, add pipeline objects, and drop shader.cpp from the GL isolation allowlist.",
-      "status": "in_progress",
+      "status": "done",
       "approval": "owner",
       "owned_paths": [
         "app/src/main/cpp/rhi/**",
@@ -504,7 +504,7 @@
           "command": "grep -c 'shader.cpp' scripts/check-gl-isolation.py"
         }
       ],
-      "notes": "Design accepted as ADR 0003. Audit: shader.cpp holds 48 gl refs and is the last GPU-object owner outside rhi/. API: ShaderProgramDesc + ShaderHandle + tagged UniformValue + PipelineDesc/PipelineHandle; bindPipeline applies state then UseProgram so the 40-event frame test stays identical. Remaining: implementation, renderer migration, gate inventory drop."
+      "notes": "Landed 2026-12-01: shader programs + pipelines behind rhi::Device; Shader migrated; shader.* gone from the isolation allowlist; 40-event test unchanged; 140/140 host, TSan and ASan+UBSan clean."
     }
   ]
 }

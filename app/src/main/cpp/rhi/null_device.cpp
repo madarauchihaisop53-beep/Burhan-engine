@@ -202,5 +202,97 @@ bool NullDevice::destroyVertexArray(VertexArrayHandle handle) {
 
 std::unique_ptr<CmdList> NullDevice::createCmdList() { return std::make_unique<NullCmdList>(); }
 
+
+ShaderHandle NullDevice::createShaderProgram(const ShaderProgramDesc& desc, std::string* error) {
+    // A validation backend: it must refuse exactly what a driver would refuse, or a headless test that
+    // passes here proves nothing.
+    if (desc.vertexSource == nullptr || desc.fragmentSource == nullptr ||
+        desc.vertexSource[0] == '\0' || desc.fragmentSource[0] == '\0') {
+        if (error != nullptr) {
+            *error = "shader source is empty";
+        }
+        calls_.push_back("createShaderProgram rejected");
+        return ShaderHandle{0};
+    }
+    ShaderSlot slot;
+    slot.debugName = desc.debugName != nullptr ? desc.debugName : "";
+    const uint32_t id = shaders_.add(slot);
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "shader table full";
+        }
+        return ShaderHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.shaderPrograms;
+    calls_.push_back("createShaderProgram " + slot.debugName);
+    return ShaderHandle{id};
+}
+
+bool NullDevice::destroyShaderProgram(ShaderHandle handle) {
+    ShaderSlot slot;
+    if (!shaders_.erase(handle.id, &slot)) {
+        return false;
+    }
+    ++stats_.destroys;
+    --stats_.shaderPrograms;
+    calls_.push_back("destroyShaderProgram " + slot.debugName);
+    return true;
+}
+
+void NullDevice::bindShaderProgram(ShaderHandle handle) {
+    calls_.push_back(shaders_.find(handle.id) == nullptr ? "bindShaderProgram stale"
+                                                         : "bindShaderProgram");
+}
+
+bool NullDevice::setUniform(ShaderHandle handle, const char* name, const UniformValue& value) {
+    ShaderSlot* slot = shaders_.find(handle.id);
+    if (slot == nullptr || name == nullptr) {
+        calls_.push_back("setUniform rejected: stale program");
+        return false;
+    }
+    ++slot->uniformSets;
+    calls_.push_back("setUniform " + std::string(name) + " (type " +
+                     std::to_string(static_cast<int>(value.type)) + ")");
+    return true;
+}
+
+PipelineHandle NullDevice::createPipeline(const PipelineDesc& desc, std::string* error) {
+    if (shaders_.find(desc.shader.id) == nullptr) {
+        if (error != nullptr) {
+            *error = "pipeline shader is stale";
+        }
+        calls_.push_back("createPipeline rejected");
+        return PipelineHandle{0};
+    }
+    const uint32_t id = pipelines_.add(PipelineSlot{desc.shader, desc.state});
+    if (id == 0) {
+        if (error != nullptr) {
+            *error = "pipeline table full";
+        }
+        return PipelineHandle{0};
+    }
+    ++stats_.creates;
+    ++stats_.pipelines;
+    calls_.push_back("createPipeline");
+    return PipelineHandle{id};
+}
+
+bool NullDevice::destroyPipeline(PipelineHandle handle) {
+    PipelineSlot slot;
+    if (!pipelines_.erase(handle.id, &slot)) {
+        return false;
+    }
+    ++stats_.destroys;
+    --stats_.pipelines;
+    calls_.push_back("destroyPipeline");
+    return true;
+}
+
+void NullDevice::bindPipeline(PipelineHandle handle) {
+    const PipelineSlot* slot = pipelines_.find(handle.id);
+    calls_.push_back(slot == nullptr ? "bindPipeline stale" : "bindPipeline");
+}
+
 }  // namespace rhi
 }  // namespace burhan

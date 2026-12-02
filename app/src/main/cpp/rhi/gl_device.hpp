@@ -6,6 +6,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
 
 #include "rhi/detail/resource_table.hpp"
 #include "rhi/rhi.hpp"
@@ -43,6 +44,15 @@ public:
 
     std::unique_ptr<CmdList> createCmdList() override;
 
+    ShaderHandle createShaderProgram(const ShaderProgramDesc& desc, std::string* error) override;
+    bool destroyShaderProgram(ShaderHandle handle) override;
+    void bindShaderProgram(ShaderHandle handle) override;
+    bool setUniform(ShaderHandle handle, const char* name, const UniformValue& value) override;
+
+    PipelineHandle createPipeline(const PipelineDesc& desc, std::string* error) override;
+    bool destroyPipeline(PipelineHandle handle) override;
+    void bindPipeline(PipelineHandle handle) override;
+
     DeviceStats stats() const override { return stats_; }
     void waitIdle() override;
 
@@ -69,6 +79,15 @@ private:
         gl::Handle glHandle = 0;
         FramebufferDesc desc{};
     };
+    struct ShaderSlot {
+        gl::Handle glHandle = 0;
+        std::string debugName;
+        std::unordered_map<std::string, int> uniforms;
+    };
+    struct PipelineSlot {
+        ShaderHandle shader;
+        PipelineState state;
+    };
     struct VertexArraySlot {
         gl::Handle glHandle = 0;
         VertexArrayDesc desc{};
@@ -83,6 +102,9 @@ private:
     detail::ResourceTable<BufferSlot> buffers_;
     detail::ResourceTable<FramebufferSlot> framebuffers_;
     detail::ResourceTable<VertexArraySlot> vertexArrays_;
+    detail::ResourceTable<ShaderSlot> shaders_;
+    detail::ResourceTable<PipelineSlot> pipelines_;
+    int uniformLocation(ShaderSlot& slot, const char* name);
     DeviceStats stats_{};
     bool initialized_ = false;
 };

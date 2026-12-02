@@ -38,6 +38,15 @@ public:
 
     std::unique_ptr<CmdList> createCmdList() override;
 
+    ShaderHandle createShaderProgram(const ShaderProgramDesc& desc, std::string* error) override;
+    bool destroyShaderProgram(ShaderHandle handle) override;
+    void bindShaderProgram(ShaderHandle handle) override;
+    bool setUniform(ShaderHandle handle, const char* name, const UniformValue& value) override;
+
+    PipelineHandle createPipeline(const PipelineDesc& desc, std::string* error) override;
+    bool destroyPipeline(PipelineHandle handle) override;
+    void bindPipeline(PipelineHandle handle) override;
+
     DeviceStats stats() const override { return stats_; }
     void waitIdle() override { ++idleCalls_; }
 
@@ -58,6 +67,14 @@ private:
     struct FramebufferSlot {
         FramebufferDesc desc{};
     };
+    struct ShaderSlot {
+        std::string debugName;
+        int uniformSets = 0;
+    };
+    struct PipelineSlot {
+        ShaderHandle shader;
+        PipelineState state;
+    };
     struct VertexArraySlot {
         VertexArrayDesc desc{};
     };
@@ -67,6 +84,8 @@ private:
     detail::ResourceTable<BufferSlot> buffers_;
     detail::ResourceTable<FramebufferSlot> framebuffers_;
     detail::ResourceTable<VertexArraySlot> vertexArrays_;
+    detail::ResourceTable<ShaderSlot> shaders_;
+    detail::ResourceTable<PipelineSlot> pipelines_;
     DeviceStats stats_{};
     std::vector<std::string> calls_;
     int idleCalls_ = 0;

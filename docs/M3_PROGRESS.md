@@ -220,3 +220,20 @@ and weakening the *test* would have hidden that it was the assertion that was wr
 
 Evidence: 137/137 host, TSan 137/137 with 0 warnings, ASan+UBSan 137/137 with 0 reports and
 `detect_leaks=1`; CI `46876728161` and `46876728190` success on `ac7b140`.
+
+## 4h. P0.2d — shader programs and pipeline objects (landed 2026-12-01)
+
+`rendering/shader.cpp` no longer creates GPU objects: it is a handle plus typed uniform helpers over
+`rhi::Device`. `ShaderProgramDesc` + `ShaderHandle` + one tagged `UniformValue` (nine virtuals would grow
+with every uniform kind) and `PipelineDesc`/`PipelineHandle` + `CmdList::bindPipeline`.
+
+`bindPipeline` applies state **then** `UseProgram` — the order the shadow pass has always used — so the
+40-event frame-sequence regression test passes unchanged through a third migration.
+
+The null backend is a validation backend: it rejects empty sources, stale programs, uniforms on a dead
+handle and pipelines over a dead shader, exactly as the GL backend refuses them.
+
+Gate: `shader.cpp` and `shader.hpp` have left the permitted direct-GL inventory entirely.
+
+Evidence: 140/140 host, TSan 140/140 with 0 warnings, ASan+UBSan 140/140 with 0 reports and
+`detect_leaks=1`, isolation gate green.

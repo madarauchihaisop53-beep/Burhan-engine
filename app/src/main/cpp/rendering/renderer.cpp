@@ -106,7 +106,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
             return false;
         }
         std::string shaderError;
-        if (!shader.build(gl, vsSource, fsSource, &shaderError)) {
+        if (!shader.build(*device_, vsSource, fsSource, &shaderError)) {
             *err = std::string(vs) + "/" + fs + ": " + shaderError;
             return false;
         }
@@ -191,10 +191,10 @@ void Renderer::shutdown() {
         return;
     }
     const GlApi& gl = *gl_;
-    pbrShader_.destroy(gl);
-    shadowShader_.destroy(gl);
-    unlitShader_.destroy(gl);
-    skyShader_.destroy(gl);
+    pbrShader_.destroy();
+    shadowShader_.destroy();
+    unlitShader_.destroy();
+    skyShader_.destroy();
     cubeMesh_.destroy();
     sphereMesh_.destroy();
     planeMesh_.destroy();
@@ -232,16 +232,16 @@ void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
     const GpuTexture* metalRough = textureLookup_ ? textureLookup_(material.metallicRoughnessTexture) : nullptr;
     const GpuTexture* emissive = textureLookup_ ? textureLookup_(material.emissiveTexture) : nullptr;
 
-    pbrShader_.setVec3(gl, "uBaseColorFactor", material.baseColor);
-    pbrShader_.setFloat(gl, "uMetallic", material.metallic);
-    pbrShader_.setFloat(gl, "uRoughness", material.roughness);
-    pbrShader_.setVec3(gl, "uEmissiveFactor", material.emissive * material.emissiveStrength);
-    pbrShader_.setFloat(gl, "uOpacity", material.opacity);
+    pbrShader_.setVec3(*device_, "uBaseColorFactor", material.baseColor);
+    pbrShader_.setFloat(*device_, "uMetallic", material.metallic);
+    pbrShader_.setFloat(*device_, "uRoughness", material.roughness);
+    pbrShader_.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
+    pbrShader_.setFloat(*device_, "uOpacity", material.opacity);
 
-    pbrShader_.setInt(gl, "uHasBaseColorTex", baseColor ? 1 : 0);
-    pbrShader_.setInt(gl, "uHasNormalTex", normal ? 1 : 0);
-    pbrShader_.setInt(gl, "uHasMetalRoughTex", metalRough ? 1 : 0);
-    pbrShader_.setInt(gl, "uHasEmissiveTex", emissive ? 1 : 0);
+    pbrShader_.setInt(*device_, "uHasBaseColorTex", baseColor ? 1 : 0);
+    pbrShader_.setInt(*device_, "uHasNormalTex", normal ? 1 : 0);
+    pbrShader_.setInt(*device_, "uHasMetalRoughTex", metalRough ? 1 : 0);
+    pbrShader_.setInt(*device_, "uHasEmissiveTex", emissive ? 1 : 0);
 
     (baseColor ? *baseColor : whiteTexture_).bind(*cmdList_, 0);
     (normal ? *normal : flatNormalTexture_).bind(*cmdList_, 1);
@@ -254,14 +254,14 @@ void Renderer::drawSkyPass(const Camera& camera) {
     gl.Disable(gl::kDepthTest);
     gl.DepthMask(0);
     gl.Disable(gl::kCullFace);
-    skyShader_.bind(gl);
+    skyShader_.bind(*device_);
     const glm::mat4 invViewProj = glm::inverse(camera.viewProjectionMatrix());
-    skyShader_.setMat4(gl, "uInvViewProj", invViewProj);
-    skyShader_.setVec3(gl, "uCameraPos", camera.position());
-    skyShader_.setVec3(gl, "uSkyTop", settings_.skyTop);
-    skyShader_.setVec3(gl, "uSkyHorizon", settings_.skyHorizon);
-    skyShader_.setVec3(gl, "uGroundColor", settings_.groundAlbedo);
-    skyShader_.setFloat(gl, "uExposure", settings_.exposure);
+    skyShader_.setMat4(*device_, "uInvViewProj", invViewProj);
+    skyShader_.setVec3(*device_, "uCameraPos", camera.position());
+    skyShader_.setVec3(*device_, "uSkyTop", settings_.skyTop);
+    skyShader_.setVec3(*device_, "uSkyHorizon", settings_.skyHorizon);
+    skyShader_.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
+    skyShader_.setFloat(*device_, "uExposure", settings_.exposure);
     fullscreenMesh_.draw(*cmdList_);
     gl.DepthMask(1);
     gl.Enable(gl::kDepthTest);
@@ -309,8 +309,8 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
     shadowState.polygonOffsetUnits = 3.0f;
     cmdList_->setPipeline(shadowState);
 
-    shadowShader_.bind(gl);
-    shadowShader_.setMat4(gl, "uLightViewProj", lightMatrix);
+    shadowShader_.bind(*device_);
+    shadowShader_.setMat4(*device_, "uLightViewProj", lightMatrix);
     // The light frustum is fitted to the visible scene bounds, so anything outside it cannot
     // contribute a shadow. Testing the same world AABB the camera pass uses keeps this conservative:
     // an object that only partly intersects is still drawn.
@@ -328,7 +328,7 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
             ++culledCasters;
             continue;
         }
-        shadowShader_.setMat4(gl, "uModel", item.model);
+        shadowShader_.setMat4(*device_, "uModel", item.model);
         item.mesh->draw(*cmdList_);
         ++casters;
     }
@@ -353,20 +353,20 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
     gl.CullFace(gl::kBack);
     gl.Disable(gl::kBlend);
 
-    pbrShader_.bind(gl);
-    pbrShader_.setMat4(gl, "uViewProj", camera.viewProjectionMatrix());
-    pbrShader_.setVec3(gl, "uCameraPos", camera.position());
-    pbrShader_.setVec3(gl, "uLightDir", glm::normalize(sun.direction));
-    pbrShader_.setVec3(gl, "uLightColor", sun.color);
-    pbrShader_.setFloat(gl, "uLightIntensity", sun.intensity);
-    pbrShader_.setVec3(gl, "uSkyColor", settings_.skyTop);
-    pbrShader_.setVec3(gl, "uGroundColor", settings_.groundAlbedo);
-    pbrShader_.setFloat(gl, "uAmbientIntensity", settings_.ambientIntensity);
-    pbrShader_.setFloat(gl, "uExposure", settings_.exposure);
-    pbrShader_.setMat4(gl, "uShadowMatrix", lightMatrix);
-    pbrShader_.setInt(gl, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
+    pbrShader_.bind(*device_);
+    pbrShader_.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
+    pbrShader_.setVec3(*device_, "uCameraPos", camera.position());
+    pbrShader_.setVec3(*device_, "uLightDir", glm::normalize(sun.direction));
+    pbrShader_.setVec3(*device_, "uLightColor", sun.color);
+    pbrShader_.setFloat(*device_, "uLightIntensity", sun.intensity);
+    pbrShader_.setVec3(*device_, "uSkyColor", settings_.skyTop);
+    pbrShader_.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
+    pbrShader_.setFloat(*device_, "uAmbientIntensity", settings_.ambientIntensity);
+    pbrShader_.setFloat(*device_, "uExposure", settings_.exposure);
+    pbrShader_.setMat4(*device_, "uShadowMatrix", lightMatrix);
+    pbrShader_.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
     // PCF taps are spaced by one shadow map texel.
-    pbrShader_.setFloat(gl, "uShadowTexelSize", 1.0f / static_cast<float>(std::max(1, shadowMap_.size())));
+    pbrShader_.setFloat(*device_, "uShadowTexelSize", 1.0f / static_cast<float>(std::max(1, shadowMap_.size())));
 
     const int maxLights = std::min<int>(settings_.maxPointLights, 8);
     const int lightCount = std::min<int>(static_cast<int>(lights.size()), maxLights);
@@ -381,16 +381,16 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         positions[i] = glm::vec4(0.0f);
         colors[i] = glm::vec4(0.0f);
     }
-    pbrShader_.setInt(gl, "uPointLightCount", lightCount);
+    pbrShader_.setInt(*device_, "uPointLightCount", lightCount);
     if (lightCount > 0) {
-        pbrShader_.setVec4Array(gl, "uPointLightPos[0]", positions, lightCount);
-        pbrShader_.setVec4Array(gl, "uPointLightColor[0]", colors, lightCount);
+        pbrShader_.setVec4Array(*device_, "uPointLightPos[0]", positions, lightCount);
+        pbrShader_.setVec4Array(*device_, "uPointLightColor[0]", colors, lightCount);
     }
-    pbrShader_.setInt(gl, "uBaseColorTex", 0);
-    pbrShader_.setInt(gl, "uNormalTex", 1);
-    pbrShader_.setInt(gl, "uMetalRoughTex", 2);
-    pbrShader_.setInt(gl, "uEmissiveTex", 3);
-    pbrShader_.setInt(gl, "uShadowTex", 4);
+    pbrShader_.setInt(*device_, "uBaseColorTex", 0);
+    pbrShader_.setInt(*device_, "uNormalTex", 1);
+    pbrShader_.setInt(*device_, "uMetalRoughTex", 2);
+    pbrShader_.setInt(*device_, "uEmissiveTex", 3);
+    pbrShader_.setInt(*device_, "uShadowTex", 4);
 
     if (settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid()) {
         gl.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + 4));
@@ -403,9 +403,9 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
             ++stats->culled;
             continue;
         }
-        pbrShader_.setMat4(gl, "uModel", item.model);
+        pbrShader_.setMat4(*device_, "uModel", item.model);
         const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
-        pbrShader_.setMat3(gl, "uNormalMatrix", normalMatrix);
+        pbrShader_.setMat3(*device_, "uNormalMatrix", normalMatrix);
         static const PbrMaterial kDefaultMaterial;
         configureMaterialUniforms(item.material != nullptr ? *item.material : kDefaultMaterial);
         item.mesh->draw(*cmdList_);
@@ -417,8 +417,8 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
 
 void Renderer::drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color) {
     const GlApi& gl = *gl_;
-    unlitShader_.setVec4(gl, "uColor", color);
-    unlitShader_.setMat4(gl, "uModel", model);
+    unlitShader_.setVec4(*device_, "uColor", color);
+    unlitShader_.setMat4(*device_, "uModel", model);
     mesh.draw(*cmdList_);
 }
 
@@ -432,9 +432,9 @@ void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, Ren
     gl.Disable(gl::kCullFace);
     gl.Enable(gl::kBlend);
     gl.BlendFunc(gl::kSrcAlpha, gl::kOneMinusSrcAlpha);
-    unlitShader_.bind(gl);
-    unlitShader_.setMat4(gl, "uViewProj", viewProj);
-    unlitShader_.setVec3(gl, "uCameraPos", camera.position());
+    unlitShader_.bind(*device_);
+    unlitShader_.setMat4(*device_, "uViewProj", viewProj);
+    unlitShader_.setVec3(*device_, "uCameraPos", camera.position());
 
     if (settings_.drawGrid) {
         drawLineMesh(gridMesh_, glm::mat4(1.0f), glm::vec4(0.42f, 0.46f, 0.52f, 0.35f));
@@ -452,9 +452,9 @@ void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, Ren
 
 void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
     const GlApi& gl = *gl_;
-    unlitShader_.bind(gl);
-    unlitShader_.setMat4(gl, "uViewProj", viewProj);
-    unlitShader_.setVec3(gl, "uCameraPos", camera.position());
+    unlitShader_.bind(*device_);
+    unlitShader_.setMat4(*device_, "uViewProj", viewProj);
+    unlitShader_.setVec3(*device_, "uCameraPos", camera.position());
 
     if (hasSelection_ && settings_.drawSelectionBounds) {
         gl.Enable(gl::kBlend);

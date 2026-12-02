@@ -1,6 +1,6 @@
 # ADR 0003 — Shader programs and pipeline objects behind the RHI
 
-Status: accepted 2026-12-01 (owner approved packet `p0-shader-program-rhi`). Implementation in progress.
+Status: accepted and implemented 2026-12-01 (packet `p0-shader-program-rhi`).
 
 ## Context: what the audit found
 
