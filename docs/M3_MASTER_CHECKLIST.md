@@ -209,7 +209,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
-| 2026-12-01 | P0.2d shader programs + pipelines | 140/140 host; `shader.*` migrated to `rhi::Device`, pipeline objects added, `shader.*` gone from the GL allowlist; 40-event test unchanged; TSan + ASan/UBSan clean |
+| 2026-12-01 | P0.2d shader programs + pipelines | 140/140 host; `shader.*` migrated to `rhi::Device`, pipeline objects added, `shader.*` gone from the GL allowlist; 40-event test unchanged; TSan + ASan/UBSan clean; CI `46912705890` + `46912705683` success on `cd7b75b` |
 | 2026-12-01 | P0.5 allocation counters | 137/140 host; `memoryStats()` with arena/byte/peak/overflow counters, atomics; TSan + ASan/UBSan clean; CI `46876728161` + `46876728190` success on `ac7b140` |
 | 2026-12-01 | P0.6 capability tiers | 134/140 host; shadows/shadow map/point lights clamped from `rhi::Capabilities`; TSan + ASan/UBSan clean with `detect_leaks=1`; 40-event test unchanged; CI `46863570587` + `46863570520` success on `1027947` |
 | 2026-12-01 | P0.2c resource migration | 130/140 host; textures/meshes/shadow map create through `rhi::Device`; `check-gl-isolation.py` passes; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46671213248` (APK) and `46671213392` (sanitizers) success on `0050a79` |

@@ -236,4 +236,5 @@ handle and pipelines over a dead shader, exactly as the GL backend refuses them.
 Gate: `shader.cpp` and `shader.hpp` have left the permitted direct-GL inventory entirely.
 
 Evidence: 140/140 host, TSan 140/140 with 0 warnings, ASan+UBSan 140/140 with 0 reports and
-`detect_leaks=1`, isolation gate green.
+`detect_leaks=1`, isolation gate green; CI `46912705890` (arm64 + APK) and `46912705683`
+(sanitizers) success on `cd7b75b`.
