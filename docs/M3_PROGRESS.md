@@ -202,6 +202,7 @@ the four material samplers reserved. It never raises a requested value, it recor
 changed, and `Renderer::initialize` logs the clamp instead of rendering differently in silence.
 
 Evidence: 134/134 host on a clean rebuild; TSan 134/134 with 0 warnings; ASan+UBSan 134/134 with 0
-reports and `detect_leaks=1`; isolation gate green. The 40-event frame-sequence test is untouched and
+reports and `detect_leaks=1`; isolation gate green; CI `46863570587` (arm64 + APK) and
+`46863570520` (sanitizers) success on `1027947`. The 40-event frame-sequence test is untouched and
 still passing — with the mock device's capabilities no clamp fires, which is itself the check that a
 capable device is left alone.
