@@ -58,3 +58,9 @@ Rules for entries:
 - `rendering/capability_tier.{hpp,cpp}`: capabilities -> render settings, clamp-down only, every change logged.
 - Wired into `Renderer::initialize`; a capable device is provably untouched (test-pinned).
 - Verification: 134/134 host, TSan 134/134, ASan+UBSan 134/134 with leak detection, isolation gate green; CI `46863570587` (APK) and `46863570520` (sanitizers) success on `1027947`.
+
+## 2026-12-01 — P0.5 allocation counters
+
+- `memoryStats()` / `resetMemoryPeaks()` in `core/memory.*`; atomics updated by the allocator, CAS peak.
+- 3 tests; the aggregate test asserts monotonic totals because absolute live bytes raced with worker threads.
+- Verification: 137/137 host, TSan 137/137 (0 warnings), ASan+UBSan 137/137 with leak detection.

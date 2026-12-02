@@ -400,3 +400,59 @@ TEST(engine_frame_reports_profile_zones_and_job_workers) {
 
     bridge.surfaceDestroyed();
 }
+
+// --- P0.5: allocation counters ---
+
+TEST(memory_stats_track_arena_allocation_and_reset) {
+    const MemoryStats before = memoryStats();
+    {
+        Arena arena(1024, "stats-test");
+        EXPECT_TRUE(memoryStats().arenas == before.arenas + 1);
+        EXPECT_TRUE(memoryStats().capacityBytes == before.capacityBytes + 1024);
+        void* block = arena.allocate(128);
+        EXPECT_TRUE(block != nullptr);
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes + 128);
+        EXPECT_TRUE(memoryStats().peakUsedBytes >= before.peakUsedBytes + 128);
+        void* second = arena.allocate(64);
+        EXPECT_TRUE(second != nullptr);
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes + 192);
+        arena.reset();
+        // Reset returns the bytes but keeps the history: that is what a peak is for.
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);
+        EXPECT_TRUE(memoryStats().peakUsedBytes >= before.peakUsedBytes + 192);
+    }
+    EXPECT_TRUE(memoryStats().arenas == before.arenas);
+    EXPECT_TRUE(memoryStats().capacityBytes == before.capacityBytes);
+    EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);
+}
+
+TEST(memory_stats_count_overflows_without_leaking_bytes) {
+    const MemoryStats before = memoryStats();
+    Arena arena(64, "overflow-test");
+    EXPECT_TRUE(arena.allocate(1024) == nullptr);
+    EXPECT_TRUE(arena.overflows() == 1);
+    EXPECT_TRUE(memoryStats().overflows == before.overflows + 1);
+    EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);  // a refusal costs nothing
+}
+
+TEST(memory_stats_aggregate_across_arenas_and_survive_reset_of_peaks) {
+    const MemoryStats baseline = memoryStats();
+    Arena first(256, "aggregate-a");
+    Arena second(512, "aggregate-b");
+    EXPECT_TRUE(first.allocate(100) != nullptr);
+    EXPECT_TRUE(second.allocate(200) != nullptr);
+    const MemoryStats stats = memoryStats();
+    // Monotonic totals only: worker threads from earlier tests may still be tearing arenas down, so
+    // an absolute live-bytes assertion here would be a race dressed up as a test.
+    EXPECT_TRUE(stats.allocations >= baseline.allocations + 2);
+    EXPECT_TRUE(stats.peakUsedBytes >= baseline.peakUsedBytes);
+    EXPECT_TRUE(first.used() == 100 && second.used() == 200);
+    EXPECT_TRUE(stats.capacityBytes >= 768);
+    resetMemoryPeaks();
+    const MemoryStats afterReset = memoryStats();
+    EXPECT_TRUE(afterReset.peakUsedBytes == afterReset.usedBytes);
+    EXPECT_TRUE(afterReset.allocations == 0);
+    // Live bytes are not history: a reset must not pretend the arenas are empty.
+    EXPECT_TRUE(afterReset.usedBytes == stats.usedBytes);
+    EXPECT_TRUE(afterReset.peakUsedBytes >= afterReset.usedBytes);
+}

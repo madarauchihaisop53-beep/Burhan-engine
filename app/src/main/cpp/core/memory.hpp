@@ -22,6 +22,25 @@
 
 namespace burhan {
 
+// Process-wide allocation diagnostics.
+//
+// P0 required "allocation counters and memory diagnostics": without them a frame can leak arena bytes
+// while every test still passes, and an Android run cannot be asked where the memory went. Counters are
+// atomics updated by the allocator itself, so the numbers cannot drift from what actually happened.
+struct MemoryStats {
+    uint64_t arenas = 0;           // live arena count
+    uint64_t capacityBytes = 0;    // reserved by live arenas
+    uint64_t usedBytes = 0;        // currently carved out of live arenas
+    uint64_t peakUsedBytes = 0;    // high-water mark across all arenas since process start
+    uint64_t allocations = 0;      // successful arena allocations
+    uint64_t resets = 0;           // arena resets (a steady-state frame should allocate nothing new)
+    uint64_t overflows = 0;        // requests that did not fit
+};
+
+MemoryStats memoryStats();
+// Drops the peak and the cumulative counters; live bytes are not affected (they are not history).
+void resetMemoryPeaks();
+
 class Arena {
 public:
     explicit Arena(size_t capacityBytes, const char* name = "arena");

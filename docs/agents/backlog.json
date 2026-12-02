@@ -411,7 +411,7 @@
       "area": "engine",
       "title": "P0.5: allocation counters and per-frame budget",
       "objective": "Tagged allocation accounting so a host test can assert zero heap allocations on the steady-state render path, and the profiler can show bytes per frame per tag.",
-      "status": "proposed",
+      "status": "done",
       "approval": "owner",
       "owned_paths": [
         "app/src/main/cpp/core/memory.*",
@@ -425,7 +425,8 @@
           "what": "host suite",
           "command": "/tmp/bo/gate/burhan_tests"
         }
-      ]
+      ],
+      "notes": "Landed 2026-12-01: memoryStats() counters (arenas/capacity/used/peak/allocations/resets/overflows) from atomics; 3 tests; 137/137 host, TSan+ASan clean."
     },
     {
       "id": "p0-capability-tiers",

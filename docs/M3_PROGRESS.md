@@ -206,3 +206,17 @@ reports and `detect_leaks=1`; isolation gate green; CI `46863570587` (arm64 + AP
 `46863570520` (sanitizers) success on `1027947`. The 40-event frame-sequence test is untouched and
 still passing — with the mock device's capabilities no clamp fires, which is itself the check that a
 capable device is left alone.
+
+## 4g. P0.5 — allocation counters (landed 2026-12-01)
+
+`core/memory.*` now exposes `memoryStats()`: live arenas, reserved capacity, live bytes, peak bytes,
+allocation/reset/overflow counts. Counters are atomics updated by the allocator itself, so they cannot
+drift from what happened; the peak is raised with a CAS loop so concurrent arenas are safe.
+
+Three tests: allocation and reset accounting (bytes return, peak is kept), overflow counting that costs
+nothing, and aggregation across arenas with `resetMemoryPeaks()`. The aggregation test asserts on
+monotonic totals only — an absolute live-bytes assertion raced with worker threads from earlier tests,
+and weakening the *test* would have hidden that it was the assertion that was wrong, not the counters.
+
+Evidence: 137/137 host, TSan 137/137 with 0 warnings, ASan+UBSan 137/137 with 0 reports and
+`detect_leaks=1`.
