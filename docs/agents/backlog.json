@@ -462,15 +462,14 @@
         "app/src/main/cpp/tests/test_renderer.cpp",
         "app/src/main/cpp/tests/mock_gl.hpp"
       ],
-      "depends_on": [
-        "p0b-rhi-commands"
-      ],
+      "depends_on": [],
       "acceptance": [
         {
           "what": "host suite",
           "command": "/tmp/bo/gate/burhan_tests"
         }
-      ]
+      ],
+      "notes": "Unblocked 2026-12-01 by p0-shader-program-rhi. Work list measured: 35 direct GL calls in renderer.cpp; needs PipelineState blend factors + CmdList::clearColor, then initialize(Device&) with the GlApi overload kept for the engine path, then tests on NullDevice."
     },
     {
       "id": "p0-shader-program-rhi",

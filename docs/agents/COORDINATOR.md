@@ -90,3 +90,45 @@ Applied serially to `arena/79a9944e-burhan-engine`, then the full suite re-runs.
   approved phase.
 - Not a substitute for device verification. A packet touching rendering is host-verified at best until
   it runs on a phone; that limitation must be stated in its packet, not hidden in a summary.
+
+## Execution protocol, revised 2026-12-01 (owner directive: continuous autonomous progress)
+
+Approval is requested **only** for the four architectural decisions that cannot be reversed cheaply:
+
+1. changing the saved scene/project format (compatibility with existing files),
+2. replacing an existing subsystem rather than extending it,
+3. anything that alters `.github/workflows/` permissions or publishing behaviour,
+4. merging a PR or publishing a release.
+
+Everything else — new packets that extend `rhi/`, `rendering/`, `assets/`, `scene/`, `tests/`, new ADRs,
+ledger changes, documentation — proceeds without waiting, packet by packet, with the full verification
+gate (clean build, suite, TSan, ASan+UBSan, isolation gate, Android CI) before the packet is marked done.
+
+A packet is never "done" because its document exists. A packet is done when its acceptance commands pass
+on a committed tree and the commit hash plus CI run ids are recorded in the ledger and progress log.
+
+## Queue, in dependency order
+
+| # | Packet | Depends on | Approval needed |
+| --- | --- | --- | --- |
+| 1 | `p0-headless-renderer-tests` | nothing now (shader RHI landed) | none |
+| 2 | `p0-reflection` | nothing | none (extends `core/`) |
+| 3 | `p0-binary-serialization` | 2 | **owner** — changes the saved format |
+| 4 | P1.1 render graph + HDR target | 1 | none |
+
+## P0.7 work list, measured 2026-12-01
+
+`Renderer` still makes 35 direct GL calls, which is exactly what blocks a null-backend run:
+
+- `renderer.cpp:57` viewport, and the frame's `ClearColor`/`Clear` pair;
+- sky pass `renderer.cpp:254-267` (depth writes off, culling off, then restored);
+- opaque pass `renderer.cpp:349-354` (depth/cull/blend block already expressible as `PipelineState`);
+- `renderer.cpp:396` `ActiveTexture` + `BindTexture` for the shadow sampler (move to `bindTexture`);
+- overlay/gizmo/debug passes `renderer.cpp:430-434` need `BlendFunc(SrcAlpha, OneMinusSrcAlpha)`, which
+  `PipelineState` cannot express today — adding blend factors is the *only* new RHI concept P0.7 needs;
+- `renderer.cpp:62-65` entry-point completeness check, which is a GL-only concept and belongs in the
+  GL device's `initialize`, not in the renderer.
+
+Order: extend `PipelineState` with blend factors (and `CmdList::clearColor`), replace those 35 call sites,
+change `Renderer::initialize` to take `rhi::Device&` with the existing `const GlApi&` overload building a
+`GlDevice` so the engine and APK path are unaffected, then add the headless tests over `NullDevice`.
