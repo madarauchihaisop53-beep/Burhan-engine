@@ -209,7 +209,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
-| 2026-12-01 | P0.5 allocation counters | 137/137 host; `memoryStats()` with arena/byte/peak/overflow counters, atomics; TSan + ASan/UBSan clean with `detect_leaks=1` |
+| 2026-12-01 | P0.5 allocation counters | 137/137 host; `memoryStats()` with arena/byte/peak/overflow counters, atomics; TSan + ASan/UBSan clean; CI `46876728161` + `46876728190` success on `ac7b140` |
 | 2026-12-01 | P0.6 capability tiers | 134/137 host; shadows/shadow map/point lights clamped from `rhi::Capabilities`; TSan + ASan/UBSan clean with `detect_leaks=1`; 40-event test unchanged; CI `46863570587` + `46863570520` success on `1027947` |
 | 2026-12-01 | P0.2c resource migration | 130/137 host; textures/meshes/shadow map create through `rhi::Device`; `check-gl-isolation.py` passes; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46671213248` (APK) and `46671213392` (sanitizers) success on `0050a79` |
 | 2026-12-01 | P0.2b command list | 127/137 host; shadow pass state moved onto `rhi::CmdList`, the 40-event frame sequence unchanged; TSan + ASan/UBSan clean with `detect_leaks=1`; CI `46658731143` (APK, arm64) and `46658731223` (sanitizers, first run) both success on `a2ed03a` |

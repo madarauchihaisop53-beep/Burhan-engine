@@ -219,4 +219,4 @@ monotonic totals only — an absolute live-bytes assertion raced with worker thr
 and weakening the *test* would have hidden that it was the assertion that was wrong, not the counters.
 
 Evidence: 137/137 host, TSan 137/137 with 0 warnings, ASan+UBSan 137/137 with 0 reports and
-`detect_leaks=1`.
+`detect_leaks=1`; CI `46876728161` and `46876728190` success on `ac7b140`.
