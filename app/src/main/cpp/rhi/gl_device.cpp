@@ -28,6 +28,19 @@ bool GlDevice::initialize(std::string* error) {
         }
         return false;
     }
+    // Entry-point completeness is a GL concept, so it lives in the GL backend rather than in the
+    // renderer (the renderer must be constructible over any backend). A missing function is a hard
+    // failure naming the first absent symbol, not a null-pointer crash three frames later.
+    if (!gl_->complete()) {
+        int missingCount = 0;
+        const char* firstMissing = nullptr;
+        gl_->missing(&missingCount, &firstMissing);
+        if (error != nullptr) {
+            *error = "OpenGL ES entry points missing (" + std::to_string(missingCount) +
+                     ", first: " + (firstMissing != nullptr ? firstMissing : "?") + ")";
+        }
+        return false;
+    }
     const struct {
         const char* name;
         const void* pointer;
@@ -72,6 +85,9 @@ void GlDevice::queryCapabilities() {
     // the spec level we target, not probed per vendor quirk; the tier table in P1 refines this.
     capabilities_.depthTextures = true;
     capabilities_.instancing = true;
+    // Optimistic: the framebuffer completeness check is the real gate, and the renderer falls back
+    // to LDR when a device refuses RGBA16F attachments.
+    capabilities_.hdrColor = true;
 }
 
 gl::Enum GlDevice::bufferTarget(BufferUsage usage) {
@@ -300,16 +316,29 @@ FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::
     if (!validateFramebufferDesc(desc, error)) {
         return FramebufferHandle{0};
     }
-    const TextureSlot* depth = textures_.find(desc.depth.id);
-    if (depth == nullptr) {
+    const TextureSlot* color = desc.color ? textures_.find(desc.color.id) : nullptr;
+    if (desc.color && color == nullptr) {
+        if (error != nullptr) {
+            *error = "framebuffer color texture is stale";
+        }
+        return FramebufferHandle{0};
+    }
+    const TextureSlot* depth = desc.depth ? textures_.find(desc.depth.id) : nullptr;
+    if (desc.depth && depth == nullptr) {
         if (error != nullptr) {
             *error = "framebuffer depth texture is stale";
         }
         return FramebufferHandle{0};
     }
-    if (!formatInfo(depth->desc.format).depth) {
+    if (depth != nullptr && !formatInfo(depth->desc.format).depth) {
         if (error != nullptr) {
             *error = "framebuffer depth attachment must be a depth format";
+        }
+        return FramebufferHandle{0};
+    }
+    if (color != nullptr && formatInfo(color->desc.format).depth) {
+        if (error != nullptr) {
+            *error = "framebuffer color attachment must be a color format";
         }
         return FramebufferHandle{0};
     }
@@ -322,7 +351,12 @@ FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::
         return FramebufferHandle{0};
     }
     gl_->BindFramebuffer(gl::kFramebuffer, name);
-    gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D, depth->glHandle, 0);
+    if (color != nullptr) {
+        gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kColorAttachment0, gl::kTexture2D, color->glHandle, 0);
+    }
+    if (depth != nullptr) {
+        gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D, depth->glHandle, 0);
+    }
     const gl::Enum status = gl_->CheckFramebufferStatus(gl::kFramebuffer);
     gl_->BindFramebuffer(gl::kFramebuffer, 0);
     if (status != gl::kFramebufferComplete) {

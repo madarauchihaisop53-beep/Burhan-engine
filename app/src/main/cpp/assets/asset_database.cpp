@@ -617,7 +617,7 @@ const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::s
     return raw;
 }
 
-void AssetDatabase::releaseGpuResources(const GlApi& gl) {
+void AssetDatabase::releaseGpuResources(const GlApi& /*gl*/) {
     for (auto& entry : gpuMeshes_) {
         if (entry.second) {
             entry.second->destroy();

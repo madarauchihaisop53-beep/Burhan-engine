@@ -393,6 +393,18 @@ RenderStats Engine::renderFrame() {
         light.color = entity->light->color;
         light.range = entity->light->range;
         light.intensity = entity->light->intensity;
+        if (entity->light->type == LightType::Spot) {
+            const glm::mat4 world = scene_.worldMatrix(id);
+            const glm::quat rotation = glm::quat_cast(glm::mat3(world));
+            light.direction = glm::normalize(rotation * glm::vec3(0.0f, 0.0f, -1.0f));
+            light.spotAngleDegrees = entity->light->spotAngleDegrees;
+            // A 20-degree soft core is a reasonable default; the serialized angle is the outer cone.
+            light.spotInnerAngleDegrees = std::max(0.0f, entity->light->spotAngleDegrees - 20.0f);
+        } else {
+            light.direction = glm::vec3(0.0f, -1.0f, 0.0f);
+            light.spotAngleDegrees = 180.0f;
+            light.spotInnerAngleDegrees = 0.0f;
+        }
     }
 
     lastLightCount_ = static_cast<int>(lightCount);

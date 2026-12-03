@@ -8,6 +8,7 @@
 #include "rhi/gl_device.hpp"
 #include "rhi/gl_cmd_list.hpp"
 #include "rhi/null_cmd_list.hpp"
+#include "rhi/render_graph.hpp"
 #include "tests/mock_gl.hpp"
 #include "rhi/null_device.hpp"
 #include "rhi/rhi.hpp"
@@ -54,10 +55,12 @@ TEST(rhi_format_table_is_self_consistent_and_honest) {
             EXPECT_FALSE(info.srgb);
         }
     }
-    // Only the sRGB format is sRGB; HDR is not claimed.
+    // Only the sRGB format is sRGB; HDR is a linear float target, not an sRGB one.
     EXPECT_TRUE(rhi::formatInfo(rhi::Format::Rgba8Srgb).srgb);
     EXPECT_FALSE(rhi::formatInfo(rhi::Format::Rgba8Unorm).srgb);
-    EXPECT_FALSE(rhi::formatInfo(rhi::Format::Rgba16f).available);
+    EXPECT_TRUE(rhi::formatInfo(rhi::Format::Rgba16f).available);
+    EXPECT_FALSE(rhi::formatInfo(rhi::Format::Rgba16f).srgb);
+    EXPECT_TRUE(rhi::formatInfo(rhi::Format::Rgba16f).bytesPerPixel == 8);
     EXPECT_STREQ(std::string("Rgba8Unorm"), std::string(rhi::formatName(rhi::Format::Rgba8Unorm)));
 }
 
@@ -68,13 +71,6 @@ TEST(rhi_rejects_invalid_descriptions_with_a_reason) {
     rhi::TextureDesc empty;
     EXPECT_FALSE(device.createTexture(empty, &error));
     EXPECT_TRUE(error.find("extent") != std::string::npos);
-
-    error.clear();
-    rhi::TextureDesc hdr;
-    hdr.extent = {256, 256};
-    hdr.format = rhi::Format::Rgba16f;
-    EXPECT_FALSE(device.createTexture(hdr, &error));
-    EXPECT_TRUE(error.find("not available") != std::string::npos);
 
     error.clear();
     rhi::TextureDesc tooBig;
@@ -443,6 +439,85 @@ constexpr const char* VERTEX_SOURCE = "void main(){}";
 constexpr const char* FRAGMENT_SOURCE = "void main(){}";
 }  // namespace
 
+
+// --- P0.7: the granular command surface the renderer uses instead of gl:: ----------------------
+
+TEST(cmd_list_gl_granular_state_matches_the_calls_it_replaces) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    burhan_test::MockGl::instance().reset();
+    burhan_test::installMockGl(&gl);
+    auto commands = rhi::makeGlCmdList(gl);
+
+    commands->setScissor(false);
+    commands->setClearColor(0.1f, 0.2f, 0.3f, 1.0f);
+    commands->clear(rhi::kClearColor | rhi::kClearDepth);
+    commands->setFrontFace(rhi::FrontFace::CounterClockwise);
+    commands->setCullEnabled(true);
+    commands->setDepthTest(false);
+    commands->setDepthWrite(false);
+    commands->setCullEnabled(false);
+    commands->setDepthWrite(true);
+    commands->setDepthTest(true);
+    commands->setDepthCompare(rhi::CompareOp::Lequal);
+    commands->setCullMode(rhi::CullMode::Back);
+    commands->setBlendEnabled(true);
+    commands->setBlendFactors(rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha);
+    commands->setBlendEnabled(false);
+
+    const std::vector<std::string> expected = {
+        "disable:" + std::to_string(gl::kScissorTest),
+        "clear:" + std::to_string(gl::kColorBufferBit | gl::kDepthBufferBit),
+        "enable:" + std::to_string(gl::kCullFace),
+        "disable:" + std::to_string(gl::kDepthTest),
+        "depthmask:0",
+        "disable:" + std::to_string(gl::kCullFace),
+        "depthmask:1",
+        "enable:" + std::to_string(gl::kDepthTest),
+        "depthfunc:" + std::to_string(gl::kLequal),
+        "cull:" + std::to_string(gl::kBack),
+        "enable:" + std::to_string(gl::kBlend),
+        "disable:" + std::to_string(gl::kBlend),
+    };
+    const std::vector<std::string>& actual = burhan_test::MockGl::instance().events;
+    EXPECT_EQ(expected.size(), actual.size());
+    const size_t count = std::min(expected.size(), actual.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (expected[i] != actual[i]) {
+            EXPECT_STREQ(std::string("event ") + std::to_string(i) + ": " + expected[i],
+                         std::string(actual[i]));
+            break;
+        }
+    }
+    // The blend factors went to the driver, even though the mock does not record them as events.
+    EXPECT_TRUE(burhan_test::MockGl::instance().blendFuncCalls == 1);
+    EXPECT_TRUE(burhan_test::MockGl::instance().lastBlendSrc == static_cast<int>(gl::kSrcAlpha));
+    EXPECT_TRUE(burhan_test::MockGl::instance().lastBlendDst ==
+                static_cast<int>(gl::kOneMinusSrcAlpha));
+}
+
+TEST(cmd_list_pipeline_state_comparison_covers_blend_factors) {
+    rhi::PipelineState a;
+    rhi::PipelineState b;
+    EXPECT_TRUE(a == b);
+    b.blendSrc = rhi::BlendFactor::One;
+    EXPECT_TRUE(a != b);
+    b = a;
+    b.blendDst = rhi::BlendFactor::Zero;
+    EXPECT_TRUE(a != b);
+}
+
+TEST(gl_device_rejects_an_incomplete_entry_point_table) {
+    // Entry-point completeness is now the backend's job, so a Renderer can be built over any device.
+    GlApi partial;
+    burhan_test::installMockGl(&partial);
+    partial.DrawElements = nullptr;
+    rhi::GlDevice device(&partial);
+    std::string error;
+    EXPECT_FALSE(device.initialize(&error));
+    EXPECT_TRUE(error.find("glDrawElements") != std::string::npos);
+}
+
 // --- P0.2d: shader programs and pipeline objects ---
 
 TEST(rhi_null_backend_validates_shader_programs_like_a_driver) {
@@ -541,4 +616,163 @@ TEST(rhi_pipeline_binding_applies_state_then_program) {
         EXPECT_STREQ("depthfunc:" + std::to_string(gl::kLess), events[2]);
     }
     device.releaseAll();
+}
+
+// --- P1.1: render graph -------------------------------------------------------------------------
+
+namespace {
+
+rhi::GraphResource graphColour(const char* name, bool transient = false) {
+    rhi::GraphResource resource;
+    resource.name = name;
+    resource.format = rhi::Format::Rgba8Unorm;
+    resource.extent = rhi::Extent{64, 64};
+    resource.transient = transient;
+    return resource;
+}
+
+}  // namespace
+
+TEST(render_graph_orders_passes_by_declared_dependencies) {
+    rhi::NullDevice device;
+    rhi::RenderGraph graph(device);
+    graph.addResource(graphColour("hdr")).addResource(graphColour("depth"));
+    std::vector<std::string> ran;
+
+    // Declared deliberately out of order: the consumer comes first.
+    graph.addPass("tonemap", [&ran](rhi::PassContext&) { ran.push_back("tonemap"); }).read("hdr");
+    graph.addPass("opaque", [&ran](rhi::PassContext&) { ran.push_back("opaque"); })
+        .read("depth")
+        .write("hdr");
+    graph.addPass("shadow", [&ran](rhi::PassContext&) { ran.push_back("shadow"); }).write("depth");
+
+    std::string error;
+    EXPECT_TRUE(graph.compile(&error));
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(ran.empty());  // compile orders; it does not execute
+    auto commands = device.createCmdList();
+    EXPECT_TRUE(graph.execute(*commands));
+
+    // shadow must precede opaque (depth), and opaque must precede tonemap (hdr), even though the
+    // declaration order was tonemap, opaque, shadow.
+    const std::vector<std::string> expected = {"shadow", "opaque", "tonemap"};
+    const std::vector<std::string> order = graph.order();
+    EXPECT_TRUE(order == expected);
+    EXPECT_TRUE(ran == expected);
+}
+
+TEST(render_graph_rejects_cycles_unknown_resources_and_duplicate_names) {
+    rhi::NullDevice device;
+    std::string error;
+
+    rhi::RenderGraph cycle(device);
+    cycle.addResource(graphColour("a")).addResource(graphColour("b"));
+    cycle.addPass("p1", [](rhi::PassContext&) {}).read("b").write("a");
+    cycle.addPass("p2", [](rhi::PassContext&) {}).read("a").write("b");
+    EXPECT_FALSE(cycle.compile(&error));
+    EXPECT_TRUE(error.find("cycle") != std::string::npos);
+
+    rhi::RenderGraph typo(device);
+    typo.addResource(graphColour("hdr"));
+    typo.addPass("opaque", [](rhi::PassContext&) {}).write("hddr");
+    EXPECT_FALSE(typo.compile(&error));
+    EXPECT_TRUE(error.find("hddr") != std::string::npos);
+
+    rhi::RenderGraph duplicate(device);
+    duplicate.addResource(graphColour("hdr"));
+    duplicate.addPass("opaque", [](rhi::PassContext&) {}).write("hdr");
+    duplicate.addPass("opaque", [](rhi::PassContext&) {}).write("hdr");
+    EXPECT_FALSE(duplicate.compile(&error));
+    EXPECT_TRUE(error.find("duplicate") != std::string::npos);
+
+    // A failed compile cannot execute.
+    auto commands = device.createCmdList();
+    EXPECT_FALSE(duplicate.execute(*commands));
+}
+
+TEST(render_graph_transient_pool_reuses_matching_targets) {
+    rhi::NullDevice device;
+    rhi::RenderGraph graph(device);
+    graph.addResource(graphColour("hdr", true));
+    graph.addResource(graphColour("depth", true));
+
+    std::string error;
+    const rhi::TextureHandle first = graph.transientTexture("hdr", &error);
+    EXPECT_TRUE(static_cast<bool>(first));
+    // Same description -> same texture; that is what makes a per-frame graph allocation-free.
+    EXPECT_TRUE(graph.transientTexture("hdr") == first);
+    EXPECT_TRUE(graph.transientCount() == 1);
+    // A different resource gets its own entry even at the same size.
+    EXPECT_TRUE(graph.transientTexture("depth") != first);
+    EXPECT_TRUE(graph.transientCount() == 2);
+    // Imported resources are refused as transients rather than silently created.
+    EXPECT_TRUE(!static_cast<bool>(graph.transientTexture("scene.color", &error)));
+    EXPECT_TRUE(error.find("not a declared transient") != std::string::npos);
+
+    graph.clearTransients();
+    EXPECT_TRUE(graph.transientCount() == 0);
+    // The pool can be rebuilt after a resize/clear.
+    EXPECT_TRUE(static_cast<bool>(graph.transientTexture("hdr", &error)));
+}
+
+TEST(render_graph_preserves_declaration_order_for_independent_passes) {
+    rhi::NullDevice device;
+    rhi::RenderGraph graph(device);
+    graph.addResource(graphColour("a")).addResource(graphColour("b"));
+    std::vector<std::string> ran;
+    for (const char* name : {"sky", "grid", "overlay"}) {
+        graph.addPass(name, [&ran, name](rhi::PassContext&) { ran.push_back(name); })
+            .write("a")
+            .write("b");
+    }
+    std::string error;
+    EXPECT_TRUE(graph.compile(&error));
+    auto commands = device.createCmdList();
+    EXPECT_TRUE(graph.execute(*commands));
+    const std::vector<std::string> expected = {"sky", "grid", "overlay"};
+    EXPECT_TRUE(graph.order() == expected);
+    EXPECT_TRUE(ran == expected);
+}
+
+
+TEST(rhi_creates_color_framebuffers_and_rejects_wrong_attachment_types) {
+    rhi::NullDevice device;
+    std::string error;
+
+    rhi::TextureDesc colorDesc;
+    colorDesc.extent = rhi::Extent{32, 32};
+    colorDesc.format = rhi::Format::Rgba16f;
+    const rhi::TextureHandle color = device.createTexture(colorDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(color));
+
+    rhi::TextureDesc depthDesc;
+    depthDesc.extent = colorDesc.extent;
+    depthDesc.format = rhi::Format::Depth24;
+    const rhi::TextureHandle depth = device.createTexture(depthDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(depth));
+
+    // Color-only, depth-only and combined targets are all legal.
+    rhi::FramebufferDesc desc;
+    desc.extent = colorDesc.extent;
+    desc.color = color;
+    EXPECT_TRUE(static_cast<bool>(device.createFramebuffer(desc, &error)));
+    desc.depth = depth;
+    const rhi::FramebufferHandle both = device.createFramebuffer(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(both));
+
+    // The attachments must be the right kind of format.
+    rhi::FramebufferDesc swapped;
+    swapped.extent = colorDesc.extent;
+    swapped.color = depth;
+    EXPECT_FALSE(static_cast<bool>(device.createFramebuffer(swapped, &error)));
+    EXPECT_TRUE(error.find("color") != std::string::npos);
+    swapped.color = color;
+    swapped.depth = color;
+    EXPECT_FALSE(static_cast<bool>(device.createFramebuffer(swapped, &error)));
+    EXPECT_TRUE(error.find("depth") != std::string::npos);
+
+    rhi::FramebufferDesc empty;
+    empty.extent = colorDesc.extent;
+    EXPECT_FALSE(static_cast<bool>(device.createFramebuffer(empty, &error)));
+    EXPECT_TRUE(static_cast<bool>(both));
 }

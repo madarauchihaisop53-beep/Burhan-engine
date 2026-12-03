@@ -44,6 +44,9 @@ struct MockGl {
     int lastTexImageInternalFormat = 0;
     int texParameteriCalls = 0;
     int textureDeletions = 0;
+    int blendFuncCalls = 0;
+    int lastBlendSrc = 0;
+    int lastBlendDst = 0;
     int bufferDataCalls = 0;
     int bufferSubDataCalls = 0;
     int bufferDeletions = 0;
@@ -78,7 +81,11 @@ inline void DepthFunc(burhan::gl::Enum func) {
 inline void DepthMask(burhan::gl::Boolean flag) {
     m().events.push_back(std::string("depthmask:") + (flag != 0 ? "1" : "0"));
 }
-inline void BlendFunc(burhan::gl::Enum, burhan::gl::Enum) {}
+inline void BlendFunc(burhan::gl::Enum src, burhan::gl::Enum dst) {
+    ++m().blendFuncCalls;
+    m().lastBlendSrc = static_cast<int>(src);
+    m().lastBlendDst = static_cast<int>(dst);
+}
 inline void CullFace(burhan::gl::Enum mode) {
     m().events.push_back("cull:" + std::to_string(mode));
 }

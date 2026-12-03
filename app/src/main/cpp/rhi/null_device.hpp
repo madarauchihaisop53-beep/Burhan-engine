@@ -14,6 +14,8 @@
 namespace burhan {
 namespace rhi {
 
+class NullCmdList;
+
 class NullDevice final : public Device {
 public:
     explicit NullDevice(Capabilities caps = defaultCapabilities());
@@ -54,6 +56,9 @@ public:
     const std::vector<std::string>& calls() const { return calls_; }
     void clearCalls() { calls_.clear(); }
     int idleCalls() const { return idleCalls_; }
+    // The most recently created command list, for tests that want to inspect a frame after the
+    // renderer has recorded it. Not owned here (the caller holds the unique_ptr); null until created.
+    NullCmdList* lastCmdList() const { return lastCmdList_; }
     const TextureDesc* textureDesc(TextureHandle handle) const;
 
 private:
@@ -89,6 +94,7 @@ private:
     DeviceStats stats_{};
     std::vector<std::string> calls_;
     int idleCalls_ = 0;
+    NullCmdList* lastCmdList_ = nullptr;
 };
 
 }  // namespace rhi

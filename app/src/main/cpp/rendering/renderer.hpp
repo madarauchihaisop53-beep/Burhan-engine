@@ -23,6 +23,7 @@
 #include "rendering/gizmo.hpp"
 #include "rendering/gl_api.hpp"
 #include "rhi/cmd_list.hpp"
+#include "rhi/render_graph.hpp"
 #include "rhi/rhi.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
@@ -48,10 +49,16 @@ using TextureLookup = std::function<const GpuTexture*(AssetId)>;
 struct RenderSettings {
     bool shadowsEnabled = true;
     int shadowMapSize = 1024;
+    // Two cascades for now: near keeps contact detail, far keeps the horizon. Tier table (P1.4).
+    int shadowCascades = 2;
+    float shadowCascadeSplit = 0.12f;  // near cascade fraction of the shadow distance
     bool frustumCulling = true;
     bool drawGrid = true;
     bool drawAxes = true;
     bool drawSelectionBounds = true;
+    bool bloomEnabled = true;
+    float bloomThreshold = 1.0f;
+    float bloomStrength = 0.08f;
     float exposure = 1.0f;
     float ambientIntensity = 0.35f;
     glm::vec3 skyTop{0.055f, 0.09f, 0.16f};
@@ -80,6 +87,7 @@ struct RenderStats {
     int shadowCulled = 0;
     int triangles = 0;
     int pointLights = 0;
+    int shaderVariants = 0;
     bool shadowPass = false;
     double cpuMilliseconds = 0.0;
 };
@@ -93,8 +101,19 @@ public:
 
     // The RHI device resources are created through. Null before initialize().
     rhi::Device& device() { return *device_; }
+    // The command list the passes record into. Exposed for diagnostics/profiling/tests: a caller can
+    // inspect a NullCmdList after a headless frame without any GL context.
+    rhi::CmdList* commandList() { return cmdList_.get(); }
+    const rhi::CmdList* commandList() const { return cmdList_.get(); }
+    // The compiled frame graph (pass order, resource declarations). Null before initialize().
+    const rhi::RenderGraph& frameGraph() const { return *frameGraph_; }
 
+    // GL path: builds a GlDevice over the engine's function table and owns it. Fails with the
+    // backend's reason (missing entry points, incomplete framebuffer, ...).
     bool initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error);
+    // Backend-independent path (tests, future Vulkan/desktop): the caller owns `device` and must keep
+    // it alive until shutdown(). The renderer creates resources through it and holds no GL state.
+    bool initialize(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error);
     void shutdown();
     bool ready() const { return ready_; }
 
@@ -134,28 +153,60 @@ public:
     const GpuMesh& cylinderMesh() const { return cylinderMesh_; }
 
 private:
+    // Shared body of both initialize overloads; `device` is the backend the passes will use.
+    bool initializeDevice(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error);
+
     void drawSkyPass(const Camera& camera);
-    void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
+    void drawBloomPass();
+    void drawPostPass();
+    // Allocates the HDR colour/depth targets for the current viewport; falls back to the LDR
+    // default framebuffer when the device cannot provide them.
+    bool createSceneTargets(std::string* error);
+    bool createBloomTargets(std::string* error);
+    void destroySceneTargets();
+    bool hdrActive() const { return sceneColor_ && sceneFramebuffer_; }
+    void drawShadowPass(int cascade, const Camera& camera, const DirectionalLight& sun,
                         RenderStats* stats);
+    // Computes one light matrix per cascade from the camera's depth range. The near cascade covers
+    // [near, split] and the far cascade [split, far], so texel density follows what the player sees.
+    void computeShadowCascades(const Camera& camera, const glm::vec3& lightDirection,
+                               const AABB& sceneBounds);
     void drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
                         std::span<const PointLight> lights, const glm::mat4& lightMatrix,
                         const std::vector<uint8_t>& visible, RenderStats* stats);
     // Fills `visible` (one byte per draw item) with the camera frustum test.
     void computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible);
+    // Declares the frame's passes and their resource dependencies once. render() only updates the
+    // per-frame inputs and executes the compiled graph.
+    void buildFrameGraph();
     void drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color);
     void configureMaterialUniforms(const PbrMaterial& material);
+    int pbrVariantFor(const PbrMaterial& material) const;
+    bool bindPbrVariant(int variant, std::string* error);
 
     // Non-null after initialize(). Resources are created through it, not through gl::.
-    std::unique_ptr<rhi::Device> device_;
+    // `ownedDevice_` exists only on the GL path; `device_` is always the one the passes use.
+    rhi::Device* device_ = nullptr;
+    std::unique_ptr<rhi::Device> ownedDevice_;
+    // GL-only state: non-null exclusively on the GlDevice path, where it is the engine's
+    // compatibility accessor (Engine::glApi()). Null on the backend-independent path.
     const GlApi* gl_ = nullptr;
-    // Non-null after initialize(); the shadow pass states its pipeline through this instead of
-    // calling gl:: by hand. Resource creation still lives in the passes until P0.2c.
+    // Non-null after initialize(). Every pass states its pipeline and issues draws through it, so a
+    // non-GL backend (NullDevice in tests) runs the same frame code with no function table at all.
     std::unique_ptr<rhi::CmdList> cmdList_;
     bool ready_ = false;
 
+    // PBR variants: one program per texture-presence combination, compiled lazily. The shader keeps
+    // the same math; variants remove per-material branches from the fragment hot path.
+    // pbrShader_ is the default/no-texture variant and the fallback if a variant fails.
     Shader pbrShader_;
+    static constexpr int kPbrVariantCount = 16;
+    Shader pbrVariants_[kPbrVariantCount];
+    std::string pbrFragmentSource_;
+    int currentPbrVariant_ = -1;
+
     Shader shadowShader_;
     Shader unlitShader_;
     Shader skyShader_;
@@ -176,7 +227,32 @@ private:
     GpuTexture flatNormalTexture_;
     GpuTexture defaultMetalRoughTexture_;
 
-    ShadowMap shadowMap_;
+    static constexpr int kMaxShadowCascades = 2;
+    ShadowMap shadowMap_[kMaxShadowCascades];
+    glm::mat4 shadowCascadeMatrices_[kMaxShadowCascades]{glm::mat4(1.0f), glm::mat4(1.0f)};
+    float shadowCascadeSplits_[kMaxShadowCascades + 1]{0.0f, 0.0f, 0.0f};
+    int shadowCascadeCount_ = 0;
+
+    // HDR scene target + the post pass that resolves it to the window. The renderer falls back to
+    // an LDR direct-to-screen path if Rgba16f is unavailable; the previous frame never depended on
+    // a feature the backend cannot provide.
+    Shader postShader_;
+    Shader bloomShader_;
+    rhi::TextureHandle sceneColor_{};
+    rhi::TextureHandle sceneDepth_{};
+    rhi::FramebufferHandle sceneFramebuffer_{};
+    bool hdrAttempted_ = false;
+    int sceneWidth_ = 0;
+    int sceneHeight_ = 0;
+
+    // Half-resolution bloom ping-pong. Transient-in-spirit; graph-owned transients arrive with a
+    // graph API that can create framebuffers, so the renderer owns these explicitly for now.
+    static constexpr int kBloomTargets = 2;
+    rhi::TextureHandle bloomColor_[kBloomTargets]{};
+    rhi::FramebufferHandle bloomFramebuffer_[kBloomTargets]{};
+    int bloomWidth_ = 0;
+    int bloomHeight_ = 0;
+
     int viewportWidth_ = 1;
     int viewportHeight_ = 1;
 
@@ -185,6 +261,15 @@ private:
     TextureLookup textureLookup_;
     GlDeviceInfo deviceInfo_;
 
+    // Declared once in initializeDevice(); render() only updates the frame inputs below and executes
+    // the compiled order. Per-frame pointers keep the pass lambdas allocation-free.
+    std::unique_ptr<rhi::RenderGraph> frameGraph_;
+    const Camera* frameCamera_ = nullptr;
+    const DirectionalLight* frameSun_ = nullptr;
+    std::span<const PointLight> frameLights_{};
+    glm::mat4 frameLightMatrix_{1.0f};
+    bool frameUseShadows_ = false;
+    RenderStats* frameStats_ = nullptr;
     std::vector<DrawItem> drawList_;
     // One byte per draw item, reused across frames so the culling path stops allocating per frame.
     std::vector<uint8_t> visibility_;

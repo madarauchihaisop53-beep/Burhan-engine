@@ -12,6 +12,7 @@ uniform vec3 uSkyTop;
 uniform vec3 uSkyHorizon;
 uniform vec3 uGroundColor;
 uniform float uExposure;
+uniform int uHdr;
 
 void main() {
     vec4 world = uInvViewProj * vec4(vNdc, 1.0, 1.0);
@@ -25,7 +26,11 @@ void main() {
     // Subtle sun glow so the directional light direction is readable in the viewport.
     color += vec3(1.0, 0.92, 0.78) * 0.06 * pow(clamp(dot(dir, normalize(vec3(0.45, 0.55, 0.35))), 0.0, 1.0), 32.0);
 
-    color *= uExposure;
-    color = color / (color + vec3(1.0));
-    fragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);
+    if (uHdr == 0) {
+        color *= uExposure;
+        color = color / (color + vec3(1.0));
+        color = pow(color, vec3(1.0 / 2.2));
+    }
+    // HDR: linear output; post owns exposure, ACES and the sRGB encode.
+    fragColor = vec4(color, 1.0);
 }

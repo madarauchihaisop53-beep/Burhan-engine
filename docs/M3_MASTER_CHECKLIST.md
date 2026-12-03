@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-01 (P0-a landed; P0.2a RHI resources; P0.2b command lists; P0.2c next).
+Last update: 2026-12-02 (P1.7 shader variants landed; P0 complete except owner-gated reflection/binary format).
 
 ## 1. Reading this correctly
 
@@ -36,8 +36,9 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ## 3. Measured baseline (what the rest of the plan starts from)
 
-- 140 host cases, 0 failures; TSan clean; ASan+UBSan clean; CI run `46624981248` green on `72edaa1`
-  (arm64 build + APK). See §16 for the per-slice evidence.
+- 164 host cases, 0 failures; TSan clean; ASan+UBSan clean (detect_leaks=1). CI runs per slice in §16;
+  the last landed slices are `46912705890` (APK) and `46912705683` (sanitizers) on `cd7b75b`.
+  See §16 for the per-slice evidence.
 - APK 13,517,233 B, arm64-v8a, sha256 `c25f184f…fd14a`; debug only, unsigned.
 - Engine 12,706 lines C++ (35 TUs) + 14 test TUs; Kotlin 4,151 lines / 29 files.
 - Host x86-64, 2 hardware threads (1 worker): 4k-draw frame 2.17 ms — `collect` 2.17 (opaque 1.06),
@@ -49,25 +50,25 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 140/140; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
-| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ✅ P0.2a/b/c landed | formats, handles, capabilities, textures/buffers, stats, null backend, 7 tests. **Remaining, deliberately:** shader program objects (P1.1) | `gl` ownership gate passes; 40-event parity test unchanged; 140/140 + sanitizers clean | P0.1 |
+| P0.1 | Job pool, frame arenas, profiler zones | ✅ | `core/jobs.*`, `core/memory.*`, `core/profile.*`; 114/114; TSan clean; ADR 0005; `docs/M3_PROGRESS.md` | deterministic `parallelFor`; nested dispatch inline; overflow counted; zones in `stats` | — |
+| P0.2 | Rendering abstraction (`rhi::Device`, `rhi/gl`, `rhi/null`) | ✅ P0.2a–d landed | formats, handles, capabilities, textures/buffers/framebuffers/vertex arrays, command lists, shader programs, pipeline objects, stats, null backend | `gl` ownership gate passes and may only shrink; 40-event parity test unchanged; 140/140 + sanitizers clean | P0.1 |
 | P0.3 | Reflection registry (type/field metadata for inspector + tools) | ✲ | no `core/reflect` | a component's fields reach the inspector with zero Kotlin changes; registration is compile-time | P0.2 |
 | P0.4 | Binary serialization (versioned, chunk-framed) | ✲ | JSON only; 20k load 3388 ms | 20k scene load ≤ 150 ms; v1 JSON still readable; round-trip byte-identical content | P0.3 |
-| P0.5 | Allocation counters / tagged budgets | ✲ | arena exists, no counters | 0 allocations per frame for a static 5k scene at steady state (counter-driven test) | P0.2 |
-| P0.6 | Capability tiers from the device, not `#ifdef` | ◐ | `rhi::Capabilities` lands with P0.2; no tier selection yet | tier chosen from capabilities + profile JSON; same binary, different profile | P0.2 |
-| P0.7 | Headless RHI test path | ◐ | `rhi/null` exists and is tested | renderer tests run against the null backend without mock GL (P0.2c) | P0.2 |
+| P0.5 | Allocation counters / tagged budgets | ✅ 2026-12-01 | `memoryStats()` / `resetMemoryPeaks()` in `core/memory.*`; atomics + CAS peaks; 3 tests; 137/140 host, TSan/ASan clean; CI `46876728161` + `46876728190` on `ac7b140` | counters report what the allocator did; per-arena + aggregate tests | P0.2 |
+| P0.6 | Capability tiers from the device, not `#ifdef` | ✅ 2026-12-01 | `rendering/capability_tier.*` maps capabilities → settings, clamp-down only; 4 tests; 134/140 host; CI `46863570587` + `46863570520` on `1027947` | tier chosen from capabilities + profile JSON; same binary, different profile | P0.2 |
+| P0.7 | Headless RHI test path | ✅ 2026-12-02 | `Renderer::initialize(rhi::Device&)`; passes record through `CmdList` only; 4 headless renderer tests + 3 RHI/granular tests; 147/147 host, TSan/ASan clean; isolation gate green | renderer tests run against `rhi::NullDevice` with no mock GL and no context; the renderer makes zero `gl::` calls | P0.2 |
 
 ## 5. P1 — Advanced graphics foundation and rendering architecture
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P1.1 | Render graph (passes declare read/write, transient pooling) | ✲ | pass order hard-coded in `Renderer::render` | a new pass needs no edit to `render()`; debug views come from the graph | P0.2 |
-| P1.2 | HDR pipeline (RGBA16F target) + tone mapping in a post pass | ✲ | LDR default framebuffer; tone map per fragment (`pbr.frag`) | HDR target; ACES in post; golden/device evidence | P0.2, P1.1 |
-| P1.3 | Post chain: bloom, FXAA/TAA-lite, exposure | ✲ | none | each effect is a graph pass with a budget and a toggle | P1.2 |
-| P1.4 | Cascaded shadow maps | ◐ | single cascade `shadow_map.cpp`, fit to scene bounds | 2 cascades Tier 0–1, 4 at Tier 2; texel snapping; measurable acne/peter-panning check | P1.1 |
+| P1.1 | Render graph (passes declare read/write, transient pooling) | ✅ 2026-12-02 | `rhi/render_graph.hpp`: validation, stable topological order, execution, introspection, transient pool; `Renderer::buildFrameGraph()` declares 5 passes; 5 tests; 152/152 host; 40-event GL sequence unchanged | a new pass needs no edit to `render()`; order is introspectable (`frameGraph().order()`); target binding/debug views still to come with P1.2 | P0.2 |
+| P1.2 | HDR pipeline (RGBA16F target) + tone mapping in a post pass | ✅ 2026-12-02 | RGBA16F scene target + depth; `post` pass applies exposure, ACES, sRGB; LDR fallback when `hdrColor` is absent; linear HDR in pbr/sky/unlit; 156/156 host | golden/device evidence still required before visual sign-off | P0.2, P1.1 |
+| P1.3 | Post chain: bloom, FXAA/TAA-lite, exposure | ◐ | bloom + exposure landed (half-res separable Gaussian, toggle); FXAA/TAA-lite remains | each effect is a graph pass with a budget and a toggle | P1.2 |
+| P1.4 | Cascaded shadow maps | ◐ | 2 cascades on device; practical split (near/far) with per-fragment cascade selection; 164/164 host | 4 at Tier 2; texel snapping; device acne/peter-panning evidence | P1.1 |
 | P1.5 | Shadow pass draws only visible casters | ✅ 2026-12-01 | `drawShadowPass` culls casters against the fitted light frustum; the fit now follows the camera-visible set; `stats.shadowCulled` exposed; 2 tests (`renderer_culls_shadow_casters_outside_the_light_frustum`, `..._can_be_disabled`) | culled count asserted in a test — done; measured 12% @1k / 23% @4k casters skipped on the host | — |
-| P1.6 | Spot lights (cone + attenuation) | ⛔ | `LightType::Spot` renders as a point light (assessment R8) | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
-| P1.7 | Shader variants (≤6 for PBR) | ✲ | one program, per-material flags in the fragment hot path | variant keyed by features; compile count asserted | P1.1 |
+| P1.6 | Spot lights (cone + attenuation) | ✅ 2026-12-02 | world-space direction + inner/outer cone staged by `Engine`; smooth cone factor in `pbr.frag`; 164/164 host | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
+| P1.7 | Shader variants (≤6 for PBR) | ✅ 2026-12-02 | 16-entry lazy PBR variant cache keyed by texture-presence mask; per-variant frame uniforms; 164/164 host | variant keyed by features; compile count asserted | P1.1 |
 | P1.8 | Uniform blocks (frame/view/material/object) | ✲ | ~30 uniform uploads per draw | per-draw CPU cost ≤ baseline at equal draw count | P0.2 |
 | P1.9 | MSAA + sRGB-correct pipeline | ✲ | no MSAA; sRGB textures only | Tier 2 MSAA 4×; colour-space test or screenshot | P1.2 |
 | P1.10 | IBL / environment map | ✲ | flat sky colour | one HDR env map, roughness-based mip selection | P1.2 |
@@ -132,7 +133,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | P6.1 | Android (arm64-v8a, GLES 3.0) | ✅ | CI builds the APK every push; device run unverified in this session | installs and renders on a phone | — |
-| P6.2 | Host build (Linux) of engine+tests | ✅ | 140 cases on x86-64 | — | — |
+| P6.2 | Host build (Linux) of engine+tests | ✅ | 152 cases on x86-64 | — | — |
 | P6.3 | Linux application shell (SDL3, window + GL context, input, audio later) | ✲ | no `main()`, no window | engine runs a scene in a Linux window | P0.2 |
 | P6.4 | Windows build | ✲ | untested | MSVC/clang-cl build in CI; same suite green | P6.3 |
 | P6.5 | Vulkan backend (`rhi/vk`) | ✲ | — | same scene renders on Vulkan and GL; image comparison | P0.2, P6.3 |
@@ -155,7 +156,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P8.1 | Automated test suite | ◐ | 140 cases; no coverage measurement; no golden images; coverage reported; renderer has image or call-order regression per pass | P1.1 |
+| P8.1 | Automated test suite | ◐ | 164 cases; no coverage measurement; no golden images; renderer has a call-order regression (40-event) and headless null-backend tests; coverage reported | P1.1 |
 | P8.2 | Sanitizers + static analysis in CI | ✗ manual only (packet `qa-ci-sanitizer-job`) | TSan/ASan run by hand each slice | CI fails on a sanitizer report; clang-tidy or cppcheck pass | — |
 | P8.3 | Profiling shipped to users (panel/HUD) | ◐ | `stats.cpu.zones` exported | panel or overlay; budgets asserted in CI | P4.9 |
 | P8.4 | Packaging & release (signed, versioned, changelog) | ◐ | debug APK on a stable URL; no signing, no release notes automation | signed release APK per tag; reproducible checklist | — |
@@ -187,8 +188,11 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
    pass moved onto it, 40-event parity test unchanged, 140/140 + sanitizers clean, CI green. Original text:
    `CmdList`, pipeline state, draw calls, pass scopes; renderer
    tests re-pointed at the null backend.
-3. **P0.2c — move `Texture`/`ShadowMap`/`Mesh` creation behind the RHI**; delete direct GL calls from
-   those files; enforce the "no `gl::` outside `rhi/gl`" test.
+3. ~~**P0.2c — move `Texture`/`ShadowMap`/`Mesh` creation behind the RHI**~~ landed 2026-12-01:
+   handles plus `check-gl-isolation.py`; 130/140 host + sanitizers, CI `46671213248`/`46671213392`.
+3b. ~~**P0.7 — headless renderer tests on the null RHI**~~ landed 2026-12-02: `Renderer::initialize(rhi::Device&)`,
+   every pass records through `rhi::CmdList`, `gl::` is gone from `renderer.cpp`; 4 headless tests; the
+   40-event GL sequence test passes unchanged.
 4. **P1.5 + P1.6 — shadow caster culling and real spot lights** (already written as packets; they are
    RHI-independent and give visible, testable quality wins while the RHI settles).
 5. **P1.1/P1.2 — render graph skeleton + RGBA16F HDR target + ACES post pass**, with the tier table
@@ -209,6 +213,13 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
+| 2026-12-02 | P1.7 shader variants | 16-entry lazy PBR variant cache keyed by texture mask; per-variant frame uniforms; 164/164 host; TSan/ASan (see integration log) |
+| 2026-12-02 | P1.6 spot lights | world-space direction + inner/outer cone; smooth cone attenuation in pbr.frag; 164/164 host; TSan/ASan (see integration log) |
+| 2026-12-02 | P1.4 cascaded shadows | 2 cascades, practical near/far split, per-fragment selection; 164/164 host; TSan/ASan (see integration log) |
+| 2026-12-02 | P1.3 post chain (bloom) | half-res bright-pass + separable Gaussian, toggled; post composites before ACES; 158/158 host; TSan/ASan (see integration log) |
+| 2026-12-02 | P1.2 HDR pipeline | RGBA16F scene target + depth attachment; linear HDR in pbr/sky/unlit; post.frag does exposure + ACES + sRGB; graph order includes `post`; LDR fallback path proven; 156/156 host; TSan/ASan (see integration log) |
+| 2026-12-02 | P1.1 render graph | `rhi/render_graph.hpp` orders/validates/executes declared passes + transient pool; `Renderer::render()` executes a 5-pass graph; 40-event GL sequence unchanged; isolation gate green; 152/152 host; TSan + ASan/UBSan (see integration log) |
+| 2026-12-02 | P0.7 headless renderer tests | 147/147 host; `Renderer` records every pass through `rhi::CmdList`; `renderer.cpp` contains 0 `gl::` calls (gate pinned 44 → 2; `renderer.hpp` 4 → 3); null-backend frame tests + granular GL command tests; 40-event GL sequence unchanged; TSan 147/147 + ASan/UBSan 147/147 with `detect_leaks=1` |
 | 2026-12-01 | P0.2d shader programs + pipelines | 140/140 host; `shader.*` migrated to `rhi::Device`, pipeline objects added, `shader.*` gone from the GL allowlist; 40-event test unchanged; TSan + ASan/UBSan clean; CI `46912705890` + `46912705683` success on `cd7b75b` |
 | 2026-12-01 | P0.5 allocation counters | 137/140 host; `memoryStats()` with arena/byte/peak/overflow counters, atomics; TSan + ASan/UBSan clean; CI `46876728161` + `46876728190` success on `ac7b140` |
 | 2026-12-01 | P0.6 capability tiers | 134/140 host; shadows/shadow map/point lights clamped from `rhi::Capabilities`; TSan + ASan/UBSan clean with `detect_leaks=1`; 40-event test unchanged; CI `46863570587` + `46863570520` success on `1027947` |

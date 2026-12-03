@@ -23,6 +23,10 @@ struct PointLight {
     glm::vec3 color{1.0f};
     float range = 10.0f;
     float intensity = 4.0f;
+    // Spot data. `spotAngleDegrees >= 179` means a point light: no cone, same attenuation.
+    glm::vec3 direction{0.0f, -1.0f, 0.0f};
+    float spotAngleDegrees = 180.0f;
+    float spotInnerAngleDegrees = 0.0f;  // 0 = derive from outer for a soft edge
 };
 
 class ShadowMap {

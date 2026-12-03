@@ -33,7 +33,7 @@ enum class Format : uint8_t {
     Depth16,
     Depth24,
     Depth32f,
-    Rgba16f,  // reserved for the P1 HDR target; unavailable until the constant lands
+    Rgba16f,  // linear half-float HDR scene target
     Count
 };
 
@@ -103,9 +103,10 @@ struct BufferDesc {
     bool dynamic = false;
 };
 
-// A depth attachment alone is what the shadow pass needs; colour attachments arrive with the deferred
-// graph in P1.3.
+// A framebuffer with an optional colour target and an optional depth target. The shadow map uses
+// depth only; the HDR scene target uses both. At least one attachment is required.
 struct FramebufferDesc {
+    TextureHandle color;
     TextureHandle depth;
     Extent extent{};
 };
@@ -132,12 +133,20 @@ enum class CompareOp : std::uint8_t { Never, Less, Equal, Lequal, Greater, Noteq
 
 enum class CullMode : std::uint8_t { None, Front, Back };
 
+// The four blend factors the engine's GL ES 3.0 table can express. A wider set belongs with the
+// backend that can actually honour it; listing factors with no constant would be a false capability.
+enum class BlendFactor : std::uint8_t { Zero, One, SrcAlpha, OneMinusSrcAlpha };
+
+enum class FrontFace : std::uint8_t { CounterClockwise, Clockwise };
+
 // Plain data: comparison is the API, so a backend can skip redundant work when it is allowed to.
 struct PipelineState {
     bool depthTest = true;
     bool depthWrite = true;
     CompareOp depthCompare = CompareOp::Less;
     bool blend = false;
+    BlendFactor blendSrc = BlendFactor::SrcAlpha;
+    BlendFactor blendDst = BlendFactor::OneMinusSrcAlpha;
     CullMode cull = CullMode::Back;
     bool polygonOffset = false;
     float polygonOffsetFactor = 0.0f;
@@ -177,6 +186,9 @@ struct Capabilities {
     int maxTextureUnits = 0;
     bool depthTextures = false;
     bool instancing = false;
+    // Rgba16f render targets. GL ES 3.0 does not guarantee float colour attachments on every
+    // device, so the renderer tries and falls back to LDR rather than assuming.
+    bool hdrColor = false;
 };
 
 struct DeviceStats {

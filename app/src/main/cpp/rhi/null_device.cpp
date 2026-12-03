@@ -16,6 +16,7 @@ Capabilities NullDevice::defaultCapabilities() {
     caps.maxTextureUnits = 16;
     caps.depthTextures = true;
     caps.instancing = true;
+    caps.hdrColor = true;
     return caps;
 }
 
@@ -119,8 +120,16 @@ FramebufferHandle NullDevice::createFramebuffer(const FramebufferDesc& desc, std
         calls_.push_back("createFramebuffer rejected");
         return FramebufferHandle{0};
     }
-    const TextureSlot* depth = textures_.find(desc.depth.id);
-    if (depth == nullptr) {
+    const TextureSlot* color = desc.color ? textures_.find(desc.color.id) : nullptr;
+    if (desc.color && color == nullptr) {
+        if (error != nullptr) {
+            *error = "framebuffer color texture is stale";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    const TextureSlot* depth = desc.depth ? textures_.find(desc.depth.id) : nullptr;
+    if (desc.depth && depth == nullptr) {
         if (error != nullptr) {
             *error = "framebuffer depth texture is stale";
         }
@@ -128,9 +137,16 @@ FramebufferHandle NullDevice::createFramebuffer(const FramebufferDesc& desc, std
         return FramebufferHandle{0};
     }
     // Same rejection as the GL backend: a colour texture is not a depth attachment.
-    if (!formatInfo(depth->desc.format).depth) {
+    if (depth != nullptr && !formatInfo(depth->desc.format).depth) {
         if (error != nullptr) {
             *error = "framebuffer depth attachment must be a depth format";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    if (color != nullptr && formatInfo(color->desc.format).depth) {
+        if (error != nullptr) {
+            *error = "framebuffer color attachment must be a color format";
         }
         calls_.push_back("createFramebuffer rejected");
         return FramebufferHandle{0};
@@ -200,7 +216,11 @@ bool NullDevice::destroyVertexArray(VertexArrayHandle handle) {
     return true;
 }
 
-std::unique_ptr<CmdList> NullDevice::createCmdList() { return std::make_unique<NullCmdList>(); }
+std::unique_ptr<CmdList> NullDevice::createCmdList() {
+    auto commands = std::make_unique<NullCmdList>();
+    lastCmdList_ = commands.get();
+    return commands;
+}
 
 
 ShaderHandle NullDevice::createShaderProgram(const ShaderProgramDesc& desc, std::string* error) {

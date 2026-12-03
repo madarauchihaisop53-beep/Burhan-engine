@@ -53,22 +53,19 @@ void Renderer::setViewport(int width, int height) {
     viewportHeight_ = std::max(1, height);
     // Apply immediately when the context already exists so a live window resize does
     // not wait for the next frame (the editor resizes while playing).
-    if (ready_ && gl_ != nullptr) {
-        gl_->Viewport(0, 0, viewportWidth_, viewportHeight_);
+    if (ready_ && cmdList_ != nullptr) {
+        cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
+        if (hdrAttempted_ && (sceneWidth_ != viewportWidth_ || sceneHeight_ != viewportHeight_)) {
+            std::string targetError;
+            if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+                BURHAN_WARN(kTag, "HDR target resize failed: " << targetError);
+                destroySceneTargets();
+            }
+        }
     }
 }
 
 bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error) {
-    if (!gl.complete()) {
-        int missingCount = 0;
-        const char* firstMissing = nullptr;
-        gl.missing(&missingCount, &firstMissing);
-        if (error != nullptr) {
-            *error = "OpenGL ES entry points missing (" + std::to_string(missingCount) + ", first: " +
-                     (firstMissing ? firstMissing : "?") + ")";
-        }
-        return false;
-    }
     gl_ = &gl;
     // The table is never mutated through the device; it is a struct of function pointers.
     auto glDevice = std::make_unique<rhi::GlDevice>(const_cast<GlApi*>(gl_));
@@ -77,12 +74,40 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         if (error != nullptr) {
             *error = "rhi device: " + deviceError;
         }
-        device_.reset();
         gl_ = nullptr;
         return false;
     }
-    device_ = std::move(glDevice);
+    // Own the device before any resource is created: if initialisation fails halfway, shutdown()
+    // releases what was built and the pointer can never dangle.
+    ownedDevice_ = std::move(glDevice);
+    device_ = ownedDevice_.get();
+    if (!initializeDevice(*device_, provider, error)) {
+        shutdown();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::initialize(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error) {
+    ownedDevice_.reset();
+    gl_ = nullptr;
+    if (!initializeDevice(device, provider, error)) {
+        shutdown();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider& provider,
+                                std::string* error) {
+    device_ = &device;
     cmdList_ = device_->createCmdList();
+    if (cmdList_ == nullptr) {
+        if (error != nullptr) {
+            *error = "rhi device could not create a command list";
+        }
+        return false;
+    }
     // Capabilities are data, not decoration: clamp the requested settings to what this device can do.
     std::string tierNotes;
     const CapabilityClamp clamp = applyCapabilityTier(device_->capabilities(), &settings_, &tierNotes);
@@ -90,9 +115,14 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         BURHAN_INFO(kTag, "capability tier: " << clamp.describe());
     }
     shaderProvider_ = provider;
-    deviceInfo_ = queryGlDeviceInfo(gl);
-    BURHAN_INFO(kTag, "GL " << deviceInfo_.version << " / " << deviceInfo_.renderer << " (max texture "
-                            << deviceInfo_.maxTextureSize << ")");
+    const rhi::Capabilities& caps = device_->capabilities();
+    deviceInfo_.vendor = caps.vendor;
+    deviceInfo_.renderer = caps.renderer;
+    deviceInfo_.version = caps.version;
+    deviceInfo_.maxTextureSize = caps.maxTextureSize;
+    deviceInfo_.valid = !caps.version.empty();
+    BURHAN_INFO(kTag, device_->backendName() << ": " << deviceInfo_.version << " / "
+                      << deviceInfo_.renderer << " (max texture " << deviceInfo_.maxTextureSize << ")");
 
     auto buildShader = [&](Shader& shader, const char* vs, const char* fs, std::string* err) {
         std::string vsSource;
@@ -117,11 +147,21 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
     if (!buildShader(pbrShader_, "pbr.vert", "pbr.frag", &shaderError) ||
         !buildShader(shadowShader_, "shadow.vert", "shadow.frag", &shaderError) ||
         !buildShader(unlitShader_, "unlit.vert", "unlit.frag", &shaderError) ||
-        !buildShader(skyShader_, "sky.vert", "sky.frag", &shaderError)) {
+        !buildShader(skyShader_, "sky.vert", "sky.frag", &shaderError) ||
+        !buildShader(postShader_, "post.vert", "post.frag", &shaderError) ||
+        !buildShader(bloomShader_, "post.vert", "bloom.frag", &shaderError)) {
         if (error != nullptr) {
             *error = shaderError;
         }
         BURHAN_ERROR(kTag, shaderError);
+        return false;
+    }
+
+    // The PBR variant cache recompiles this source with feature macros; keep the unmodified text.
+    if (!loadShaderSource(provider, "pbr.frag", &pbrFragmentSource_)) {
+        if (error != nullptr) {
+            *error = "shader source not found: pbr.frag";
+        }
         return false;
     }
 
@@ -170,31 +210,262 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
         return false;
     }
 
+    shadowCascadeCount_ = std::max(1, std::min(settings_.shadowCascades, kMaxShadowCascades));
     if (settings_.shadowsEnabled) {
         std::string shadowError;
-        if (!shadowMap_.create(*device_, settings_.shadowMapSize, &shadowError)) {
-            // Shadows are an enhancement: the viewport must still render without them.
-            BURHAN_WARN(kTag, "shadow map unavailable: " << shadowError);
-            settings_.shadowsEnabled = false;
+        for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            if (!shadowMap_[cascade].create(*device_, settings_.shadowMapSize, &shadowError)) {
+                // Shadows are an enhancement: the viewport must still render without them.
+                BURHAN_WARN(kTag, "shadow map unavailable: " << shadowError);
+                settings_.shadowsEnabled = false;
+                break;
+            }
         }
     }
 
+    // HDR target. Failure is not fatal: the renderer falls back to the LDR direct path and the
+    // tests still exercise the same frame graph.
+    std::string targetError;
+    if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+        BURHAN_WARN(kTag, "HDR target unavailable: " << targetError);
+        destroySceneTargets();
+    }
+    hdrAttempted_ = true;
+
+    buildFrameGraph();
     ready_ = true;
     BURHAN_INFO(kTag, "renderer ready");
     return true;
 }
 
+bool Renderer::createSceneTargets(std::string* error) {
+    destroySceneTargets();
+    if (device_ == nullptr) {
+        if (error != nullptr) {
+            *error = "no device";
+        }
+        return false;
+    }
+    rhi::TextureDesc colorDesc;
+    colorDesc.extent = rhi::Extent{viewportWidth_, viewportHeight_};
+    colorDesc.format = rhi::Format::Rgba16f;
+    colorDesc.renderTarget = true;
+    colorDesc.linear = true;
+    sceneColor_ = device_->createTexture(colorDesc, error);
+    if (!sceneColor_) {
+        return false;
+    }
+    rhi::TextureDesc depthDesc;
+    depthDesc.extent = colorDesc.extent;
+    depthDesc.format = rhi::Format::Depth24;
+    depthDesc.renderTarget = true;
+    sceneDepth_ = device_->createTexture(depthDesc, error);
+    if (!sceneDepth_) {
+        return false;
+    }
+    rhi::FramebufferDesc framebufferDesc;
+    framebufferDesc.color = sceneColor_;
+    framebufferDesc.depth = sceneDepth_;
+    framebufferDesc.extent = colorDesc.extent;
+    sceneFramebuffer_ = device_->createFramebuffer(framebufferDesc, error);
+    if (!sceneFramebuffer_) {
+        return false;
+    }
+    sceneWidth_ = viewportWidth_;
+    sceneHeight_ = viewportHeight_;
+    return true;
+}
+
+void Renderer::destroySceneTargets() {
+    if (device_ == nullptr) {
+        sceneColor_ = {};
+        sceneDepth_ = {};
+        sceneFramebuffer_ = {};
+        return;
+    }
+    if (sceneFramebuffer_) {
+        device_->destroyFramebuffer(sceneFramebuffer_);
+        sceneFramebuffer_ = {};
+    }
+    if (sceneColor_) {
+        device_->destroyTexture(sceneColor_);
+        sceneColor_ = {};
+    }
+    if (sceneDepth_) {
+        device_->destroyTexture(sceneDepth_);
+        sceneDepth_ = {};
+    }
+    sceneWidth_ = 0;
+    sceneHeight_ = 0;
+    for (int i = 0; i < kBloomTargets; ++i) {
+        if (device_ != nullptr && bloomFramebuffer_[i]) {
+            device_->destroyFramebuffer(bloomFramebuffer_[i]);
+        }
+        if (device_ != nullptr && bloomColor_[i]) {
+            device_->destroyTexture(bloomColor_[i]);
+        }
+        bloomFramebuffer_[i] = {};
+        bloomColor_[i] = {};
+    }
+    bloomWidth_ = 0;
+    bloomHeight_ = 0;
+}
+
+bool Renderer::createBloomTargets(std::string* error) {
+    bloomWidth_ = std::max(1, viewportWidth_ / 2);
+    bloomHeight_ = std::max(1, viewportHeight_ / 2);
+    for (int i = 0; i < kBloomTargets; ++i) {
+        rhi::TextureDesc colorDesc;
+        colorDesc.extent = rhi::Extent{bloomWidth_, bloomHeight_};
+        colorDesc.format = rhi::Format::Rgba16f;
+        colorDesc.renderTarget = true;
+        colorDesc.linear = true;
+        bloomColor_[i] = device_->createTexture(colorDesc, error);
+        if (!bloomColor_[i]) {
+            return false;
+        }
+        rhi::FramebufferDesc framebufferDesc;
+        framebufferDesc.color = bloomColor_[i];
+        framebufferDesc.extent = colorDesc.extent;
+        bloomFramebuffer_[i] = device_->createFramebuffer(framebufferDesc, error);
+        if (!bloomFramebuffer_[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Renderer::buildFrameGraph() {
+    frameGraph_ = std::make_unique<rhi::RenderGraph>(*device_);
+
+    // Imported resources: named, owned elsewhere (the swapchain, the shadow map). The graph needs
+    // them to order passes; target binding stays with the passes until the HDR target (P1.2).
+    rhi::GraphResource color;
+    color.name = "scene.color";
+    color.format = hdrActive() ? rhi::Format::Rgba16f : rhi::Format::Rgba8Unorm;
+    color.extent = rhi::Extent{viewportWidth_, viewportHeight_};
+    rhi::GraphResource depth;
+    depth.name = "scene.depth";
+    depth.format = rhi::Format::Depth24;
+    depth.extent = color.extent;
+    rhi::GraphResource shadow;
+    shadow.name = "shadow.depth";
+    shadow.format = rhi::Format::Depth24;
+    shadow.extent = rhi::Extent{settings_.shadowMapSize, settings_.shadowMapSize};
+    frameGraph_->addResource(color).addResource(depth).addResource(shadow);
+
+    // Declaration order is intentional: it is the order the renderer has always used, and the
+    // graph's stable topological sort must reproduce it (the 40-event test is the check).
+    frameGraph_->addPass("sky", [this](rhi::PassContext&) {
+                   drawSkyPass(*frameCamera_);
+               })
+        .write("scene.color")
+        .write("scene.depth");
+
+    frameGraph_->addPass("shadow.directional", [this](rhi::PassContext&) {
+                   if (!frameUseShadows_) {
+                       return;
+                   }
+                   // Fit the light box to what the camera can actually see, not to the whole scene:
+                   // a box covering casters 8 km away spends its texels on nothing. Casters outside
+                   // the fitted box are then culled in drawShadowPass.
+                   //
+                   // Trade-off, stated because it is real: an occluder just outside the camera
+                   // frustum can no longer cast into the visible area. Cascades (P1.4) remove that
+                   // limitation; until then the box follows the visible set and the culling flag
+                   // turns the whole behaviour off.
+                   AABB sceneBounds;
+                   for (size_t index = 0; index < drawList_.size(); ++index) {
+                       if (settings_.frustumCulling && index < visibility_.size() &&
+                           visibility_[index] == 0) {
+                           continue;
+                       }
+                       const AABB world =
+                           transformAABB(drawList_[index].mesh->bounds(), drawList_[index].model);
+                       if (world.valid) {
+                           sceneBounds.grow(world.min);
+                           sceneBounds.grow(world.max);
+                       }
+                   }
+                   if (!sceneBounds.valid) {
+                       for (const auto& item : drawList_) {
+                           const AABB world = transformAABB(item.mesh->bounds(), item.model);
+                           if (world.valid) {
+                               sceneBounds.grow(world.min);
+                               sceneBounds.grow(world.max);
+                           }
+                       }
+                   }
+                   computeShadowCascades(*frameCamera_, frameSun_->direction, sceneBounds);
+                   BURHAN_PROFILE("shadow");
+                   for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+                       drawShadowPass(cascade, *frameCamera_, *frameSun_, frameStats_);
+                   }
+               })
+        .write("shadow.depth");
+
+    frameGraph_->addPass("opaque", [this](rhi::PassContext&) {
+                   BURHAN_PROFILE("opaque");
+                   drawOpaquePass(*frameCamera_, *frameSun_, frameLights_, frameLightMatrix_,
+                                  visibility_, frameStats_);
+               })
+        .read("shadow.depth")
+        .read("scene.depth")
+        .write("scene.color");
+
+    frameGraph_->addPass("grid", [this](rhi::PassContext&) {
+                   drawGridPass(*frameCamera_, frameCamera_->viewProjectionMatrix(), frameStats_);
+               })
+        .read("scene.depth")
+        .write("scene.color");
+
+    frameGraph_->addPass("overlay", [this](rhi::PassContext&) {
+                   BURHAN_PROFILE("overlay");
+                   drawOverlayPass(*frameCamera_, frameCamera_->viewProjectionMatrix(), frameStats_);
+               })
+        .read("scene.depth")
+        .write("scene.color");
+
+    if (hdrActive()) {
+        if (bloomWidth_ > 0) {
+            frameGraph_->addPass("bloom", [this](rhi::PassContext&) {
+                           BURHAN_PROFILE("bloom");
+                           drawBloomPass();
+                       })
+                .read("scene.color");
+        }
+        // The HDR resolve: the only pass that writes the window. It reads the linear scene target
+        // and produces the display-referred image.
+        frameGraph_->addPass("post", [this](rhi::PassContext&) {
+                       BURHAN_PROFILE("post");
+                       drawPostPass();
+                   })
+            .read("scene.color");
+    }
+
+    std::string graphError;
+    if (!frameGraph_->compile(&graphError)) {
+        BURHAN_ERROR(kTag, "render graph: " << graphError);
+        frameGraph_.reset();
+    }
+}
+
 Renderer::~Renderer() = default;
 
 void Renderer::shutdown() {
-    if (gl_ == nullptr) {
+    if (device_ == nullptr && cmdList_ == nullptr && !ownedDevice_) {
         return;
     }
-    const GlApi& gl = *gl_;
     pbrShader_.destroy();
+    for (auto& variant : pbrVariants_) {
+        variant.destroy();
+    }
     shadowShader_.destroy();
     unlitShader_.destroy();
     skyShader_.destroy();
+    postShader_.destroy();
+    bloomShader_.destroy();
+    destroySceneTargets();
     cubeMesh_.destroy();
     sphereMesh_.destroy();
     planeMesh_.destroy();
@@ -209,11 +480,15 @@ void Renderer::shutdown() {
     whiteTexture_.destroy();
     flatNormalTexture_.destroy();
     defaultMetalRoughTexture_.destroy();
-    shadowMap_.destroy();
+    for (auto& shadowMap : shadowMap_) {
+        shadowMap.destroy();
+    }
     drawList_.clear();
+    frameGraph_.reset();
     ready_ = false;
     cmdList_.reset();
-    device_.reset();
+    ownedDevice_.reset();
+    device_ = nullptr;
     gl_ = nullptr;
 }
 
@@ -225,23 +500,67 @@ void Renderer::submit(const DrawItem& item) {
     }
 }
 
+int Renderer::pbrVariantFor(const PbrMaterial& material) const {
+    int variant = 0;
+    if (material.baseColorTexture != 0) variant |= 1;
+    if (material.normalTexture != 0) variant |= 2;
+    if (material.metallicRoughnessTexture != 0) variant |= 4;
+    if (material.emissiveTexture != 0) variant |= 8;
+    return variant;
+}
+
+bool Renderer::bindPbrVariant(int variant, std::string* error) {
+    if (variant == currentPbrVariant_) {
+        return true;
+    }
+    if (variant < 0 || variant >= kPbrVariantCount) {
+        return false;
+    }
+    if (!pbrVariants_[variant].valid()) {
+        // Inject feature defines after the #version line, preserving the rest of the source.
+        std::string source = pbrFragmentSource_;
+        const size_t lineEnd = source.find('\n');
+        std::string defines = "\n#define HAS_BASE_COLOR_TEX " + std::to_string((variant & 1) ? 1 : 0) +
+                              "\n#define HAS_NORMAL_TEX " + std::to_string((variant & 2) ? 1 : 0) +
+                              "\n#define HAS_METAL_ROUGH_TEX " + std::to_string((variant & 4) ? 1 : 0) +
+                              "\n#define HAS_EMISSIVE_TEX " + std::to_string((variant & 8) ? 1 : 0) + "\n";
+        source.insert(lineEnd == std::string::npos ? source.size() : lineEnd + 1, defines);
+        std::string vertexSource;
+        if (!loadShaderSource(shaderProvider_, "pbr.vert", &vertexSource)) {
+            if (error != nullptr) *error = "pbr.vert missing";
+            return false;
+        }
+        std::string shaderError;
+        if (!pbrVariants_[variant].build(*device_, vertexSource, source, &shaderError, "pbr-variant")) {
+            if (error != nullptr) *error = shaderError;
+            return false;
+        }
+    }
+    pbrVariants_[variant].bind(*device_);
+    currentPbrVariant_ = variant;
+    return true;
+}
+
 void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
-    const GlApi& gl = *gl_;
     const GpuTexture* baseColor = textureLookup_ ? textureLookup_(material.baseColorTexture) : nullptr;
     const GpuTexture* normal = textureLookup_ ? textureLookup_(material.normalTexture) : nullptr;
     const GpuTexture* metalRough = textureLookup_ ? textureLookup_(material.metallicRoughnessTexture) : nullptr;
     const GpuTexture* emissive = textureLookup_ ? textureLookup_(material.emissiveTexture) : nullptr;
 
-    pbrShader_.setVec3(*device_, "uBaseColorFactor", material.baseColor);
-    pbrShader_.setFloat(*device_, "uMetallic", material.metallic);
-    pbrShader_.setFloat(*device_, "uRoughness", material.roughness);
-    pbrShader_.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
-    pbrShader_.setFloat(*device_, "uOpacity", material.opacity);
-
-    pbrShader_.setInt(*device_, "uHasBaseColorTex", baseColor ? 1 : 0);
-    pbrShader_.setInt(*device_, "uHasNormalTex", normal ? 1 : 0);
-    pbrShader_.setInt(*device_, "uHasMetalRoughTex", metalRough ? 1 : 0);
-    pbrShader_.setInt(*device_, "uHasEmissiveTex", emissive ? 1 : 0);
+    if (currentPbrVariant_ >= 0) {
+        Shader& active = pbrVariants_[currentPbrVariant_];
+        active.setVec3(*device_, "uBaseColorFactor", material.baseColor);
+        active.setFloat(*device_, "uMetallic", material.metallic);
+        active.setFloat(*device_, "uRoughness", material.roughness);
+        active.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
+        active.setFloat(*device_, "uOpacity", material.opacity);
+        // Variants compile the texture path in; the flags are still set for compatibility with
+        // tools that introspect uniforms.
+        active.setInt(*device_, "uHasBaseColorTex", baseColor ? 1 : 0);
+        active.setInt(*device_, "uHasNormalTex", normal ? 1 : 0);
+        active.setInt(*device_, "uHasMetalRoughTex", metalRough ? 1 : 0);
+        active.setInt(*device_, "uHasEmissiveTex", emissive ? 1 : 0);
+    }
 
     (baseColor ? *baseColor : whiteTexture_).bind(*cmdList_, 0);
     (normal ? *normal : flatNormalTexture_).bind(*cmdList_, 1);
@@ -250,10 +569,9 @@ void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
 }
 
 void Renderer::drawSkyPass(const Camera& camera) {
-    const GlApi& gl = *gl_;
-    gl.Disable(gl::kDepthTest);
-    gl.DepthMask(0);
-    gl.Disable(gl::kCullFace);
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
     skyShader_.bind(*device_);
     const glm::mat4 invViewProj = glm::inverse(camera.viewProjectionMatrix());
     skyShader_.setMat4(*device_, "uInvViewProj", invViewProj);
@@ -262,9 +580,64 @@ void Renderer::drawSkyPass(const Camera& camera) {
     skyShader_.setVec3(*device_, "uSkyHorizon", settings_.skyHorizon);
     skyShader_.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
     skyShader_.setFloat(*device_, "uExposure", settings_.exposure);
+    skyShader_.setInt(*device_, "uHdr", hdrActive() ? 1 : 0);
     fullscreenMesh_.draw(*cmdList_);
-    gl.DepthMask(1);
-    gl.Enable(gl::kDepthTest);
+    cmdList_->setDepthWrite(true);
+    cmdList_->setDepthTest(true);
+}
+
+void Renderer::drawBloomPass() {
+    if (!settings_.bloomEnabled) {
+        return;  // the pass stays in the compiled graph; a disabled effect simply does no work
+    }
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(false);
+    bloomShader_.bind(*device_);
+    bloomShader_.setInt(*device_, "uSource", 0);
+    bloomShader_.setFloat(*device_, "uThreshold", settings_.bloomThreshold);
+    const float texelX = 1.0f / static_cast<float>(std::max(1, bloomWidth_));
+    const float texelY = 1.0f / static_cast<float>(std::max(1, bloomHeight_));
+    bloomShader_.setVec2(*device_, "uTexel", glm::vec2(texelX, texelY));
+
+    // Bright-pass extraction at half resolution.
+    cmdList_->bindFramebuffer(bloomFramebuffer_[0]);
+    cmdList_->setViewport(0, 0, bloomWidth_, bloomHeight_);
+    cmdList_->bindTexture(0, sceneColor_);
+    bloomShader_.setInt(*device_, "uMode", 0);
+    fullscreenMesh_.draw(*cmdList_);
+    // Separable Gaussian: horizontal then vertical. Two passes, one per target.
+    cmdList_->bindFramebuffer(bloomFramebuffer_[1]);
+    cmdList_->bindTexture(0, bloomColor_[0]);
+    bloomShader_.setInt(*device_, "uMode", 1);
+    fullscreenMesh_.draw(*cmdList_);
+    cmdList_->bindFramebuffer(bloomFramebuffer_[0]);
+    cmdList_->bindTexture(0, bloomColor_[1]);
+    bloomShader_.setInt(*device_, "uMode", 2);
+    fullscreenMesh_.draw(*cmdList_);
+}
+
+void Renderer::drawPostPass() {
+    cmdList_->bindFramebuffer(rhi::FramebufferHandle{});
+    cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(false);
+    postShader_.bind(*device_);
+    postShader_.setFloat(*device_, "uExposure", settings_.exposure);
+    postShader_.setInt(*device_, "uScene", 0);
+    const bool bloom = settings_.bloomEnabled && bloomWidth_ > 0;
+    postShader_.setInt(*device_, "uBloomEnabled", bloom ? 1 : 0);
+    postShader_.setInt(*device_, "uBloom", 1);
+    postShader_.setFloat(*device_, "uBloomStrength", settings_.bloomStrength);
+    cmdList_->bindTexture(0, sceneColor_);
+    if (bloom) {
+        cmdList_->bindTexture(1, bloomColor_[0]);
+    }
+    fullscreenMesh_.draw(*cmdList_);
+    cmdList_->setDepthTest(true);
 }
 
 void Renderer::computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible) {
@@ -289,12 +662,47 @@ void Renderer::computeVisibility(const Camera& camera, JobSystem* jobs, std::vec
     }
 }
 
-void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
+void Renderer::computeShadowCascades(const Camera& camera, const glm::vec3& lightDirection,
+                                     const AABB& sceneBounds) {
+    // Practical split: a near slice of the view frustum plus the rest. The near cascade gets the
+    // contact detail; the far cascade covers the horizon.
+    const float nearZ = camera.nearZ();
+    const float farZ = camera.farZ();
+    const float split = nearZ + (farZ - nearZ) * std::clamp(settings_.shadowCascadeSplit, 0.01f, 0.5f);
+    shadowCascadeSplits_[0] = nearZ;
+    shadowCascadeSplits_[1] = shadowCascadeCount_ > 1 ? split : farZ;
+    shadowCascadeSplits_[2] = farZ;
+
+    const glm::vec3 dir = glm::length(lightDirection) > 1e-5f ? glm::normalize(lightDirection)
+                                                              : glm::vec3(0.0f, -1.0f, 0.0f);
+    for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+        // A sphere around the cascade's depth slice is rotation-invariant, so the light box does
+        // not swim as the camera turns. It is a little conservative, and it is stable.
+        const float sliceNear = shadowCascadeSplits_[cascade];
+        const float sliceFar = shadowCascadeSplits_[cascade + 1];
+        const float radius = std::max((sliceFar - sliceNear) * 0.5f, 1.0f);
+        const glm::vec3 center = camera.position() + camera.forward() * (sliceNear + sliceFar) * 0.5f;
+        AABB box;
+        box.min = center - glm::vec3(radius);
+        box.max = center + glm::vec3(radius);
+        box.valid = true;
+        // The far cascade is the safety net for occluders outside the view slices.
+        if (cascade == shadowCascadeCount_ - 1 && sceneBounds.valid) {
+            box.grow(sceneBounds.min);
+            box.grow(sceneBounds.max);
+        }
+        shadowCascadeMatrices_[cascade] = ShadowMap::lightMatrix(box, dir);
+    }
+    // Keep the single-matrix API meaningful for tests and debug views.
+    frameLightMatrix_ = shadowCascadeMatrices_[0];
+}
+
+void Renderer::drawShadowPass(int cascade, const Camera& camera, const DirectionalLight& sun,
                               RenderStats* stats) {
     (void)camera;
     (void)sun;
-    const GlApi& gl = *gl_;
-    shadowMap_.beginPass(*cmdList_);
+    const glm::mat4& lightMatrix = shadowCascadeMatrices_[cascade];
+    shadowMap_[cascade].beginPass(*cmdList_);
     cmdList_->clear(rhi::kClearDepth);
     rhi::PipelineState shadowState;
     shadowState.depthTest = true;
@@ -338,64 +746,88 @@ void Renderer::drawShadowPass(const Camera& camera, const DirectionalLight& sun,
     }
 
     cmdList_->endPass();
-    shadowMap_.endPass(*cmdList_);
+    shadowMap_[cascade].endPass(*cmdList_);
     cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
 }
 
 void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
                               std::span<const PointLight> lights, const glm::mat4& lightMatrix,
                               const std::vector<uint8_t>& visible, RenderStats* stats) {
-    const GlApi& gl = *gl_;
-    gl.Enable(gl::kDepthTest);
-    gl.DepthFunc(gl::kLequal);
-    gl.DepthMask(1);
-    gl.Enable(gl::kCullFace);
-    gl.CullFace(gl::kBack);
-    gl.Disable(gl::kBlend);
+    // The shadow pass leaves the default framebuffer bound; the scene target must be restored
+    // before opaque draws (the graph does not bind targets yet).
+    cmdList_->bindFramebuffer(hdrActive() ? sceneFramebuffer_ : rhi::FramebufferHandle{});
+    cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
+    cmdList_->setDepthTest(true);
+    cmdList_->setDepthCompare(rhi::CompareOp::Lequal);
+    cmdList_->setDepthWrite(true);
+    cmdList_->setCullEnabled(true);
+    cmdList_->setCullMode(rhi::CullMode::Back);
+    cmdList_->setBlendEnabled(false);
 
-    pbrShader_.bind(*device_);
-    pbrShader_.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
-    pbrShader_.setVec3(*device_, "uCameraPos", camera.position());
-    pbrShader_.setVec3(*device_, "uLightDir", glm::normalize(sun.direction));
-    pbrShader_.setVec3(*device_, "uLightColor", sun.color);
-    pbrShader_.setFloat(*device_, "uLightIntensity", sun.intensity);
-    pbrShader_.setVec3(*device_, "uSkyColor", settings_.skyTop);
-    pbrShader_.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
-    pbrShader_.setFloat(*device_, "uAmbientIntensity", settings_.ambientIntensity);
-    pbrShader_.setFloat(*device_, "uExposure", settings_.exposure);
-    pbrShader_.setMat4(*device_, "uShadowMatrix", lightMatrix);
-    pbrShader_.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
-    // PCF taps are spaced by one shadow map texel.
-    pbrShader_.setFloat(*device_, "uShadowTexelSize", 1.0f / static_cast<float>(std::max(1, shadowMap_.size())));
-
+    currentPbrVariant_ = -1;
     const int maxLights = std::min<int>(settings_.maxPointLights, 8);
     const int lightCount = std::min<int>(static_cast<int>(lights.size()), maxLights);
     stats->pointLights = lightCount;
     glm::vec4 positions[8];
     glm::vec4 colors[8];
+    glm::vec4 spotDirections[8];
+    glm::vec4 spotAngles[8];
     for (int i = 0; i < lightCount; ++i) {
         positions[i] = glm::vec4(lights[i].position, lights[i].range);
         colors[i] = glm::vec4(lights[i].color, lights[i].intensity);
+        spotDirections[i] = glm::vec4(lights[i].direction, 0.0f);
+        const float outerCos = std::cos(glm::radians(lights[i].spotAngleDegrees * 0.5f));
+        const float innerCos = std::cos(glm::radians(lights[i].spotInnerAngleDegrees * 0.5f));
+        spotAngles[i] = glm::vec4(innerCos, outerCos, 0.0f, 0.0f);
     }
     for (int i = lightCount; i < maxLights; ++i) {
         positions[i] = glm::vec4(0.0f);
         colors[i] = glm::vec4(0.0f);
+        spotDirections[i] = glm::vec4(0.0f, -1.0f, 0.0f, 0.0f);
+        spotAngles[i] = glm::vec4(-1.0f, -1.0f, 0.0f, 0.0f);
     }
-    pbrShader_.setInt(*device_, "uPointLightCount", lightCount);
-    if (lightCount > 0) {
-        pbrShader_.setVec4Array(*device_, "uPointLightPos[0]", positions, lightCount);
-        pbrShader_.setVec4Array(*device_, "uPointLightColor[0]", colors, lightCount);
+    if (settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid()) {
+        // Shadow samplers live on units 4-5; material samplers use 0-3.
+        cmdList_->bindTexture(4, shadowMap_[0].depth());
+        if (shadowCascadeCount_ > 1) {
+            cmdList_->bindTexture(5, shadowMap_[1].depth());
+        }
     }
-    pbrShader_.setInt(*device_, "uBaseColorTex", 0);
-    pbrShader_.setInt(*device_, "uNormalTex", 1);
-    pbrShader_.setInt(*device_, "uMetalRoughTex", 2);
-    pbrShader_.setInt(*device_, "uEmissiveTex", 3);
-    pbrShader_.setInt(*device_, "uShadowTex", 4);
 
-    if (settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid()) {
-        gl.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + 4));
-        cmdList_->bindTexture(3, shadowMap_.depth());
-    }
+    // Frame state is per program, so a variant switch reapplies it. The base pbrShader_ stays as
+    // the fallback/default program and is not used for draws once variants are compiled.
+    auto applyFrame = [&](Shader& target) {
+        target.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
+        target.setVec3(*device_, "uCameraPos", camera.position());
+        target.setVec3(*device_, "uCameraForward", camera.forward());
+        target.setVec3(*device_, "uLightDir", glm::normalize(sun.direction));
+        target.setVec3(*device_, "uLightColor", sun.color);
+        target.setFloat(*device_, "uLightIntensity", sun.intensity);
+        target.setVec3(*device_, "uSkyColor", settings_.skyTop);
+        target.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
+        target.setFloat(*device_, "uAmbientIntensity", settings_.ambientIntensity);
+        target.setFloat(*device_, "uExposure", settings_.exposure);
+        target.setInt(*device_, "uHdr", hdrActive() ? 1 : 0);
+        target.setMat4(*device_, "uShadowMatrix", lightMatrix);
+        target.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
+        target.setFloat(*device_, "uShadowTexelSize",
+                        1.0f / static_cast<float>(std::max(1, shadowMap_[0].size())));
+        target.setFloat(*device_, "uShadowSplit", shadowCascadeSplits_[1]);
+        target.setMat4(*device_, "uShadowMatrixFar", shadowCascadeMatrices_[1]);
+        target.setInt(*device_, "uPointLightCount", lightCount);
+        if (lightCount > 0) {
+            target.setVec4Array(*device_, "uPointLightPos[0]", positions, lightCount);
+            target.setVec4Array(*device_, "uPointLightColor[0]", colors, lightCount);
+            target.setVec4Array(*device_, "uPointLightSpotDir[0]", spotDirections, lightCount);
+            target.setVec4Array(*device_, "uPointLightSpotAngle[0]", spotAngles, lightCount);
+        }
+        target.setInt(*device_, "uBaseColorTex", 0);
+        target.setInt(*device_, "uNormalTex", 1);
+        target.setInt(*device_, "uMetalRoughTex", 2);
+        target.setInt(*device_, "uEmissiveTex", 3);
+        target.setInt(*device_, "uShadowTex", 4);
+        target.setInt(*device_, "uShadowTexFar", 5);
+    };
 
     for (size_t index = 0; index < drawList_.size(); ++index) {
         const DrawItem& item = drawList_[index];
@@ -403,11 +835,25 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
             ++stats->culled;
             continue;
         }
-        pbrShader_.setMat4(*device_, "uModel", item.model);
-        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
-        pbrShader_.setMat3(*device_, "uNormalMatrix", normalMatrix);
         static const PbrMaterial kDefaultMaterial;
-        configureMaterialUniforms(item.material != nullptr ? *item.material : kDefaultMaterial);
+        const PbrMaterial& material = item.material != nullptr ? *item.material : kDefaultMaterial;
+        const int variant = pbrVariantFor(material);
+        std::string variantError;
+        if (!bindPbrVariant(variant, &variantError)) {
+            BURHAN_WARN(kTag, "pbr variant failed: " << variantError);
+            continue;
+        }
+        Shader& active = pbrVariants_[currentPbrVariant_];
+        applyFrame(active);
+        active.setMat4(*device_, "uModel", item.model);
+        const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
+        active.setMat3(*device_, "uNormalMatrix", normalMatrix);
+        active.setVec3(*device_, "uBaseColorFactor", material.baseColor);
+        active.setFloat(*device_, "uMetallic", material.metallic);
+        active.setFloat(*device_, "uRoughness", material.roughness);
+        active.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
+        active.setFloat(*device_, "uOpacity", material.opacity);
+        configureMaterialUniforms(material);
         item.mesh->draw(*cmdList_);
         ++stats->drawn;
         ++stats->drawCalls;
@@ -416,25 +862,24 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
 }
 
 void Renderer::drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color) {
-    const GlApi& gl = *gl_;
     unlitShader_.setVec4(*device_, "uColor", color);
     unlitShader_.setMat4(*device_, "uModel", model);
     mesh.draw(*cmdList_);
 }
 
 void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
-    const GlApi& gl = *gl_;
     if (!settings_.drawGrid && !settings_.drawAxes) {
         return;
     }
-    gl.Enable(gl::kDepthTest);
-    gl.DepthMask(1);
-    gl.Disable(gl::kCullFace);
-    gl.Enable(gl::kBlend);
-    gl.BlendFunc(gl::kSrcAlpha, gl::kOneMinusSrcAlpha);
+    cmdList_->setDepthTest(true);
+    cmdList_->setDepthWrite(true);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(true);
+    cmdList_->setBlendFactors(rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha);
     unlitShader_.bind(*device_);
     unlitShader_.setMat4(*device_, "uViewProj", viewProj);
     unlitShader_.setVec3(*device_, "uCameraPos", camera.position());
+    unlitShader_.setInt(*device_, "uHdr", hdrActive() ? 1 : 0);
 
     if (settings_.drawGrid) {
         drawLineMesh(gridMesh_, glm::mat4(1.0f), glm::vec4(0.42f, 0.46f, 0.52f, 0.35f));
@@ -447,18 +892,18 @@ void Renderer::drawGridPass(const Camera& camera, const glm::mat4& viewProj, Ren
             ++stats->drawCalls;
         }
     }
-    gl.Disable(gl::kBlend);
+    cmdList_->setBlendEnabled(false);
 }
 
 void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats) {
-    const GlApi& gl = *gl_;
     unlitShader_.bind(*device_);
     unlitShader_.setMat4(*device_, "uViewProj", viewProj);
     unlitShader_.setVec3(*device_, "uCameraPos", camera.position());
+    unlitShader_.setInt(*device_, "uHdr", hdrActive() ? 1 : 0);
 
     if (hasSelection_ && settings_.drawSelectionBounds) {
-        gl.Enable(gl::kBlend);
-        gl.BlendFunc(gl::kSrcAlpha, gl::kOneMinusSrcAlpha);
+        cmdList_->setBlendEnabled(true);
+        cmdList_->setBlendFactors(rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha);
         const glm::vec3 center = selectionBounds_.center();
         const glm::vec3 extents = glm::max(selectionBounds_.extents() * 2.0f, glm::vec3(0.02f));
         const glm::mat4 model = glm::translate(glm::mat4(1.0f), center) * glm::scale(glm::mat4(1.0f), extents);
@@ -468,8 +913,8 @@ void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, 
 
     if (gizmo_.visible) {
         // The gizmo is drawn without depth testing so it stays reachable behind geometry.
-        gl.Disable(gl::kDepthTest);
-        gl.Disable(gl::kBlend);
+        cmdList_->setDepthTest(false);
+        cmdList_->setBlendEnabled(false);
         const float scale = gizmoHandleScaleForCamera(gizmo_.position, camera.position(), camera.fovYDegrees());
         const glm::mat4 base = glm::translate(glm::mat4(1.0f), gizmo_.position) *
                                glm::scale(glm::mat4(1.0f), glm::vec3(scale));
@@ -497,8 +942,6 @@ void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, 
                 ++stats->drawCalls;
             }
         } else if (gizmo_.mode == GizmoMode::Translate) {
-            const gl::Enum topologies[3] = {gl::kTriangles, gl::kTriangles, gl::kTriangles};
-            (void)topologies;
             for (int axis = 0; axis < 3; ++axis) {
                 glm::vec4 color = axisColor(axis);
                 if (gizmo_.highlightedAxis == axis) {
@@ -508,18 +951,17 @@ void Renderer::drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, 
                 ++stats->drawCalls;
             }
         }
-        gl.Enable(gl::kDepthTest);
+        cmdList_->setDepthTest(true);
     }
 }
 
 RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
                              std::span<const PointLight> pointLights, JobSystem* jobs) {
     RenderStats stats;
-    if (!ready_ || gl_ == nullptr) {
+    if (!ready_ || device_ == nullptr) {
         return stats;
     }
     const double start = monotonicSeconds();
-    const GlApi& gl = *gl_;
     stats.submitted = static_cast<int>(drawList_.size());
 
     // Visibility is computed once and reused by the opaque pass, so the parallel path and the
@@ -530,75 +972,59 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
         computeVisibility(camera, jobs, &visibility_);
     }
 
-    gl.Viewport(0, 0, viewportWidth_, viewportHeight_);
-    gl.BindFramebuffer(gl::kFramebuffer, 0);
-    gl.Disable(gl::kScissorTest);
-    gl.ClearColor(settings_.skyHorizon.r * 0.5f, settings_.skyHorizon.g * 0.5f, settings_.skyHorizon.b * 0.5f,
-                  1.0f);
-    gl.Clear(gl::kColorBufferBit | gl::kDepthBufferBit);
-    gl.FrontFace(gl::kCcw);
-    gl.Enable(gl::kCullFace);
+    // Frame prologue. Target setup is not a pass, so it stays outside the graph. With an HDR target
+    // the scene passes render into it and `post` resolves it to the window; without one the frame
+    // goes straight to the swapchain as before.
+    cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
+    if (hdrActive()) {
+        cmdList_->bindFramebuffer(sceneFramebuffer_);
+    } else {
+        cmdList_->bindFramebuffer(rhi::FramebufferHandle{});
+    }
+    cmdList_->setScissor(false);
+    cmdList_->setClearColor(settings_.skyHorizon.r * 0.5f, settings_.skyHorizon.g * 0.5f,
+                            settings_.skyHorizon.b * 0.5f, 1.0f);
+    cmdList_->clear(rhi::kClearColor | rhi::kClearDepth);
+    cmdList_->setFrontFace(rhi::FrontFace::CounterClockwise);
+    cmdList_->setCullEnabled(true);
 
-    drawSkyPass(camera);
-
-    glm::mat4 lightMatrix(1.0f);
-    const bool useShadows = settings_.shadowsEnabled && sun.castShadow && shadowMap_.valid();
-    if (useShadows) {
-        // Fit the light box to what the camera can actually see, not to the whole scene: a box
-        // covering casters 8 km away spends its texels on nothing, and every caster inside it is
-        // "visible" to the shadow pass even when it cannot affect the image. Casters outside the
-        // fitted box are then culled in drawShadowPass.
-        //
-        // Trade-off, stated because it is real: an occluder just outside the camera frustum can no
-        // longer cast into the visible area. Cascades (P1.4) remove that limitation by covering the
-        // view distance in steps; until then the box follows the visible set and the culling flag
-        // turns the whole behaviour off.
-        AABB sceneBounds;
-        for (size_t index = 0; index < drawList_.size(); ++index) {
-            if (settings_.frustumCulling && index < visibility_.size() && visibility_[index] == 0) {
-                continue;
-            }
-            const AABB world = transformAABB(drawList_[index].mesh->bounds(), drawList_[index].model);
-            if (!world.valid) {
-                continue;
-            }
-            sceneBounds.grow(world.min);
-            sceneBounds.grow(world.max);
-        }
-        if (!sceneBounds.valid) {
-            // Nothing visible (empty viewport, all-culled frame): fall back to the whole scene so the
-            // shadow map is still well defined.
-            for (const auto& item : drawList_) {
-                const AABB world = transformAABB(item.mesh->bounds(), item.model);
-                if (world.valid) {
-                    sceneBounds.grow(world.min);
-                    sceneBounds.grow(world.max);
+    frameCamera_ = &camera;
+    frameSun_ = &sun;
+    frameLights_ = pointLights;
+    frameLightMatrix_ = glm::mat4(1.0f);
+    shadowCascadeCount_ = std::max(1, std::min(settings_.shadowCascades, kMaxShadowCascades));
+    if (settings_.shadowsEnabled) {
+        for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+            if (!shadowMap_[cascade].valid()) {
+                std::string shadowError;
+                if (!shadowMap_[cascade].create(*device_, settings_.shadowMapSize, &shadowError)) {
+                    BURHAN_WARN(kTag, "shadow map unavailable: " << shadowError);
+                    shadowCascadeCount_ = cascade;
+                    break;
                 }
             }
         }
-        lightMatrix = ShadowMap::lightMatrix(sceneBounds, sun.direction);
-        BURHAN_PROFILE("shadow");
-        drawShadowPass(camera, sun, lightMatrix, &stats);
     }
-    stats.shadowPass = useShadows;
+    frameUseShadows_ = settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid();
+    frameStats_ = &stats;
+    stats.shadowPass = frameUseShadows_;
 
-    {
-        BURHAN_PROFILE("opaque");
-        drawOpaquePass(camera, sun, pointLights, lightMatrix, visibility_, &stats);
+    if (frameGraph_ != nullptr) {
+        frameGraph_->execute(*cmdList_);
     }
-    const glm::mat4 viewProj = camera.viewProjectionMatrix();
-    drawGridPass(camera, viewProj, &stats);
-    {
-        BURHAN_PROFILE("overlay");
-        drawOverlayPass(camera, viewProj, &stats);
+    stats.shaderVariants = 0;
+    for (const auto& variant : pbrVariants_) {
+        if (variant.valid()) {
+            ++stats.shaderVariants;
+        }
     }
 
-    gl.BindVertexArray(0);
-    gl.BindBuffer(gl::kArrayBuffer, 0);
+    cmdList_->bindVertexArray(rhi::VertexArrayHandle{});
 
     stats.cpuMilliseconds = (monotonicSeconds() - start) * 1000.0;
     lastStats_ = stats;
     return stats;
 }
+
 
 }  // namespace burhan

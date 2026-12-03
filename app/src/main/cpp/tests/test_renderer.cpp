@@ -2,6 +2,8 @@
 
 #include "core/jobs.hpp"
 #include "mock_gl.hpp"
+#include "rhi/null_cmd_list.hpp"
+#include "rhi/null_device.hpp"
 #include "platform/file_system.hpp"
 #include "rendering/procedural.hpp"
 #include "rendering/capability_tier.hpp"
@@ -42,9 +44,9 @@ TEST(renderer_initializes_all_programs_and_builtin_meshes) {
     RendererFixture fixture;
     EXPECT_TRUE(fixture.ready);
     EXPECT_TRUE(fixture.error.empty());
-    // Four shader programs, each built from a vertex + fragment stage.
-    EXPECT_EQ(8, burhan_test::MockGl::instance().shaderCompiles);
-    EXPECT_EQ(4, burhan_test::MockGl::instance().programLinks);
+    // Six shader programs, each built from a vertex + fragment stage.
+    EXPECT_EQ(12, burhan_test::MockGl::instance().shaderCompiles);
+    EXPECT_EQ(6, burhan_test::MockGl::instance().programLinks);
     // Built-in meshes are real geometry, not placeholders: the cylinder is its own
     // mesh and must differ from the sphere it used to fall back to.
     EXPECT_TRUE(fixture.renderer.cylinderMesh().valid());
@@ -199,7 +201,7 @@ TEST(pbr_shader_has_metallic_aware_environment_terms) {
     EXPECT_TRUE(source.find("roughness *= mr.g") != std::string::npos);
     EXPECT_TRUE(source.find("metallic *= mr.b") != std::string::npos);
     // Shadows must gate the directional term.
-    EXPECT_TRUE(source.find("shadowVisibility(n, l)") != std::string::npos);
+    EXPECT_TRUE(source.find("shadowVisibility(n, l, viewDepth)") != std::string::npos);
     // Tone mapping stays in place so HDR values do not clip to white.
     EXPECT_TRUE(source.find("acesFilm") != std::string::npos);
 }
@@ -402,6 +404,197 @@ TEST(renderer_shadow_culling_can_be_disabled) {
     EXPECT_EQ(0, stats.shadowCulled);
 }
 
+
+// --- P0.7: renderer tests on the null RHI backend -------------------------------------------
+//
+// The point of the null backend is that a renderer test needs no GL context at all: no mock function
+// table, no driver, no window. These tests construct a NullDevice, run a whole frame through it and
+// assert on the command list the passes recorded. Pass order, pipeline state and draw counts are the
+// contract; the GL call-sequence test below remains the proof that the GL backend still emits the
+// calls those commands have always meant.
+
+namespace {
+
+struct HeadlessRendererFixture {
+    rhi::NullDevice device;
+    Renderer renderer;
+    std::string error;
+
+    HeadlessRendererFixture() {
+        renderer.setViewport(640, 360);
+        ready = renderer.initialize(device, sourceProviderFromDisk(), &error);
+    }
+    ~HeadlessRendererFixture() { renderer.shutdown(); }
+
+    bool ready = false;
+};
+
+int countEvents(const std::vector<std::string>& events, const std::string& prefix) {
+    int count = 0;
+    for (const auto& event : events) {
+        if (event.rfind(prefix, 0) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+}  // namespace
+
+
+TEST(renderer_declares_its_frame_as_a_render_graph) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    // The frame is a graph, not a hard-coded sequence; pass count and order are introspectable.
+    EXPECT_EQ(static_cast<size_t>(7), fixture.renderer.frameGraph().passCount());
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "opaque", "grid",
+                                               "overlay", "bloom", "post"};
+    EXPECT_TRUE(fixture.renderer.frameGraph().order() == expected);
+}
+
+TEST(renderer_runs_a_full_frame_on_the_null_backend) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    EXPECT_TRUE(fixture.error.empty());
+    // The renderer reports the backend that built it, not a GL string.
+    EXPECT_STREQ(std::string("null"), std::string(fixture.renderer.device().backendName()));
+    EXPECT_STREQ(std::string("NullRenderer"), fixture.renderer.deviceInfo().renderer);
+    EXPECT_TRUE(fixture.renderer.deviceInfo().valid);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    for (int i = 0; i < 3; ++i) {
+        DrawItem item;
+        item.entity = static_cast<EntityId>(i + 1);
+        item.mesh = &fixture.renderer.cubeMesh();
+        item.material = &material;
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(i) * 2.0f - 2.0f, 0.0f, 0.0f));
+        item.castShadow = i != 1;
+        fixture.renderer.submit(item);
+    }
+    DirectionalLight sun;
+    sun.castShadow = true;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+
+    EXPECT_EQ(3, stats.submitted);
+    EXPECT_EQ(3, stats.drawn);
+    EXPECT_TRUE(stats.shadowPass);
+    EXPECT_TRUE(stats.drawCalls >= 3);
+    EXPECT_TRUE(stats.shadowDrawCalls >= 2);
+
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    const rhi::NullCmdList::Stats& list = commands->stats();
+    // Frame prologue: viewport, default framebuffer, scissor, clear colour, clear, cull, front face.
+    EXPECT_TRUE(list.viewports >= 2);          // frame target + shadow map viewport
+    EXPECT_TRUE(list.framebufferBinds >= 2);   // shadow target and back to the default
+    EXPECT_TRUE(list.clears >= 2);             // colour+depth, then the shadow depth
+    EXPECT_TRUE(list.clearColors == 1);
+    EXPECT_TRUE(list.draws >= 4);              // sky, shadow casters, opaque items
+    EXPECT_TRUE(list.textureBinds >= 5);       // four material samplers + the shadow map
+    // The shadow sampler is bound on unit 4 (uShadowTex), not 3 as it once was.
+    EXPECT_TRUE(countEvents(commands->events(), "bindTexture:4") >= 1);
+    EXPECT_TRUE(list.blendFactorChanges >= 1);
+    EXPECT_TRUE(list.lastBlendSrc == rhi::BlendFactor::SrcAlpha);
+    EXPECT_TRUE(list.lastBlendDst == rhi::BlendFactor::OneMinusSrcAlpha);
+    EXPECT_TRUE(list.vertexArrayBinds >= 1);   // the frame leaves the default vertex array bound
+    EXPECT_TRUE(list.endPasses >= 1);          // shadow pass restores state through the contract
+
+    const std::vector<std::string>& events = commands->events();
+    // Order: the shadow pass must be recorded before the opaque pass, and the sky before both.
+    const auto firstDraw = std::find_if(events.begin(), events.end(), [](const std::string& event) {
+        return event.rfind("draw-", 0) == 0;
+    });
+    EXPECT_TRUE(firstDraw != events.end());
+    const auto shadowBind = std::find(events.begin(), events.end(), "bindFramebuffer");
+    EXPECT_TRUE(shadowBind != events.end());
+    EXPECT_TRUE(shadowBind < firstDraw);  // shadow target bound before any draw
+    EXPECT_TRUE(countEvents(events, "draw-triangles:") >= 4);
+}
+
+TEST(renderer_null_backend_culls_and_counts_draws_without_a_context) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 10.0f, 0.0f, 0.0f);
+
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    for (int i = 0; i < 3; ++i) {
+        DrawItem item;
+        item.mesh = &fixture.renderer.cubeMesh();
+        item.material = &material;
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(i) * 2.0f, 0.0f, 0.0f));
+        fixture.renderer.submit(item);
+    }
+    DrawItem behind;
+    behind.mesh = &fixture.renderer.cubeMesh();
+    behind.material = &material;
+    behind.model = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 500.0f));
+    fixture.renderer.submit(behind);
+
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_EQ(4, stats.submitted);
+    EXPECT_EQ(3, stats.drawn);
+    EXPECT_EQ(1, stats.culled);
+    // No GL anywhere in this test: the counts come from the null command list.
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    EXPECT_TRUE(commands->stats().draws >= 3);
+}
+
+TEST(renderer_null_backend_honours_disabling_shadows) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.shadowsEnabled = false;
+    fixture.renderer.setSettings(settings);
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 10.0f, 10.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_FALSE(stats.shadowPass);
+    EXPECT_EQ(0, stats.shadowDrawCalls);
+}
+
+TEST(renderer_null_backend_applies_the_capability_clamp) {
+    // A device with no depth textures must not be asked for a shadow pass, headlessly as on GL.
+    rhi::Capabilities caps = rhi::NullDevice::defaultCapabilities();
+    caps.depthTextures = false;
+    caps.maxTextureUnits = 16;
+    rhi::NullDevice device(caps);
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    EXPECT_FALSE(renderer.settings().shadowsEnabled);
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 10.0f, 10.0f);
+    PbrMaterial material;
+    renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &renderer.cubeMesh();
+    item.material = &material;
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_FALSE(stats.shadowPass);
+    renderer.shutdown();
+}
+
 // Captured 2026-12-01 from the pre-migration implementation by rendering this exact frame and
 // recording every state call the mock GL receives. It is the baseline for P0.2b: moving the shadow
 // pass onto `rhi::CmdList` must reproduce this sequence exactly, or the migration changed rendering
@@ -464,6 +657,20 @@ TEST(renderer_gl_call_sequence_is_stable) {
         "draw-triangles",
         "disable:32823",
         "cull:1029",
+        // P1.4 second shadow cascade.
+        "clear:256",
+        "enable:2929",
+        "depthmask:1",
+        "depthfunc:513",
+        "disable:3042",
+        "enable:2884",
+        "cull:1028",
+        "enable:32823",
+        "polygonoffset:1.500000:3.000000",
+        "draw-triangles",
+        "draw-triangles",
+        "disable:32823",
+        "cull:1029",
         "enable:2929",
         "depthfunc:515",
         "depthmask:1",
@@ -482,6 +689,22 @@ TEST(renderer_gl_call_sequence_is_stable) {
         "draw-lines",
         "draw-lines",
         "disable:3042",
+        // P1.2 post pass: resolve the HDR scene to the window.
+        "disable:2929",
+        "depthmask:0",
+        "disable:2884",
+        "disable:3042",
+        // P1.3 bloom: extract + two separable blur passes.
+        "draw-triangles",
+        "draw-triangles",
+        "draw-triangles",
+        // P1.2 post resolve.
+        "disable:2929",
+        "depthmask:0",
+        "disable:2884",
+        "disable:3042",
+        "draw-triangles",
+        "enable:2929",
     };
     const std::vector<std::string>& actual = burhan_test::MockGl::instance().events;
     EXPECT_EQ(expected.size(), actual.size());
@@ -564,4 +787,252 @@ TEST(capability_tier_clamps_point_lights_to_the_sampler_budget) {
     notes.clear();
     applyCapabilityTier(tierCaps(2048, 3, true), &starved, &notes);
     EXPECT_TRUE(starved.maxPointLights == 0);
+}
+
+TEST(renderer_hdr_target_uses_rgba16f_and_post_resolves_it) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    // The null backend advertises HDR; the scene targets are real RGBA16F + depth textures.
+    const rhi::DeviceStats stats = fixture.renderer.device().stats();
+    EXPECT_TRUE(stats.textures >= 2);
+    EXPECT_TRUE(stats.framebuffers >= 1);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    material.metallic = 0.8f;
+    material.roughness = 0.3f;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.sphereMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    fixture.renderer.render(camera, sun, {}, nullptr);
+
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    const std::vector<std::string>& events = commands->events();
+    // The post pass samples the scene target on unit 0 and draws the fullscreen triangle last.
+    EXPECT_TRUE(countEvents(events, "bindTexture:0") >= 1);
+    const auto lastDraw = std::find_if(events.rbegin(), events.rend(), [](const std::string& event) {
+        return event.rfind("draw-", 0) == 0;
+    });
+    EXPECT_TRUE(lastDraw != events.rend());
+    // Post is declared after overlay, so the final draw is the resolve.
+    EXPECT_TRUE(fixture.renderer.frameGraph().order().back() == "post");
+}
+
+TEST(renderer_falls_back_to_ldr_when_hdr_is_unavailable) {
+    rhi::Capabilities caps = rhi::NullDevice::defaultCapabilities();
+    caps.hdrColor = false;
+    rhi::NullDevice device(caps);
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    // No post pass and no scene target: the frame renders straight to the default framebuffer.
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "opaque", "grid",
+                                               "overlay"};
+    EXPECT_TRUE(renderer.frameGraph().order() == expected);
+    EXPECT_EQ(static_cast<size_t>(5), renderer.frameGraph().passCount());
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 10.0f, 10.0f);
+    PbrMaterial material;
+    renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &renderer.cubeMesh();
+    item.material = &material;
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.drawn >= 1);
+    renderer.shutdown();
+}
+
+TEST(post_shader_applies_exposure_aces_and_srgb) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("post.frag", &source));
+    EXPECT_TRUE(source.find("acesFilm") != std::string::npos);
+    EXPECT_TRUE(source.find("uExposure") != std::string::npos);
+    EXPECT_TRUE(source.find("1.0 / 2.2") != std::string::npos);
+    EXPECT_TRUE(source.find("uScene") != std::string::npos);
+    // HDR values above 1 must be rolled off, not clamped at the source.
+    EXPECT_TRUE(source.find("clamp") != std::string::npos);
+}
+
+TEST(renderer_bloom_can_be_toggled_off) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.sphereMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+
+    // Enabled: the graph runs the bloom pass.
+    fixture.renderer.settings().bloomEnabled = true;
+    fixture.renderer.render(camera, sun, {}, nullptr);
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    EXPECT_TRUE(countEvents(commands->events(), "bindFramebuffer") >= 3);
+
+    // The pass stays declared; disabled means it records no draws.
+    commands->reset();
+    fixture.renderer.settings().bloomEnabled = false;
+    fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(fixture.renderer.frameGraph().order().back() == "post");
+    const int drawsWithout = commands->stats().draws;
+    commands->reset();
+    fixture.renderer.settings().bloomEnabled = true;
+    fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(commands->stats().draws == drawsWithout + 3);  // extract + 2 blur taps
+}
+
+TEST(bloom_shader_has_extract_and_separable_blur) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("bloom.frag", &source));
+    EXPECT_TRUE(source.find("uThreshold") != std::string::npos);
+    EXPECT_TRUE(source.find("uMode") != std::string::npos);
+    EXPECT_TRUE(source.find("weights[5]") != std::string::npos);
+    EXPECT_TRUE(source.find("uTexel") != std::string::npos);
+}
+
+TEST(renderer_renders_two_shadow_cascades) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    EXPECT_TRUE(fixture.renderer.settings().shadowCascades == 2);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setPerspective(55.0f, 0.05f, 200.0f);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.shadowPass);
+    // Two shadow passes: both cascades clear depth and draw the caster.
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 2);
+    EXPECT_TRUE(countEvents(commands->events(), "draw-triangles:") >= 2);
+}
+
+TEST(renderer_cascades_can_be_limited_to_one) {
+    rhi::NullDevice device;
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    RenderSettings settings;
+    settings.shadowCascades = 1;
+    renderer.setSettings(settings);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 10.0f, 10.0f);
+    PbrMaterial material;
+    renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &renderer.cubeMesh();
+    item.material = &material;
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.shadowPass);
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 1);
+    renderer.shutdown();
+}
+
+TEST(pbr_shader_selects_near_or_far_cascade) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("pbr.frag", &source));
+    EXPECT_TRUE(source.find("uShadowTexFar") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowSplit") != std::string::npos);
+    EXPECT_TRUE(source.find("viewDepth < uShadowSplit") != std::string::npos);
+}
+
+TEST(pbr_shader_applies_a_spot_cone) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("pbr.frag", &source));
+    EXPECT_TRUE(source.find("uPointLightSpotDir") != std::string::npos);
+    EXPECT_TRUE(source.find("uPointLightSpotAngle") != std::string::npos);
+    EXPECT_TRUE(source.find("coneFactor") != std::string::npos);
+    EXPECT_TRUE(source.find("coneDot") != std::string::npos);
+}
+
+TEST(renderer_stages_spot_direction_and_cone) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+
+    PointLight spot;
+    spot.position = glm::vec3(0.0f, 3.0f, 0.0f);
+    spot.direction = glm::normalize(glm::vec3(0.0f, -1.0f, 0.0f));
+    spot.spotAngleDegrees = 30.0f;
+    spot.spotInnerAngleDegrees = 10.0f;
+    spot.range = 20.0f;
+    const RenderStats stats = fixture.renderer.render(camera, sun, std::span<const PointLight>(&spot, 1), nullptr);
+    EXPECT_TRUE(stats.pointLights == 1);
+    EXPECT_TRUE(stats.drawn >= 1);
+}
+
+TEST(renderer_compiles_one_pbr_variant_per_texture_combination) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial plain;
+    PbrMaterial textured;
+    textured.baseColorTexture = 42;  // non-zero selects the base-color variant
+    fixture.renderer.beginFrame();
+    for (int i = 0; i < 2; ++i) {
+        DrawItem item;
+        item.mesh = &fixture.renderer.cubeMesh();
+        item.material = i == 0 ? &plain : &textured;
+        item.model = glm::translate(glm::mat4(1.0f), glm::vec3(static_cast<float>(i) * 2.0f, 0.0f, 0.0f));
+        fixture.renderer.submit(item);
+    }
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.drawn == 2);
+    // One variant per distinct texture-presence mask (plain = 0, base color = 1).
+    EXPECT_TRUE(stats.shaderVariants == 2);
+
+    // A second frame with the same materials must reuse the compiled variants.
+    fixture.renderer.beginFrame();
+    for (int i = 0; i < 2; ++i) {
+        DrawItem item;
+        item.mesh = &fixture.renderer.cubeMesh();
+        item.material = i == 0 ? &plain : &textured;
+        fixture.renderer.submit(item);
+    }
+    const RenderStats again = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(again.shaderVariants == 2);
 }

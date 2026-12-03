@@ -7,16 +7,14 @@ namespace rhi {
 namespace {
 
 // The table is the single source of truth for "can this backend represent this format". Rgba16f is
-// listed but unavailable: GL_RGBA16F has no constant in the engine yet, and the HDR target is P1
-// work. Claiming it here would be the kind of label-without-implementation the project forbids.
+// the HDR scene target; a device without hdrColor rejects it so the renderer can fall back.
 const FormatInfo kFormats[] = {
     {"Rgba8Unorm", true, false, false, 4, gl::kRgba8, gl::kRgba, gl::kUnsignedByte, ""},
     {"Rgba8Srgb", true, false, true, 4, gl::kSrgb8Alpha8, gl::kRgba, gl::kUnsignedByte, ""},
     {"Depth16", true, true, false, 2, gl::kDepthComponent16, gl::kDepthComponent, gl::kUnsignedShort, ""},
     {"Depth24", true, true, false, 4, gl::kDepthComponent24, gl::kDepthComponent, gl::kUnsignedInt, ""},
     {"Depth32f", true, true, false, 4, gl::kDepthComponent32F, gl::kDepthComponent, gl::kFloat, ""},
-    {"Rgba16f", false, false, false, 8, 0, 0, 0,
-     "half-float colour targets land with the P1 HDR pipeline (GL_RGBA16F is not declared yet)"},
+    {"Rgba16f", true, false, false, 8, gl::kRgba16F, gl::kRgba, gl::kHalfFloat, ""},
 };
 static_assert(sizeof(kFormats) / sizeof(kFormats[0]) == static_cast<size_t>(Format::Count),
               "format table and Format enum are out of sync");
@@ -67,6 +65,9 @@ bool validateTextureDesc(const TextureDesc& desc, const Capabilities& caps, std:
     if (!info.available) {
         return reject(std::string("format ") + info.name + " is not available: " + info.unavailableReason);
     }
+    if (desc.format == Format::Rgba16f && !caps.hdrColor) {
+        return reject("HDR colour targets are not supported by this device");
+    }
     if (desc.extent.width <= 0 || desc.extent.height <= 0) {
         return reject("texture extent must be positive");
     }
@@ -109,9 +110,9 @@ namespace burhan {
 namespace rhi {
 
 bool validateFramebufferDesc(const FramebufferDesc& desc, std::string* error) {
-    if (!desc.depth) {
+    if (!desc.color && !desc.depth) {
         if (error != nullptr) {
-            *error = "framebuffer needs a depth texture";
+            *error = "framebuffer needs a color or depth texture";
         }
         return false;
     }
