@@ -233,16 +233,39 @@ Expected<AssetDatabase::ImportResult> AssetDatabase::importFile(const std::strin
 
     ImportResult result;
     AssetId rootId = 0;
+    // Import is all-or-nothing. Remember what existed before so a failure can undo every
+    // registration this call made: a failed file must never appear in the Assets panel as a
+    // broken record that the next restart then loses (the index is only written on success).
+    std::vector<AssetId> preexisting;
+    preexisting.reserve(records_.size());
+    for (const auto& entry : records_) {
+        preexisting.push_back(entry.first);
+    }
+    std::sort(preexisting.begin(), preexisting.end());
+    const auto fail = [&](const std::string& message) -> Expected<ImportResult> {
+        for (auto it = records_.begin(); it != records_.end();) {
+            if (!std::binary_search(preexisting.begin(), preexisting.end(), it->first)) {
+                models_.erase(it->first);
+                meshData_.erase(it->first);
+                imageData_.erase(it->first);
+                it = records_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        BURHAN_WARN(kTag, "import failed, registrations rolled back: " << message);
+        return Expected<ImportResult>::failure(message);
+    };
     AssetRecord* record = registerAsset(type, relativePath, {}, &rootId);
     if (record == nullptr) {
-        return Expected<ImportResult>::failure("failed to register asset");
+        return fail("failed to register asset");
     }
     result.rootAsset = rootId;
 
     if (type == AssetType::Model) {
         auto imported = GltfImporter::importFromFile(*fs_, relativePath);
         if (!imported) {
-            return Expected<ImportResult>::failure(imported.error());
+            return fail(imported.error());
         }
         GltfModel model = std::move(imported.value());
         result.warnings = model.warnings;
@@ -318,11 +341,11 @@ Expected<AssetDatabase::ImportResult> AssetDatabase::importFile(const std::strin
     } else if (type == AssetType::Texture) {
         std::vector<uint8_t> bytes;
         if (!fs_->readBinary(relativePath, &bytes)) {
-            return Expected<ImportResult>::failure("cannot read " + relativePath);
+            return fail("cannot read " + relativePath);
         }
         auto decoded = TextureLoader::decodeFromMemory(bytes);
         if (!decoded) {
-            return Expected<ImportResult>::failure(decoded.error());
+            return fail(decoded.error());
         }
         imageData_[rootId] = decoded.value();
         record->metadata["width"] = decoded->width;
@@ -331,7 +354,7 @@ Expected<AssetDatabase::ImportResult> AssetDatabase::importFile(const std::strin
     } else if (type == AssetType::Script) {
         std::string text;
         if (!fs_->readText(relativePath, &text)) {
-            return Expected<ImportResult>::failure("cannot read " + relativePath);
+            return fail("cannot read " + relativePath);
         }
         record->metadata["lines"] = static_cast<int>(std::count(text.begin(), text.end(), '\n')) + 1;
     }
@@ -396,11 +419,52 @@ std::vector<EntityId> AssetDatabase::instantiateModel(Scene& scene, AssetId mode
     const EntityId root = scene.createEntity(rootName, parent);
     created.push_back(root);
 
-    // Map glTF node index -> created entity id so children inherit transforms.
-    std::vector<EntityId> nodeEntities(entry.model.nodes.size(), kInvalidEntity);
-    for (size_t nodeIndex = 0; nodeIndex < entry.model.nodes.size(); ++nodeIndex) {
-        const GltfNodeData& node = entry.model.nodes[nodeIndex];
-        if (node.mesh < 0) {
+    // Every glTF node becomes an entity, parents before children.
+    //
+    // The previous implementation skipped nodes without a mesh and placed its "anchor" branch
+    // after an unconditional `continue`, so that branch never ran. Models whose scale or pivot
+    // lives on a group node (the normal shape of an exported asset: a unit-conversion node above
+    // the mesh nodes) imported with those transforms dropped - the model came in at the wrong
+    // size and position.
+    const std::vector<GltfNodeData>& nodes = entry.model.nodes;
+    std::vector<EntityId> nodeEntities(nodes.size(), kInvalidEntity);
+    std::vector<size_t> queue;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].parent < 0) {
+            queue.push_back(i);
+        }
+    }
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const size_t nodeIndex = queue[head];
+        if (nodeIndex >= nodes.size() || nodeEntities[nodeIndex] != kInvalidEntity) {
+            continue;
+        }
+        const GltfNodeData& node = nodes[nodeIndex];
+        EntityId nodeParent = root;
+        if (node.parent >= 0 && static_cast<size_t>(node.parent) < nodeEntities.size() &&
+            nodeEntities[static_cast<size_t>(node.parent)] != kInvalidEntity) {
+            nodeParent = nodeEntities[static_cast<size_t>(node.parent)];
+        }
+        const EntityId entityId = scene.createEntity(node.name, nodeParent);
+        if (Entity* entity = scene.find(entityId)) {
+            entity->transform.position = node.translation;
+            entity->transform.rotation = node.rotation;
+            entity->transform.scale = node.scale;
+        }
+        nodeEntities[nodeIndex] = entityId;
+        created.push_back(entityId);
+        for (int child : node.children) {
+            if (child >= 0 && static_cast<size_t>(child) < nodes.size()) {
+                queue.push_back(static_cast<size_t>(child));
+            }
+        }
+    }
+
+    // Attach geometry: the first primitive lives on the node entity, extra primitives become
+    // child entities so a multi-part mesh keeps its own material.
+    for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex) {
+        const GltfNodeData& node = nodes[nodeIndex];
+        if (node.mesh < 0 || nodeEntities[nodeIndex] == kInvalidEntity) {
             continue;
         }
         const size_t meshIndex = static_cast<size_t>(node.mesh);
@@ -414,41 +478,28 @@ std::vector<EntityId> AssetDatabase::instantiateModel(Scene& scene, AssetId mode
             if (primitiveIndex >= entry.primitiveAssets.size()) {
                 break;
             }
-            EntityId nodeParent = root;
-            if (node.parent >= 0 && nodeEntities[static_cast<size_t>(node.parent)] != kInvalidEntity) {
-                nodeParent = nodeEntities[static_cast<size_t>(node.parent)];
+            EntityId target = nodeEntities[nodeIndex];
+            if (p > 0) {
+                target = scene.createEntity(node.name + " / mesh " + std::to_string(p), target);
+                created.push_back(target);
             }
-            const EntityId entityId = scene.createEntity(node.name, nodeParent);
-            if (Entity* entity = scene.find(entityId)) {
-                entity->transform.position = node.translation;
-                entity->transform.rotation = node.rotation;
-                entity->transform.scale = node.scale;
-                MeshRendererComponent renderer;
-                renderer.meshAsset = entry.primitiveAssets[primitiveIndex];
-                const int materialIndex = entry.model.primitives[primitiveIndex].material;
-                if (materialIndex >= 0 && materialIndex < static_cast<int>(entry.materialAssets.size())) {
-                    const AssetId materialAsset = entry.materialAssets[static_cast<size_t>(materialIndex)];
-                    if (const AssetRecord* materialRecord = find(materialAsset)) {
-                        // Materials travel with the scene, so copy the authored values in.
-                        PbrMaterial material = PbrMaterial::fromJson(materialRecord->metadata);
-                        scene.putMaterial(materialAsset, material);
-                    }
-                    renderer.materialAsset = materialAsset;
+            Entity* entity = scene.find(target);
+            if (entity == nullptr) {
+                continue;
+            }
+            MeshRendererComponent renderer;
+            renderer.meshAsset = entry.primitiveAssets[primitiveIndex];
+            const int materialIndex = entry.model.primitives[primitiveIndex].material;
+            if (materialIndex >= 0 && materialIndex < static_cast<int>(entry.materialAssets.size())) {
+                const AssetId materialAsset = entry.materialAssets[static_cast<size_t>(materialIndex)];
+                if (const AssetRecord* materialRecord = find(materialAsset)) {
+                    // Materials travel with the scene, so copy the authored values in.
+                    PbrMaterial material = PbrMaterial::fromJson(materialRecord->metadata);
+                    scene.putMaterial(materialAsset, material);
                 }
-                entity->mesh = renderer;
+                renderer.materialAsset = materialAsset;
             }
-            nodeEntities[nodeIndex] = entityId;
-            created.push_back(entityId);
-        }
-        // Nodes without a mesh but with children still need an anchor entity.
-        if (node.mesh < 0 && nodeEntities[nodeIndex] == kInvalidEntity) {
-            const EntityId anchor = scene.createEntity(node.name, root);
-            if (Entity* entity = scene.find(anchor)) {
-                entity->transform.position = node.translation;
-                entity->transform.rotation = node.rotation;
-                entity->transform.scale = node.scale;
-            }
-            nodeEntities[nodeIndex] = anchor;
+            entity->mesh = renderer;
         }
     }
     if (created.size() == 1) {
@@ -457,7 +508,36 @@ std::vector<EntityId> AssetDatabase::instantiateModel(Scene& scene, AssetId mode
     return created;
 }
 
-const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* error) {
+Status AssetDatabase::restoreModelData() {
+    // The asset index stores ids and paths, not geometry. Without this, a saved scene that
+    // references an imported model keeps its entities after a restart but the meshes cannot be
+    // resolved, so the model silently renders as nothing. Re-importing each model file
+    // repopulates the in-memory geometry; registerAsset() is idempotent by path, so the ids the
+    // scene was saved with are preserved.
+    std::vector<std::string> paths;
+    for (const auto& entry : records_) {
+        const AssetRecord& record = entry.second;
+        if (record.type != AssetType::Model || isSyntheticPath(record.relativePath)) {
+            continue;
+        }
+        if (fs_ != nullptr && fs_->exists(record.relativePath)) {
+            paths.push_back(record.relativePath);
+        } else {
+            // The record survives (so the asset is listed as missing rather than silently
+            // dropped) but there is no geometry to restore.
+            BURHAN_DEBUG(kTag, "model file gone, keeping record only: " << record.relativePath);
+        }
+    }
+    for (const std::string& path : paths) {
+        auto imported = importFile(path, nullptr, kInvalidEntity);
+        if (!imported) {
+            BURHAN_WARN(kTag, "could not restore model data for " << path << ": " << imported.error());
+        }
+    }
+    return Status::success();
+}
+
+const GpuMesh* AssetDatabase::mesh(rhi::Device& device, AssetId id, std::string* error) {
     const auto gpuIt = gpuMeshes_.find(id);
     if (gpuIt != gpuMeshes_.end()) {
         return gpuIt->second.get();
@@ -474,7 +554,7 @@ const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* err
     }
     auto gpuMesh = std::make_unique<GpuMesh>();
     std::string uploadError;
-    if (!gpuMesh->upload(gl, dataIt->second, &uploadError)) {
+    if (!gpuMesh->upload(device, dataIt->second, &uploadError)) {
         if (error != nullptr) {
             *error = uploadError;
         }
@@ -486,7 +566,7 @@ const GpuMesh* AssetDatabase::mesh(const GlApi& gl, AssetId id, std::string* err
     return raw;
 }
 
-const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::string* error) {
+const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::string* error) {
     if (id == 0) {
         return nullptr;
     }
@@ -525,7 +605,7 @@ const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::strin
     auto texture = std::make_unique<GpuTexture>();
     TextureSampler sampler;
     std::string uploadError;
-    if (!texture->create2D(gl, image, sampler, true, &uploadError)) {
+    if (!texture->create2D(device, image, sampler, true, &uploadError)) {
         if (error != nullptr) {
             *error = uploadError;
         }
@@ -540,13 +620,13 @@ const GpuTexture* AssetDatabase::texture(const GlApi& gl, AssetId id, std::strin
 void AssetDatabase::releaseGpuResources(const GlApi& gl) {
     for (auto& entry : gpuMeshes_) {
         if (entry.second) {
-            entry.second->destroy(gl);
+            entry.second->destroy();
         }
     }
     gpuMeshes_.clear();
     for (auto& entry : gpuTextures_) {
         if (entry.second) {
-            entry.second->destroy(gl);
+            entry.second->destroy();
         }
     }
     gpuTextures_.clear();

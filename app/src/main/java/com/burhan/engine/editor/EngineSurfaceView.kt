@@ -123,6 +123,11 @@ class EngineSurfaceView(context: Context) : GLSurfaceView(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Boundary trace: a line here proves the touch reached the app window and hit the
+            // surface rather than being consumed by the system or another window.
+            InputTrace.viewportTouch("down", event.x, event.y)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> viewportEvent(
                 JSONObject()

@@ -51,6 +51,11 @@ constexpr Enum kCw = 0x0900;
 constexpr Enum kLess = 0x0201;
 constexpr Enum kLequal = 0x0203;
 constexpr Enum kEqual = 0x0202;
+constexpr Enum kNever = 0x0200;
+constexpr Enum kGreater = 0x0204;
+constexpr Enum kNotequal = 0x0205;
+constexpr Enum kGequal = 0x0206;
+constexpr Enum kAlways = 0x0207;
 
 // --- primitives ---------------------------------------------------------------
 constexpr Enum kPoints = 0x0000;
@@ -80,6 +85,7 @@ constexpr Enum kInt = 0x1404;
 constexpr Enum kUnsignedInt = 0x1405;
 constexpr Enum kFloatType = 0x1406;
 constexpr Enum kHalfFloat = 0x140B;
+constexpr Enum kFloat = 0x1406;
 
 // --- shaders ------------------------------------------------------------------
 constexpr Enum kFragmentShader = 0x8B30;
@@ -138,6 +144,7 @@ constexpr Enum kRenderer = 0x1F01;
 constexpr Enum kVersion = 0x1F02;
 constexpr Enum kUnpackAlignment = 0x0CF5;
 constexpr Enum kMaxTextureSize = 0x0D33;
+constexpr Enum kMaxTextureImageUnits = 0x8872;
 constexpr Enum kNoError = 0;
 
 }  // namespace gl
@@ -168,6 +175,11 @@ BURHAN_GL_CHECK(kCw, GL_CW);
 BURHAN_GL_CHECK(kLess, GL_LESS);
 BURHAN_GL_CHECK(kLequal, GL_LEQUAL);
 BURHAN_GL_CHECK(kEqual, GL_EQUAL);
+BURHAN_GL_CHECK(kNever, GL_NEVER);
+BURHAN_GL_CHECK(kGreater, GL_GREATER);
+BURHAN_GL_CHECK(kNotequal, GL_NOTEQUAL);
+BURHAN_GL_CHECK(kGequal, GL_GEQUAL);
+BURHAN_GL_CHECK(kAlways, GL_ALWAYS);
 BURHAN_GL_CHECK(kPoints, GL_POINTS);
 BURHAN_GL_CHECK(kLines, GL_LINES);
 BURHAN_GL_CHECK(kLineStrip, GL_LINE_STRIP);
@@ -189,6 +201,7 @@ BURHAN_GL_CHECK(kInt, GL_INT);
 BURHAN_GL_CHECK(kUnsignedInt, GL_UNSIGNED_INT);
 BURHAN_GL_CHECK(kFloatType, GL_FLOAT);
 BURHAN_GL_CHECK(kHalfFloat, GL_HALF_FLOAT);
+BURHAN_GL_CHECK(kFloat, GL_FLOAT);
 BURHAN_GL_CHECK(kFragmentShader, GL_FRAGMENT_SHADER);
 BURHAN_GL_CHECK(kVertexShader, GL_VERTEX_SHADER);
 BURHAN_GL_CHECK(kCompileStatus, GL_COMPILE_STATUS);
@@ -237,6 +250,7 @@ BURHAN_GL_CHECK(kRenderer, GL_RENDERER);
 BURHAN_GL_CHECK(kVersion, GL_VERSION);
 BURHAN_GL_CHECK(kUnpackAlignment, GL_UNPACK_ALIGNMENT);
 BURHAN_GL_CHECK(kMaxTextureSize, GL_MAX_TEXTURE_SIZE);
+BURHAN_GL_CHECK(kMaxTextureImageUnits, GL_MAX_TEXTURE_IMAGE_UNITS);
 BURHAN_GL_CHECK(kNoError, GL_NO_ERROR);
 
 #undef BURHAN_GL_CHECK

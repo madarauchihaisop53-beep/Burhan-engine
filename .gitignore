@@ -28,3 +28,4 @@ Thumbs.db
 *.jks
 secrets.properties
 ai-credentials*
+__pycache__/

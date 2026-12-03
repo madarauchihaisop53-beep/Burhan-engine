@@ -25,7 +25,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.burhan.engine.editor.BurhanAccent
@@ -39,6 +42,7 @@ import com.burhan.engine.editor.BurhanWarning
 import com.burhan.engine.editor.BodyTypeNames
 import com.burhan.engine.editor.EditorState
 import com.burhan.engine.editor.GizmoModeNames
+import com.burhan.engine.editor.InputTrace
 import java.util.Locale
 
 /**
@@ -225,20 +229,37 @@ private fun SwatchRow(color: List<Float>) {
 }
 
 @Composable
-fun PanelChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun PanelChip(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    // Where this chip sits in the window, for the input trace only. A plain holder, not
+    // snapshot state, so measuring never triggers a recomposition.
+    val placement = remember { ChipPlacement() }
     Box(
         modifier = Modifier
+            .onGloballyPositioned { placement.bounds = it.boundsInWindow() }
             .clip(RoundedCornerShape(4.dp))
             .background(if (selected) BurhanAccent.copy(alpha = 0.22f) else BurhanPanelAlt)
-            .clickable { onClick() }
+            .clickable(enabled = enabled) {
+                val bounds = placement.bounds
+                InputTrace.tap(label, bounds?.center?.x, bounds?.center?.y)
+                onClick()
+            }
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = if (selected) BurhanAccent else BurhanText
+            color = when {
+                !enabled -> BurhanTextDim.copy(alpha = 0.45f)
+                selected -> BurhanAccent
+                else -> BurhanText
+            }
         )
     }
 }
 
 private fun format(value: Float): String = String.format(Locale.US, "%.2f", value)
+
+/** Mutable, non-observable holder used by [PanelChip] for its window bounds. */
+private class ChipPlacement {
+    var bounds: Rect? = null
+}

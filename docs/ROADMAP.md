@@ -1,5 +1,12 @@
 # Roadmap
 
+> **Planning superseded for M3 and beyond.**
+> This document is the historical M1/M2 plan (12 phases, now mostly delivered). The forward plan
+> for the "general-purpose engine" goal is [M3_ROADMAP.md](M3_ROADMAP.md), with the current-state
+> audit in [M3_ASSESSMENT.md](M3_ASSESSMENT.md) and the target design in
+> [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md). Nothing here is retracted: the phases
+> below are what has been built and tested.
+
 Twelve phases. Each phase ends with a verified milestone: builds what can be built here, tests
 what can be tested here, and records honestly what could not be verified.
 

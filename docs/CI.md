@@ -23,7 +23,7 @@ packaged native libraries, so a build can be audited without downloading anythin
 | Checkout, JDK 17 | Ubuntu 24.04 image, Temurin 17 |
 | Install pinned Android SDK packages | `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.0.12077973`, `cmake;3.22.1` — installed explicitly with `sdkmanager --sdk_root`, with a fallback download of the official command-line tools |
 | Set up Gradle | `gradle/actions/setup-gradle` pinned to Gradle 8.11.1 |
-| Native tests | CMake + Ninja host build of the engine, then the 74-case test binary (also type-checks the Android translation units) |
+| Native tests | CMake + Ninja host build of the engine, then the test binary (123 cases today) (also type-checks the Android translation units) |
 | Build APK | `gradle assembleDebug testDebugUnitTest --continue` |
 | Verify APK contents | asserts the file exists, prints badging, native libraries and packaged shaders |
 | Upload APK / publish release | artifact + rolling `debug-latest` release |
@@ -57,3 +57,20 @@ of Gradle output and every failing test assertion, and the check run carries err
 The workflow declares `contents: write` (to publish the release) and `pull-requests: write`
 (to post the build report). The `GITHUB_TOKEN` is scoped to the repository; no personal token
 is used.
+
+## Sanitizer gate (`sanitizers.yml`)
+
+A second workflow, deliberately separate from the APK pipeline: `contents: read` only, no secrets, no
+artifacts, no PR comments. It runs `scripts/build-host-tests.sh` twice (ThreadSanitizer;
+AddressSanitizer + UBSan) plus `scripts/verify-agent-policy.py`, which fails if the owner's two
+rendering/hardware policy statements in `AGENTS.md` are altered.
+
+First run: `46658731223` on `a2ed03a` — success (policy, ThreadSanitizer, AddressSanitizer + UBSan).
+The APK workflow also passed on the same commit (`46658731143`).
+
+Advisory until it has a stable streak: the checks are not required for merging, because a flaky gate
+that blocks merges is worse than the manual runs it replaces.
+
+There are no sanitizer suppressions. On 2026-12-01 the suite was clean under ASan with
+`detect_leaks=1`, so no suppression was needed; if one is ever added it must name the exact frame and
+live in a committed `.supp` file, never disable detection.

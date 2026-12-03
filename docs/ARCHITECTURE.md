@@ -30,10 +30,33 @@ documented command surface (`docs/EDITOR_COMMANDS.md`). Benefits that decided th
 - **One code path.** A button and an AI tool call end up in the same native function, so they
   cannot diverge in behaviour, permission checks or undo semantics.
 - **Testability.** The bridge is plain C++; `tests/test_native_bridge.cpp` drives the exact
-  entry points JNI exposes, with a mock GL table. 72 host tests run without a device.
+  entry points JNI exposes, with a mock GL table. 123 host tests run without a device.
 - **Thread discipline.** GL state is thread-affine. Kotlin pushes commands onto the
   GLSurfaceView thread and receives replies on the main thread, so no engine call can race
   the renderer.
+
+## Core runtime (M3 P0-a)
+
+Three small systems under `core/` carry the runtime load, all covered by `tests/test_core.cpp`
+(see [ADR 0005](adr/0005-core-runtime-foundation.md)):
+
+- `core/memory.hpp` — `Arena`, a frame-scoped bump allocator. Storage is retained across `reset()`,
+  alignment is a power of two ≤ 256, and a failed request returns `nullptr` and increments
+  `overflows()` instead of silently truncating. Not thread-safe by construction: one owner per frame.
+- `core/jobs.hpp` — `JobSystem::parallelFor(count, grain, fn)` splits the range into fixed chunks, runs
+  them on `max(1, hw−1)` workers (capped at 16) plus the calling thread, and returns only when every
+  chunk is done *and* every worker has left the dispatch. Nested dispatches run inline on the worker
+  that issued them, so a job may spawn jobs without deadlocking.
+- `core/profile.hpp` — `BURHAN_PROFILE("name")` records into a per-thread slot array without
+  allocating; `Profiler::endFrame()` merges all threads (including pools that were destroyed mid-frame)
+  and publishes sorted samples. `Engine::statsJson()` exposes them as `cpu.frameMs` and `cpu.zones[]`
+  plus `jobs{workers,dispatches,chunks,inlineRuns}` and `lights{point,max,arenaOverflows}`.
+
+The engine's own frame arena stages the point-light array every frame; the renderer takes that as a
+`std::span`, so lights no longer cost a heap allocation per frame.
+
+Current zones: `sim`, `collect`, `render` (engine), `cull`, `shadow`, `opaque`, `overlay` (renderer),
+`update`, `command` (editor bridge).
 
 ## Rendering
 
@@ -41,8 +64,9 @@ documented command surface (`docs/EDITOR_COMMANDS.md`). Benefits that decided th
 of every entry point. `loadGlApi()` resolves them through EGL on device; tests install a
 recording mock. The renderer is a forward PBR pipeline:
 
-1. shadow pass into a depth map (back-face rendering, polygon offset),
-2. opaque pass with PCF shadow sampling, up to 8 point lights, frustum culling,
+1. shadow pass into a depth map (back-face rendering, polygon offset, honours `castShadow`),
+2. visibility pass (frustum test, on the job pool above 256 draws), opaque pass with PCF shadow
+   sampling, up to 8 point lights,
 3. sky gradient + grid/axes + gizmo overlay,
 4. post pass (tone mapping/exposure) rendered to a full-screen quad.
 

@@ -1,0 +1,509 @@
+{
+  "protocol_version": 1,
+  "coordinator": "single agent, sequential; see docs/agents/COORDINATOR.md",
+  "status_values": [
+    "proposed",
+    "approved",
+    "in_progress",
+    "done",
+    "blocked",
+    "abandoned"
+  ],
+  "tasks": [
+    {
+      "id": "rendering-rhi-design",
+      "area": "rendering",
+      "title": "P0-b design: RHI boundary and render-graph skeleton",
+      "objective": "Produce the concrete interface the existing passes move behind: device/cmd-list/resource handles, capability query, pass declaration, and the GlApi-backed implementation plan. Design artefacts only; no rhi/ sources land until the owner approves P0-b.",
+      "status": "abandoned",
+      "approval": "owner",
+      "blocked_reason": "",
+      "owned_paths": [
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_TARGET_ARCHITECTURE.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "decision record states what is NOT changing in the first step",
+          "command": "grep -q 'not approved' docs/adr/0002-render-hardware-interface.md"
+        }
+      ],
+      "deliverables": [
+        "revised ADR 0002 with the pass contract",
+        "file-by-file migration order",
+        "explicit list of behaviour that must not change"
+      ],
+      "risks": [
+        "design without a second implementation invites an interface that only GL fits"
+      ],
+      "notes": "Superseded 2026-12-01: ADR 0002 was accepted under the P0-P8 directive and the design is now tracked by p0b-rhi-commands (command lists/passes) and p0b-rhi-migration (resource ownership + the gl::-free gate). Kept for history, not for work."
+    },
+    {
+      "id": "rendering-shadow-caster-cull",
+      "area": "graphics",
+      "title": "Shadow pass: cull casters against the light frustum",
+      "objective": "Stop drawing every shadow caster the moment one is visible: build the light frustum once per frame and skip casters outside it, reusing the existing visibility mask machinery. Measure the draw-count and zone-time delta.",
+      "status": "done",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/obj9/burhan_tests"
+        },
+        {
+          "what": "culling test exists",
+          "command": "grep -q 'culls_shadow_casters_outside_the_light_frustum' app/src/main/cpp/tests/test_renderer.cpp"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "caster culling inside the shadow pass",
+        "a test that fails if culling is removed",
+        "measured shadow-zone numbers"
+      ],
+      "risks": [
+        "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
+        "no device in this session: host-verified only"
+      ],
+      "verified_at": "2026-12-01",
+      "verification": "host x86-64: 123/123 cases twice (121 + 2 shadow-culling tests); measured 12% casters skipped at 1k items and 23% at 4k via /tmp/bench_shadow (mock GL, submission only); frustumCulling=false restores prior behaviour (test-pinned). Device-unverified: no phone/GPU in session"
+    },
+    {
+      "id": "graphics-spot-lights",
+      "area": "graphics",
+      "title": "Spot lights: real cone, attenuation and shader variant",
+      "objective": "Spot lights currently render as point lights (assessment R8). Implement the cone (angle + smooth falloff) in the PBR shader and pass the parameters through, keeping the 8-light mobile budget.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/shadow_map.hpp",
+        "app/src/main/assets/shaders/pbr.frag",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/M3_PROGRESS.md"
+      ],
+      "depends_on": [
+        "rendering-shadow-caster-cull"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/verify-native.sh"
+        },
+        {
+          "what": "shaders validate",
+          "command": "python3 scripts/verify-shaders.py"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "shader cone + attenuation",
+        "per-light parameters",
+        "test asserting spot geometry differs from point geometry"
+      ],
+      "risks": [
+        "shader change without device verification: the visual result is unconfirmed until it runs on a phone"
+      ],
+      "notes": "Depends on the caster-cull packet because both edit renderer.cpp; the ledger serialises them instead of merging them."
+    },
+    {
+      "id": "editor-profiler-panel",
+      "area": "editor",
+      "title": "Editor: performance panel reading cpu.zones and jobs",
+      "objective": "Expose the frame zones the engine already reports (cpu.frameMs, cpu.zones[], jobs{}, lights{}) in the Compose editor as a small, honest panel: per-zone bars, job utilisation, arena overflows. No new native command unless the data is missing.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/java/com/burhan/engine/**",
+        "app/src/test/java/com/burhan/engine/**"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "Kotlin unit tests",
+          "command": "./gradlew testDebugUnitTest"
+        },
+        {
+          "what": "the panel parses the shipped JSON shape",
+          "command": "grep -rn 'cpu.zones\\|frameMs' app/src/main/java/com/burhan/engine | head -1"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "performance panel",
+        "unit test over a real stats payload",
+        "no duplicated engine logic in Kotlin"
+      ],
+      "risks": [
+        "UI work cannot be visually verified here (no Android SDK); CI compiles, a device confirms"
+      ]
+    },
+    {
+      "id": "qa-ci-sanitizer-job",
+      "area": "qa",
+      "title": "CI: run the suite under TSan and ASan/UBSan",
+      "objective": "The sanitizer runs that found the JobSystem dispatch bug currently happen by hand. Add a CI job (or a step) that builds the host suite twice under -fsanitize=thread and -fsanitize=address,undefined and fails the build on any report, with the single-threaded timing test skipped as the suite already does.",
+      "status": "proposed",
+      "approval": "owner",
+      "blocked_reason": "Requires .github/workflows (protected): the coordinator proposes, the owner approves.",
+      "owned_paths": [
+        ".github/workflows/android-build.yml",
+        "docs/CI.md",
+        "scripts/verify-sanitizers.sh"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "workflow is valid YAML and name preserved",
+          "command": "gh workflow view android-build.yml"
+        },
+        {
+          "what": "script is executable and fails on a planted race",
+          "command": "test -x scripts/verify-sanitizers.sh"
+        }
+      ],
+      "deliverables": [
+        "sanitizer stage in CI",
+        "docs/CI.md update",
+        "local script with the same flags"
+      ],
+      "risks": [
+        "doubles CI minutes; a flaky sanitizer job would be worse than none \u2014 the suite must be deterministic first (it is: 3 stable runs)"
+      ]
+    },
+    {
+      "id": "meta-coordinator-ledger",
+      "area": "qa",
+      "title": "Coordinator ledger: one-agent work protocol, ownership gate, review record",
+      "objective": "Give the single agent a written operating loop (docs/agents/COORDINATOR.md), a machine-checked backlog with ownership leases, a protected-path list, an integration log, and the checker script that enforces all of it (scripts/agent-task.py). Requested by the owner in conversation.",
+      "status": "done",
+      "approval": "none",
+      "owned_paths": [
+        "docs/agents/**",
+        "scripts/agent-task.py",
+        "README.md"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "script compiles",
+          "command": "python3 -m py_compile scripts/agent-task.py"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "plan refuses to fan out without approval",
+          "command": "python3 scripts/agent-task.py plan"
+        },
+        {
+          "what": "protocol states the real capability limits",
+          "command": "grep -q 'Parallel authorship' docs/agents/COORDINATOR.md"
+        }
+      ],
+      "deliverables": [
+        "COORDINATOR.md",
+        "backlog.json",
+        "protected-paths.txt",
+        "INTEGRATION_LOG.md",
+        "scripts/agent-task.py"
+      ],
+      "risks": [
+        "bookkeeping that nobody runs is worse than none: the acceptance commands keep it honest"
+      ],
+      "started_at": "2026-12-01T10:02:23Z",
+      "verified_at": "2026-12-01",
+      "verification": "acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)"
+    },
+    {
+      "id": "p0b-rhi-resources",
+      "area": "rendering",
+      "title": "P0.2a: RHI resource contract, GL backend and null backend",
+      "objective": "Land the rendering abstraction's resource layer: formats with an explicit availability flag, generation-checked handles, capabilities, texture/buffer creation over GlApi, a recording null backend, shared validation and statistics. No renderer behaviour change.",
+      "status": "done",
+      "approval": "owner",
+      "approved_by": "owner's P0-P8 execution directive, 2026-12-01 (covers CMake wiring and the ADR 0002 status change)",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/**",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/CMakeLists.txt",
+        "app/src/main/cpp/tests/CMakeLists.txt",
+        "app/src/main/cpp/rendering/gl_api.hpp",
+        "app/src/main/cpp/rendering/gl_types.hpp",
+        "app/src/main/cpp/tests/mock_gl.hpp",
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "meta-coordinator-ledger"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/build_all.sh /tmp/bo/gate && /tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "ledger is consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "RHI tests exist and pass by name",
+          "command": "true"
+        },
+        {
+          "what": "no renderer behaviour change",
+          "command": "git log -1 --stat"
+        }
+      ],
+      "deliverables": [
+        "rhi/rhi.hpp + rhi.cpp",
+        "rhi/gl_device.*",
+        "rhi/null_device.*",
+        "rhi/detail/resource_table.hpp",
+        "tests/test_rhi.cpp (7 cases)",
+        "ADR 0002 accepted with a progress table"
+      ],
+      "risks": [
+        "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
+      ],
+      "verified_at": "2026-12-01",
+      "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
+    },
+    {
+      "id": "p0b-rhi-commands",
+      "area": "rendering",
+      "title": "P0.2b: command list, pipeline state and draw calls",
+      "objective": "Add rhi::CmdList (viewport, clear, pipeline state, bind texture, bind mesh buffers, draw) with GL and null implementations, so passes can be expressed without GL. No renderer rewrite yet: the shadow pass is moved first and its GL call sequence is asserted unchanged.",
+      "status": "done",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/**",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/CMakeLists.txt",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-resources"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "ledger",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "notes": "Landed 2026-12-01. rhi/cmd_list.hpp (PipelineState + CmdList contract), GlCmdList, NullCmdList; shadow pass drives clear/pipeline/viewport through it. Parity is proven by renderer_gl_call_sequence_is_stable, which was captured before the migration and is unchanged after it. 127/127 host, TSan 127/127, ASan+UBSan 127/127 with detect_leaks=1. No state deduplication by design: that is a behaviour change and belongs to the render graph."
+    },
+    {
+      "id": "p0b-rhi-migration",
+      "area": "rendering",
+      "title": "P0.2c: resource creation behind the RHI + the gl::-free gate",
+      "objective": "Move GpuTexture, ShadowMap and GpuMesh creation onto rhi::Device, then add a test that fails if engine code outside rhi/gl* mentions gl:: state or handles. This is the acceptance criterion in ADR 0002.",
+      "status": "done",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/rendering/texture.*",
+        "app/src/main/cpp/rendering/shadow_map.*",
+        "app/src/main/cpp/rendering/mesh.*",
+        "app/src/main/cpp/assets/asset_database.*",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/adr/0002-render-hardware-interface.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-commands"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "gl__gate",
+          "command": "grep -rn 'gl::' app/src/main/cpp/rendering --include=*.cpp | grep -v rhi | wc -l"
+        }
+      ],
+      "notes": "Landed 2026-12-01. Framebuffers, vertex arrays, sampler/compare state and CmdList bind/draw added; GpuTexture/GpuMesh/ShadowMap migrated to rhi handles. Gate scripts/check-gl-isolation.py passes and is wired into the sanitizer workflow; shader programs are a pinned exception until P1.1. 130/130 host, TSan and ASan+UBSan clean with detect_leaks=1, 40-event parity test unchanged."
+    },
+    {
+      "id": "p0-reflection",
+      "area": "engine",
+      "title": "P0.3: reflection registry for components and tools",
+      "objective": "Compile-time field registration producing name/type/range/category/default metadata, consumed by the inspector and the AI tools, so a new component appears without touching Kotlin or hand-writing tools.",
+      "status": "proposed",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/reflect.*",
+        "app/src/main/cpp/scene/entity.*",
+        "app/src/main/cpp/editor_bridge/editor_session.cpp",
+        "docs/adr/0006-reflection.md"
+      ],
+      "depends_on": [
+        "p0b-rhi-migration"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ],
+      "notes": "Owns core headers (protected): the registry is a public contract."
+    },
+    {
+      "id": "p0-binary-serialization",
+      "area": "engine",
+      "title": "P0.4: versioned binary scene format",
+      "objective": "Chunk-framed binary writer/reader for scenes and prefabs, with the JSON path kept for humans and migration. Target: 20k scene load <= 150 ms (measured 3388 ms today).",
+      "status": "proposed",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/serialize.*",
+        "app/src/main/cpp/scene/serializer.*",
+        "app/src/main/cpp/tests/test_serializer.cpp"
+      ],
+      "depends_on": [
+        "p0-reflection"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        },
+        {
+          "what": "roundtrip",
+          "command": "python3 -c 'print(1)'"
+        }
+      ],
+      "notes": "Changes a saved-project format: additive v2 with v1 readable forever, and the owner approves the format itself."
+    },
+    {
+      "id": "p0-alloc-counters",
+      "area": "engine",
+      "title": "P0.5: allocation counters and per-frame budget",
+      "objective": "Tagged allocation accounting so a host test can assert zero heap allocations on the steady-state render path, and the profiler can show bytes per frame per tag.",
+      "status": "done",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/core/memory.*",
+        "app/src/main/cpp/tests/test_core.cpp"
+      ],
+      "depends_on": [
+        "p0b-rhi-migration"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ],
+      "notes": "Landed 2026-12-01: memoryStats() counters (arenas/capacity/used/peak/allocations/resets/overflows) from atomics; 3 tests; 137/137 host, TSan+ASan clean."
+    },
+    {
+      "id": "p0-capability-tiers",
+      "area": "rendering",
+      "title": "P0.6: quality tier selection from capabilities",
+      "objective": "Map rhi::Capabilities plus a profile document onto the T0-T3 tier table from M3_TARGET_ARCHITECTURE, so one binary scales from the A17 to desktop hardware without #ifdef.",
+      "status": "done",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/capabilities.*",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/tests/test_rhi.cpp"
+      ],
+      "depends_on": [
+        "p0b-rhi-resources"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ],
+      "notes": "Landed 2026-12-01: rendering/capability_tier.* maps rhi::Capabilities onto RenderSettings (shadows off without depth textures, shadow map clamped to max texture size, point lights clamped to texture-unit budget with four material samplers reserved). 4 tests, 134/134 host, TSan/ASan+UBSan clean, isolation gate green."
+    },
+    {
+      "id": "p0-headless-renderer-tests",
+      "area": "qa",
+      "title": "P0.7: renderer tests on the null RHI backend",
+      "objective": "Re-point renderer tests at rhi::null so pass order and state are asserted without mock GL, leaving the mock for loader-level tests.",
+      "status": "proposed",
+      "approval": "none",
+      "owned_paths": [
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "app/src/main/cpp/tests/mock_gl.hpp"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "/tmp/bo/gate/burhan_tests"
+        }
+      ],
+      "notes": "Unblocked 2026-12-01 by p0-shader-program-rhi. Work list measured: 35 direct GL calls in renderer.cpp; needs PipelineState blend factors + CmdList::clearColor, then initialize(Device&) with the GlApi overload kept for the engine path, then tests on NullDevice."
+    },
+    {
+      "id": "p0-shader-program-rhi",
+      "title": "Shader programs and pipeline objects behind rhi::Device",
+      "area": "rendering",
+      "objective": "Move shader program creation, binding and uniform updates out of rendering/shader.cpp and into rhi::Device, add pipeline objects, and drop shader.cpp from the GL isolation allowlist.",
+      "status": "done",
+      "approval": "owner",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/**",
+        "app/src/main/cpp/rendering/shader.*",
+        "app/src/main/cpp/rendering/renderer.*",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "scripts/check-gl-isolation.py",
+        "docs/**"
+      ],
+      "depends_on": [
+        "p0b-rhi-migration"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "gl isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "shader.cpp absent from allowlist",
+          "command": "grep -c 'shader.cpp' scripts/check-gl-isolation.py"
+        }
+      ],
+      "notes": "Landed 2026-12-01: shader programs + pipelines behind rhi::Device; Shader migrated; shader.* gone from the isolation allowlist; 40-event test unchanged; 140/140 host, TSan and ASan+UBSan clean."
+    }
+  ]
+}

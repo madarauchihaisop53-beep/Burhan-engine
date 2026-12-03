@@ -1,3 +1,4 @@
+#include "rhi/null_device.hpp"
 #include "editor_bridge/editor_session.hpp"
 #include "mock_gl.hpp"
 #include "test_framework.hpp"
@@ -218,4 +219,65 @@ TEST(editor_session_material_edit_is_clamped_and_undoable) {
     EXPECT_TRUE(fixture.command("undo")["ok"].get<bool>());
     const Json afterUndo = fixture.command("inspector", Json{{"entity", id}});
     EXPECT_NEAR(original, afterUndo["material"]["roughness"].get<float>(), 1e-4);
+}
+
+TEST(editor_session_import_persists_scene_and_frames_camera) {
+    EditorFixture fixture;
+    EXPECT_TRUE(fixture.initialized);
+    // A synthetic model whose authored scale lives on a group node, written into the project.
+    fixture.projectFs.createDirectories("imports");
+    {
+        std::vector<uint8_t> bytes;
+        DiskFileSystem samples{BURHAN_ASSET_DIR};
+        EXPECT_TRUE(samples.readBinary("samples/m2/group-scaled-cm-cube.glb", &bytes));
+        EXPECT_TRUE(fixture.projectFs.writeBinary("imports/cm-cube.glb", bytes));
+    }
+    const size_t entitiesBefore = fixture.session.engine().scene().entityCount();
+    const Json imported = fixture.command("importAsset", Json{{"path", "imports/cm-cube.glb"}});
+    EXPECT_TRUE(imported["ok"].get<bool>());
+    if (!imported["ok"].get<bool>()) {
+        return;
+    }
+    EXPECT_TRUE(imported["meshes"].get<int>() >= 1);
+    EXPECT_TRUE(fixture.session.engine().scene().entityCount() > entitiesBefore);
+    // The camera is moved onto the import so an asset of unknown size is visible immediately.
+    // focusOn() clamps to the minimum orbit distance, so a 1 cm model pulls the camera in to 1 m.
+    EXPECT_TRUE(fixture.session.engine().camera().distance() <= 1.5f);
+
+    // A second session on the same project directory must show the same entity, with geometry.
+    EditorSession second;
+    GlApi gl2;
+    burhan_test::installMockGl(&gl2);
+    EngineConfig config;
+    config.assetFiles = &fixture.assetFs;
+    config.projectFiles = &fixture.projectFs;
+    config.shaderDirectory = "shaders";
+    EXPECT_TRUE(second.initialize(config).ok);
+    EXPECT_TRUE(second.initializeGraphics(gl2).ok);
+    EXPECT_TRUE(second.engine().scene().entityCount() >= entitiesBefore + 2);
+
+    bool meshAssetFound = false;
+    for (EntityId id : second.engine().scene().allEntities()) {
+        const Entity* entity = second.engine().scene().find(id);
+        if (entity == nullptr || !entity->hasMesh()) {
+            continue;
+        }
+        const AssetRecord* record = second.engine().assets().find(entity->mesh->meshAsset);
+        if (record == nullptr) {
+            continue;
+        }
+        // Built-in meshes are owned by the renderer, not by the asset database; only imported
+        // geometry is expected to upload through AssetDatabase::mesh().
+        if (record->relativePath.rfind("imports/", 0) != 0) {
+            continue;
+        }
+        meshAssetFound = true;
+
+        std::string error;
+        const GpuMesh* uploaded = second.engine().assets().mesh(second.engine().device(), entity->mesh->meshAsset, &error);
+        EXPECT_TRUE(uploaded != nullptr);
+        EXPECT_TRUE(error.empty());
+    }
+    EXPECT_TRUE(meshAssetFound);
+    second.shutdown();
 }

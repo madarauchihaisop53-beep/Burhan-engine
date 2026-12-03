@@ -13,6 +13,7 @@
 #pragma once
 
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,8 @@
 #include "rendering/camera.hpp"
 #include "rendering/gizmo.hpp"
 #include "rendering/gl_api.hpp"
+#include "rhi/cmd_list.hpp"
+#include "rhi/rhi.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
 #include "rendering/shader.hpp"
@@ -28,6 +31,12 @@
 #include "rendering/texture.hpp"
 
 namespace burhan {
+
+namespace rhi {
+class GlDevice;
+}
+
+class JobSystem;
 
 struct ShaderSourceProvider {
     // Returns false when the shader could not be read.
@@ -56,6 +65,9 @@ struct DrawItem {
     const GpuMesh* mesh = nullptr;
     const PbrMaterial* material = nullptr;
     glm::mat4 model{1.0f};
+    // MeshRendererComponent::castShadow, honoured by the shadow pass. It was serialised and
+    // ignored before the M3 audit.
+    bool castShadow = true;
 };
 
 struct RenderStats {
@@ -64,6 +76,8 @@ struct RenderStats {
     int culled = 0;
     int drawCalls = 0;
     int shadowDrawCalls = 0;
+    // Casters skipped because they fall outside the light's frustum (P1.5).
+    int shadowCulled = 0;
     int triangles = 0;
     int pointLights = 0;
     bool shadowPass = false;
@@ -73,9 +87,12 @@ struct RenderStats {
 class Renderer {
 public:
     Renderer() = default;
-    ~Renderer() = default;
+    ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
+
+    // The RHI device resources are created through. Null before initialize().
+    rhi::Device& device() { return *device_; }
 
     bool initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error);
     void shutdown();
@@ -92,7 +109,12 @@ public:
     void submit(const DrawItem& item);
     void clearDrawList() { drawList_.clear(); }
 
-    RenderStats render(const Camera& camera, const DirectionalLight& sun, const std::vector<PointLight>& pointLights);
+    // `jobs` is optional: when supplied and the draw list is large enough, per-item frustum tests
+    // run on the job pool. Results are stored per index, so draw order - and therefore output - is
+    // unchanged.
+    // `pointLights` is a view: the caller keeps the storage (the engine stages it in a frame arena).
+    RenderStats render(const Camera& camera, const DirectionalLight& sun,
+                       std::span<const PointLight> pointLights, JobSystem* jobs = nullptr);
 
     struct GizmoOverlay {
         bool visible = false;
@@ -113,15 +135,24 @@ public:
 
 private:
     void drawSkyPass(const Camera& camera);
-    void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix);
-    void drawOpaquePass(const Camera& camera, const DirectionalLight& sun, const std::vector<PointLight>& lights,
-                        const glm::mat4& lightMatrix, RenderStats* stats);
+    void drawShadowPass(const Camera& camera, const DirectionalLight& sun, const glm::mat4& lightMatrix,
+                        RenderStats* stats);
+    void drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
+                        std::span<const PointLight> lights, const glm::mat4& lightMatrix,
+                        const std::vector<uint8_t>& visible, RenderStats* stats);
+    // Fills `visible` (one byte per draw item) with the camera frustum test.
+    void computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible);
     void drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color);
     void configureMaterialUniforms(const PbrMaterial& material);
 
+    // Non-null after initialize(). Resources are created through it, not through gl::.
+    std::unique_ptr<rhi::Device> device_;
     const GlApi* gl_ = nullptr;
+    // Non-null after initialize(); the shadow pass states its pipeline through this instead of
+    // calling gl:: by hand. Resource creation still lives in the passes until P0.2c.
+    std::unique_ptr<rhi::CmdList> cmdList_;
     bool ready_ = false;
 
     Shader pbrShader_;
@@ -155,6 +186,8 @@ private:
     GlDeviceInfo deviceInfo_;
 
     std::vector<DrawItem> drawList_;
+    // One byte per draw item, reused across frames so the culling path stops allocating per frame.
+    std::vector<uint8_t> visibility_;
     GizmoOverlay gizmo_;
     AABB selectionBounds_;
     bool hasSelection_ = false;

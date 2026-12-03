@@ -39,6 +39,16 @@ struct MockGl {
     int lastClearBits = 0;
     bool deleted = false;
     uint32_t nextId = 1;
+    // RHI-level recording: what the backend actually asked the driver to do.
+    int texImage2DCalls = 0;
+    int lastTexImageInternalFormat = 0;
+    int texParameteriCalls = 0;
+    int textureDeletions = 0;
+    int bufferDataCalls = 0;
+    int bufferSubDataCalls = 0;
+    int bufferDeletions = 0;
+    size_t lastBufferDataBytes = 0;
+    int finishCalls = 0;
 };
 
 namespace mock {
@@ -46,26 +56,39 @@ namespace mock {
 inline MockGl& m() { return MockGl::instance(); }
 
 inline void Enable(burhan::gl::Enum cap) {
+    m().events.push_back("enable:" + std::to_string(cap));
     (void)cap;
 }
 inline void Disable(burhan::gl::Enum cap) {
-    (void)cap;
+    m().events.push_back("disable:" + std::to_string(cap));
 }
 inline void ClearColor(float, float, float, float) {}
-inline void Clear(burhan::gl::Bitfield bits) { m().lastClearBits = static_cast<int>(bits); }
+inline void Clear(burhan::gl::Bitfield bits) {
+    m().lastClearBits = static_cast<int>(bits);
+    m().events.push_back("clear:" + std::to_string(bits));
+}
 inline void Viewport(int, int, int width, int height) {
     m().viewportWidth = width;
     m().viewportHeight = height;
 }
 inline void Scissor(int, int, int, int) {}
-inline void DepthFunc(burhan::gl::Enum) {}
-inline void DepthMask(burhan::gl::Boolean) {}
+inline void DepthFunc(burhan::gl::Enum func) {
+    m().events.push_back("depthfunc:" + std::to_string(func));
+}
+inline void DepthMask(burhan::gl::Boolean flag) {
+    m().events.push_back(std::string("depthmask:") + (flag != 0 ? "1" : "0"));
+}
 inline void BlendFunc(burhan::gl::Enum, burhan::gl::Enum) {}
-inline void CullFace(burhan::gl::Enum) {}
+inline void CullFace(burhan::gl::Enum mode) {
+    m().events.push_back("cull:" + std::to_string(mode));
+}
 inline void FrontFace(burhan::gl::Enum) {}
-inline void PolygonOffset(float, float) {}
+inline void PolygonOffset(float factor, float units) {
+    m().events.push_back("polygonoffset:" + std::to_string(factor) + ":" + std::to_string(units));
+}
 inline void PixelStorei(burhan::gl::Enum, int) {}
 inline burhan::gl::Enum GetError() { return burhan::gl::kNoError; }
+inline void Finish() { ++m().finishCalls; }
 inline const burhan::gl::Ubyte* GetString(burhan::gl::Enum name) {
     if (name == burhan::gl::kVendor) {
         return reinterpret_cast<const burhan::gl::Ubyte*>("MockVendor");
@@ -77,7 +100,13 @@ inline const burhan::gl::Ubyte* GetString(burhan::gl::Enum name) {
 }
 inline void GetIntegerv(burhan::gl::Enum name, int* value) {
     if (value != nullptr) {
-        *value = name == burhan::gl::kMaxTextureSize ? 4096 : 0;
+        if (name == burhan::gl::kMaxTextureSize) {
+            *value = 4096;
+        } else if (name == burhan::gl::kMaxTextureImageUnits) {
+            *value = 16;
+        } else {
+            *value = 0;
+        }
     }
 }
 inline void GenVertexArrays(int count, uint32_t* ids) {
@@ -94,9 +123,17 @@ inline void GenBuffers(int count, uint32_t* ids) {
     }
 }
 inline void BindBuffer(burhan::gl::Enum, uint32_t) {}
-inline void BufferData(burhan::gl::Enum, burhan::gl::Uintptr, const void*, burhan::gl::Enum) {}
-inline void BufferSubData(burhan::gl::Enum, intptr_t, burhan::gl::Uintptr, const void*) {}
-inline void DeleteBuffers(int, const uint32_t*) { m().deleted = true; }
+inline void BufferData(burhan::gl::Enum, burhan::gl::Uintptr size, const void*, burhan::gl::Enum) {
+    ++m().bufferDataCalls;
+    m().lastBufferDataBytes = size;
+}
+inline void BufferSubData(burhan::gl::Enum, intptr_t, burhan::gl::Uintptr, const void*) {
+    ++m().bufferSubDataCalls;
+}
+inline void DeleteBuffers(int, const uint32_t*) {
+    m().deleted = true;
+    ++m().bufferDeletions;
+}
 inline void EnableVertexAttribArray(uint32_t) {}
 inline void VertexAttribPointer(uint32_t, int, burhan::gl::Enum, burhan::gl::Boolean, int, const void*) {}
 inline void VertexAttribDivisor(uint32_t, uint32_t) {}
@@ -160,10 +197,17 @@ inline void GenTextures(int count, uint32_t* ids) {
     }
 }
 inline void BindTexture(burhan::gl::Enum, uint32_t) {}
-inline void DeleteTextures(int, const uint32_t*) { m().deleted = true; }
+inline void DeleteTextures(int, const uint32_t*) {
+    m().deleted = true;
+    ++m().textureDeletions;
+}
 inline void ActiveTexture(burhan::gl::Enum) {}
-inline void TexImage2D(burhan::gl::Enum, int, int, int, int, int, burhan::gl::Enum, burhan::gl::Enum, const void*) {}
-inline void TexParameteri(burhan::gl::Enum, burhan::gl::Enum, int) {}
+inline void TexImage2D(burhan::gl::Enum, int, int internalFormat, int, int, int, burhan::gl::Enum,
+                       burhan::gl::Enum, const void*) {
+    ++m().texImage2DCalls;
+    m().lastTexImageInternalFormat = internalFormat;
+}
+inline void TexParameteri(burhan::gl::Enum, burhan::gl::Enum, int) { ++m().texParameteriCalls; }
 inline void GenerateMipmap(burhan::gl::Enum) {}
 inline void GenFramebuffers(int count, uint32_t* ids) {
     for (int i = 0; i < count; ++i) {
@@ -233,6 +277,7 @@ inline void installMockGl(burhan::GlApi* api) {
     api->PolygonOffset = mock::PolygonOffset;
     api->PixelStorei = mock::PixelStorei;
     api->GetError = mock::GetError;
+    api->Finish = mock::Finish;
     api->GetString = mock::GetString;
     api->GetIntegerv = mock::GetIntegerv;
     api->GenVertexArrays = mock::GenVertexArrays;

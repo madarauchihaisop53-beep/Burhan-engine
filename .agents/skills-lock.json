@@ -1,0 +1,368 @@
+{
+  "generated_by": "scripts/verify-skills.py workflow (manual curation, no rewriting)",
+  "standard": "Agent Skills (agentskills.io specification)",
+  "skills_root": ".agents/skills",
+  "skill_count": 36,
+  "skills": [
+    {
+      "name": "android-jni-security",
+      "installed_at": ".agents/skills/android-jni-security",
+      "source": "android/skills",
+      "source_url": "https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/security/android-jni-security",
+      "commit": "7f7b21730a605d112ca9f79b6e40105ce7b670ee",
+      "license": "Apache-2.0",
+      "files": 4,
+      "content_sha256": "722138966f49dab0cb8bc6e1e8ec5451d8dc9799830f8dc8318993a0db1bf881"
+    },
+    {
+      "name": "android-profiler",
+      "installed_at": ".agents/skills/android-profiler",
+      "source": "android/skills",
+      "source_url": "https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/profilers/android-profiler",
+      "commit": "7f7b21730a605d112ca9f79b6e40105ce7b670ee",
+      "license": "Apache-2.0",
+      "files": 26,
+      "content_sha256": "36cf47c9445e7dd7816cb3b47221efc6895051ca8223631e360b8a9009fc4f04"
+    },
+    {
+      "name": "appfunctions",
+      "installed_at": ".agents/skills/appfunctions",
+      "source": "android/skills",
+      "source_url": "https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/device-ai/appfunctions",
+      "commit": "7f7b21730a605d112ca9f79b6e40105ce7b670ee",
+      "license": "Apache-2.0",
+      "files": 7,
+      "content_sha256": "4ff4696553b7c6f61a3c6e0e7d7089f297546981357ed0ce47d41ff8b7399ec3"
+    },
+    {
+      "name": "camera-systems",
+      "installed_at": ".agents/skills/camera-systems",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/camera-systems",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 2,
+      "content_sha256": "ac0e0768253862dd36026486e6d7983a9cf1c4edf1b1587a7525cb4cbd88e575"
+    },
+    {
+      "name": "collision-layers",
+      "installed_at": ".agents/skills/collision-layers",
+      "source": "jammyfu/open-game-skills",
+      "source_url": "https://github.com/jammyfu/open-game-skills/tree/cdd133e8fd71b45fb519c49cd3532b1bed3ec83c/skills/disciplines/collision-layers",
+      "commit": "cdd133e8fd71b45fb519c49cd3532b1bed3ec83c",
+      "license": "MIT",
+      "files": 1,
+      "content_sha256": "069ec1b246a082887d6fbe04bef74a54231be2756fa40fd95b3e25d040e14b2d"
+    },
+    {
+      "name": "forge-3d-picking",
+      "installed_at": ".agents/skills/forge-3d-picking",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-3d-picking",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "ae25dd2c3d1839398a79cc0af151af1189b3c80bef34c835a550c57aa4aa12ef"
+    },
+    {
+      "name": "forge-asset-pipeline",
+      "installed_at": ".agents/skills/forge-asset-pipeline",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-asset-pipeline",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "64c9de96d703a26f1c73c16f651be3d0709b9d26147375f33e22af8d6a418538"
+    },
+    {
+      "name": "forge-basic-lighting",
+      "installed_at": ".agents/skills/forge-basic-lighting",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-basic-lighting",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "99e507e2a0cfb09d099ff92324ba236568558df4437ede208e3235f38aad8b17"
+    },
+    {
+      "name": "forge-blinn-phong-materials",
+      "installed_at": ".agents/skills/forge-blinn-phong-materials",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-blinn-phong-materials",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "cd8e4e1435f6795efe837238c0bfbda89a073997fa2d46930d65185b761e8771"
+    },
+    {
+      "name": "forge-bloom",
+      "installed_at": ".agents/skills/forge-bloom",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-bloom",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "9e828dc95aea0c31d1f2fb7b2bbfe2a9ff92885967e2ef5edeae13b0e796b8ae"
+    },
+    {
+      "name": "forge-camera-and-input",
+      "installed_at": ".agents/skills/forge-camera-and-input",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-camera-and-input",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "ab6b3ce13cf0c3068ba967e3e3f81092b9cfab0e029b050a0e01b492cb784cf8"
+    },
+    {
+      "name": "forge-cascaded-shadow-maps",
+      "installed_at": ".agents/skills/forge-cascaded-shadow-maps",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-cascaded-shadow-maps",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "278404f74b2dfa4044c2544bfe91acccb7d5e17764ac2b683f344e70d8ecf86f"
+    },
+    {
+      "name": "forge-debug-lines",
+      "installed_at": ".agents/skills/forge-debug-lines",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-debug-lines",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "c27f90e4414c8778508a46db4b75194c23505c5420fb748b970ef51e75260866"
+    },
+    {
+      "name": "forge-depth-and-3d",
+      "installed_at": ".agents/skills/forge-depth-and-3d",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-depth-and-3d",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "69ac6917b4805efcfc273bafb0ec24af272279fba99953f35cebf78c111c3317"
+    },
+    {
+      "name": "forge-environment-mapping",
+      "installed_at": ".agents/skills/forge-environment-mapping",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-environment-mapping",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "8a784ac5023c967f7e8a8656b5e9dd14898d2b33e2a36836ca5d532d98b6ce01"
+    },
+    {
+      "name": "forge-hdr-tone-mapping",
+      "installed_at": ".agents/skills/forge-hdr-tone-mapping",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-hdr-tone-mapping",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "62a05258998681f2660f0d47cf2250b100a92163cdbf72dafdb54100544233f0"
+    },
+    {
+      "name": "forge-import-settings-editor",
+      "installed_at": ".agents/skills/forge-import-settings-editor",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-import-settings-editor",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "e20d21bd9c3f21c44afb0cac60f4723438421a8193e1719122fd592bbba1f577"
+    },
+    {
+      "name": "forge-instanced-rendering",
+      "installed_at": ".agents/skills/forge-instanced-rendering",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-instanced-rendering",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "2301f79d23eb961ba9cc96fc74bb6bbdb5303b1f58ff84545231b2ebbc4a4f06"
+    },
+    {
+      "name": "forge-mesh-loading",
+      "installed_at": ".agents/skills/forge-mesh-loading",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-mesh-loading",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "3e7b9574cf9f0db3de89c7d0075afc02951437863912c8a1410391c0958a30d4"
+    },
+    {
+      "name": "forge-mipmaps",
+      "installed_at": ".agents/skills/forge-mipmaps",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-mipmaps",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "43698c6a63f66e9cfadd38f2f9265ee9a2f3413546c515c81e63d9fcff54edd4"
+    },
+    {
+      "name": "forge-normal-maps",
+      "installed_at": ".agents/skills/forge-normal-maps",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-normal-maps",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "1d50dee63382554a51f16a9a0d9fef28e13ac49b3bb60e59d881b2a09f13032b"
+    },
+    {
+      "name": "forge-point-light-shadows",
+      "installed_at": ".agents/skills/forge-point-light-shadows",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-point-light-shadows",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "814a331007485053a870f4f3ebaebd5f4fb3091e4e9037dc265f6a365071080b"
+    },
+    {
+      "name": "forge-procedural-geometry",
+      "installed_at": ".agents/skills/forge-procedural-geometry",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-procedural-geometry",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "e1cbce0cd06f5c23d33e693807f1a90cfda900f24e2b83387ff606f91800ea0b"
+    },
+    {
+      "name": "forge-procedural-sky",
+      "installed_at": ".agents/skills/forge-procedural-sky",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-procedural-sky",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "42d5575bee2280d6c1d001b9cd9e13245846abfc8eaf675e009e6420a5efc99b"
+    },
+    {
+      "name": "forge-scene-renderer",
+      "installed_at": ".agents/skills/forge-scene-renderer",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-scene-renderer",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "6b564a366cf435128ca271cadd4fe0db070b6a8a1f9069ce5f12144469cb4306"
+    },
+    {
+      "name": "forge-skinning-animations",
+      "installed_at": ".agents/skills/forge-skinning-animations",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-skinning-animations",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "b70b13ba0bab9b74dd1e9d337052c66d74c5cd4a224b709a4fc8f22af275098f"
+    },
+    {
+      "name": "forge-ssao",
+      "installed_at": ".agents/skills/forge-ssao",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-ssao",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "38001c6a2e89f93d2f91b15bd7d337cd7793caec6593a77c549f3de77b6f757c"
+    },
+    {
+      "name": "forge-textures-and-samplers",
+      "installed_at": ".agents/skills/forge-textures-and-samplers",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-textures-and-samplers",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "424854f9e975de733e344c42486f7caaa1f73217e2728c519c27a1567b95d3cf"
+    },
+    {
+      "name": "forge-transform-animations",
+      "installed_at": ".agents/skills/forge-transform-animations",
+      "source": "Nebulavenus/forge-gpu",
+      "source_url": "https://github.com/Nebulavenus/forge-gpu/tree/31f44fce9b69cb124b38c1bc90177ef17f1342c8/.claude/skills/forge-transform-animations",
+      "commit": "31f44fce9b69cb124b38c1bc90177ef17f1342c8",
+      "license": "Zlib",
+      "files": 1,
+      "content_sha256": "07994bbda81640386dbff8dd2a70d6c04a93896f596544caa34a3bac3db89c82"
+    },
+    {
+      "name": "jetpack-compose-performance",
+      "installed_at": ".agents/skills/jetpack-compose-performance",
+      "source": "android/skills",
+      "source_url": "https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/jetpack-compose/jetpack-compose-performance",
+      "commit": "7f7b21730a605d112ca9f79b6e40105ce7b670ee",
+      "license": "Apache-2.0",
+      "files": 10,
+      "content_sha256": "068dd7bffb79d3089aad4e0782112c9cd1a225e2f460e2510196c82a915507ba"
+    },
+    {
+      "name": "litert-runtime",
+      "installed_at": ".agents/skills/litert-runtime",
+      "source": "android/skills",
+      "source_url": "https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/device-ai/litert/litert-runtime",
+      "commit": "7f7b21730a605d112ca9f79b6e40105ce7b670ee",
+      "license": "Apache-2.0",
+      "files": 5,
+      "content_sha256": "86cfda0ddba8bee7ee0833f989f8c6ac3c2f90212c8e7d7a9c0e7a24460f5470"
+    },
+    {
+      "name": "performance-optimization",
+      "installed_at": ".agents/skills/performance-optimization",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/performance-optimization",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 2,
+      "content_sha256": "56184bc73925e772d3c4e9ce1c43b2b495d2d92f2c9a66663d4bc58597605dcd"
+    },
+    {
+      "name": "physics-tuning",
+      "installed_at": ".agents/skills/physics-tuning",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/physics-tuning",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 2,
+      "content_sha256": "240a1f7a7e3b16c304fc4ab64dfd8db23aaba630512a120dbaccbaf5dcefc9a0"
+    },
+    {
+      "name": "procedural-gen",
+      "installed_at": ".agents/skills/procedural-gen",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/procedural-gen",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 3,
+      "content_sha256": "8752634a4185eb1bba739b58b8380a91d724cb7ac9417599ffea62454cc8362a"
+    },
+    {
+      "name": "save-systems",
+      "installed_at": ".agents/skills/save-systems",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/save-systems",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 2,
+      "content_sha256": "8d92f9f008aba0c6b228cd29218c75bcac3fb7e76d903d71c405af6f3f549ef6"
+    },
+    {
+      "name": "shader-programming",
+      "installed_at": ".agents/skills/shader-programming",
+      "source": "gamedev-skills/awesome-gamedev-agent-skills",
+      "source_url": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills/tree/c6ca6c41c839b68319ffc08430b99ab768debc32/skills/disciplines/shader-programming",
+      "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "license": "Apache-2.0",
+      "files": 2,
+      "content_sha256": "f9e69b81797c67e4dbd90ac2322a7ce15fe22159f40f58c771398bc7012d6109"
+    }
+  ]
+}

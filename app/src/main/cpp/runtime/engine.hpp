@@ -12,13 +12,17 @@
 // object; the runtime game loop uses the same update/render path in play mode.
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "ai/tool_registry.hpp"
 #include "assets/asset_database.hpp"
+#include "core/jobs.hpp"
 #include "core/json.hpp"
+#include "core/memory.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
 #include "physics/physics_world.hpp"
@@ -66,6 +70,8 @@ public:
     UndoStack& undoStack() { return undoStack_; }
     Camera& camera() { return camera_; }
     Renderer& renderer() { return renderer_; }
+    rhi::Device& device() { return renderer_.device(); }
+    JobSystem& jobs() { return *jobs_; }
     AssetDatabase& assets() { return assets_; }
     PhysicsWorld& physics() { return physics_; }
     ScriptSystem& scripts() { return scripts_; }
@@ -73,11 +79,26 @@ public:
     const EngineConfig& config() const { return config_; }
 
     // --- play mode ------------------------------------------------------------
+    // Entering play mode snapshots the editable scene as a plain value copy of the same
+    // Scene type (no second scene system, no serialisation, no asset copies: meshes and
+    // materials are referenced by id). Physics and Lua then mutate the live scene; stop()
+    // move-assigns the snapshot back, so the editor scene returns bit-for-bit — including
+    // float rotations, which a JSON round trip cannot guarantee. The undo stack, the
+    // editor camera and the asset database are never touched.
     Status play();
-    void pause(bool paused);
-    void stop();
+    // Idempotent: pausing a paused session, or unpausing a running one, is a no-op.
+    Status pause(bool paused);
+    Status resume();
+    Status stop();
     bool playing() const { return playing_; }
     bool paused() const { return paused_; }
+    // True between a successful play() and the matching stop().
+    bool hasRuntimeSnapshot() const { return hasSnapshot_; }
+    // Estimated heap footprint of the held snapshot (computed, not measured).
+    std::size_t runtimeSnapshotBytesEstimate() const { return snapshotBytesEstimate_; }
+    double playTime() const { return playTime_; }
+    // Wall-clock cost of the last successful play() (snapshot + validation), in ms.
+    double playStartCostMs() const { return playStartCostMs_; }
 
     // --- persistence ----------------------------------------------------------
     Status saveScene();
@@ -111,6 +132,11 @@ private:
     ScriptSystem scripts_;
     ToolRegistry tools_;
     Renderer renderer_;
+    // Worker pool. Created with the engine so every subsystem created later can borrow it.
+    std::unique_ptr<JobSystem> jobs_;
+    // Per-frame scratch (light staging today, render-graph transients once the RHI exists).
+    Arena frameArena_{64 * 1024, "frame"};
+    int lastLightCount_ = 0;
     Camera camera_;
     Camera renderCamera_;
     GlApi glApi_;
@@ -118,9 +144,19 @@ private:
     bool initialized_ = false;
     bool playing_ = false;
     bool paused_ = false;
+    // Runtime snapshot of the editable scene, held only while playing.
+    std::optional<Scene> runtimeScene_;
+    bool hasSnapshot_ = false;
+    std::size_t snapshotBytesEstimate_ = 0;
+    double playStartCostMs_ = 0.0;
+    // Frames that advance simulation with dt = 0 (the first frame after play/resume),
+    // so a resume can never dump a clamped 100 ms step into the physics solver.
+    int skipSimulationFrames_ = 0;
     FrameTimer timer_;
     RenderStats lastStats_;
     double playTime_ = 0.0;
+    // Upper bound for a single simulation step. PhysicsWorld clamps further (0.05 s).
+    static constexpr double kMaxSimulationStep = 0.1;
 };
 
 }  // namespace burhan

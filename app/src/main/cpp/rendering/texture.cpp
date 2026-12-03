@@ -6,79 +6,81 @@
 
 namespace burhan {
 
-bool GpuTexture::create2D(const GlApi& gl, const ImageData& image, const TextureSampler& sampler, bool srgb,
-                          std::string* error) {
+bool GpuTexture::create2D(rhi::Device& device, const ImageData& image, const TextureSampler& sampler,
+                          bool srgb, std::string* error) {
     if (!image.valid()) {
         if (error != nullptr) {
             *error = "empty image";
         }
         return false;
     }
-    destroy(gl);
-    gl.GenTextures(1, &handle_);
-    if (handle_ == 0) {
-        if (error != nullptr) {
-            *error = "glGenTextures failed";
-        }
-        return false;
-    }
+    destroy();
+    device_ = &device;
     width_ = image.width;
     height_ = image.height;
 
-    gl.BindTexture(gl::kTexture2D, handle_);
-    gl.PixelStorei(gl::kUnpackAlignment, 1);
-    const gl::Enum format = image.channels == 3 ? gl::kRgb : gl::kRgba;
-    const gl::Int internal = srgb ? static_cast<gl::Int>(gl::kSrgb8Alpha8)
-                                  : static_cast<gl::Int>(gl::kRgba8);
-    gl.TexImage2D(gl::kTexture2D, 0, internal, static_cast<gl::Sizei>(image.width),
-                  static_cast<gl::Sizei>(image.height), 0, format, gl::kUnsignedByte, image.pixels.data());
-
-    const gl::Enum wrapS = sampler.repeatU ? gl::kRepeat : gl::kClampToEdge;
-    const gl::Enum wrapT = sampler.repeatV ? gl::kRepeat : gl::kClampToEdge;
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureWrapS, static_cast<gl::Int>(wrapS));
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureWrapT, static_cast<gl::Int>(wrapT));
-    const gl::Enum mag = sampler.linear ? gl::kLinear : gl::kNearest;
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureMagFilter, static_cast<gl::Int>(mag));
-    gl::Enum min = mag;
-    if (sampler.mipmaps) {
-        gl.GenerateMipmap(gl::kTexture2D);
-        min = sampler.linear ? gl::kLinearMipmapLinear : gl::kNearest;
+    // The RHI stores RGBA8 only. A three-channel image is expanded here rather than uploaded as RGB,
+    // which would make the driver read past the end of every row.
+    std::vector<unsigned char> rgba;
+    const void* pixels = image.pixels.data();
+    if (image.channels != 4) {
+        if (image.channels != 3) {
+            if (error != nullptr) {
+                *error = "unsupported channel count " + std::to_string(image.channels);
+            }
+            device_ = nullptr;
+            return false;
+        }
+        rgba.resize(static_cast<size_t>(image.width) * static_cast<size_t>(image.height) * 4u);
+        for (size_t i = 0, o = 0; i + 2 < image.pixels.size(); i += 3, o += 4) {
+            rgba[o + 0] = image.pixels[i + 0];
+            rgba[o + 1] = image.pixels[i + 1];
+            rgba[o + 2] = image.pixels[i + 2];
+            rgba[o + 3] = 255;
+        }
+        pixels = rgba.data();
     }
-    gl.TexParameteri(gl::kTexture2D, gl::kTextureMinFilter, static_cast<gl::Int>(min));
-    gl.BindTexture(gl::kTexture2D, 0);
+
+    rhi::TextureDesc desc;
+    desc.extent = rhi::Extent{image.width, image.height};
+    desc.format = srgb ? rhi::Format::Rgba8Srgb : rhi::Format::Rgba8Unorm;
+    desc.linear = sampler.linear;
+    desc.repeat = sampler.repeatU;
+    desc.repeatV = sampler.repeatV;
+    desc.mipmaps = sampler.mipmaps;
+    desc.pixels = pixels;
+    handle_ = device.createTexture(desc, error);
+    if (!handle_) {
+        device_ = nullptr;
+        width_ = 0;
+        height_ = 0;
+        return false;
+    }
     return true;
 }
 
-bool GpuTexture::createSolid(const GlApi& gl, float r, float g, float b, float a) {
+bool GpuTexture::createSolid(rhi::Device& device, float r, float g, float b, float a) {
     ImageData image;
     image.width = 1;
     image.height = 1;
     image.channels = 4;
-    image.pixels = {
-        static_cast<uint8_t>(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f),
-        static_cast<uint8_t>(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f),
-        static_cast<uint8_t>(clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f),
-        static_cast<uint8_t>(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f),
-    };
+    image.pixels = {static_cast<unsigned char>(r * 255.0f), static_cast<unsigned char>(g * 255.0f),
+                    static_cast<unsigned char>(b * 255.0f), static_cast<unsigned char>(a * 255.0f)};
     TextureSampler sampler;
-    sampler.repeatU = false;
-    sampler.repeatV = false;
-    sampler.mipmaps = false;
-    return create2D(gl, image, sampler, false, nullptr);
+    sampler.linear = false;  // a 1x1 texture is filter-independent; nearest keeps the default cheap
+    return create2D(device, image, sampler, false, nullptr);
 }
 
-void GpuTexture::destroy(const GlApi& gl) {
-    if (handle_ != 0) {
-        gl.DeleteTextures(1, &handle_);
-        handle_ = 0;
+void GpuTexture::destroy() {
+    if (device_ != nullptr && handle_) {
+        device_->destroyTexture(handle_);
     }
+    device_ = nullptr;
+    handle_ = {};
     width_ = 0;
     height_ = 0;
 }
 
-void GpuTexture::bind(const GlApi& gl, gl::Uint unit) const {
-    gl.ActiveTexture(static_cast<gl::Enum>(gl::kTexture0 + unit));
-    gl.BindTexture(gl::kTexture2D, handle_);
-}
+void GpuTexture::bind(rhi::CmdList& commands, int unit) const { commands.bindTexture(unit, handle_); }
 
 }  // namespace burhan

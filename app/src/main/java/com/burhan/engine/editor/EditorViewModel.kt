@@ -7,11 +7,22 @@ import com.burhan.engine.ai.AiAgent
 import com.burhan.engine.ai.AiAgentConfig
 import com.burhan.engine.ai.AiMessage
 import com.burhan.engine.ai.AiRole
+import com.burhan.engine.editor.shell.CommandReadiness
+import com.burhan.engine.editor.shell.EditorEvent
+import com.burhan.engine.editor.shell.EventLevel
+import com.burhan.engine.editor.shell.MessageLedger
+import com.burhan.engine.editor.shell.commandReadiness
+import com.burhan.engine.editor.shell.isUserInitiatedCommand
+import com.burhan.engine.editor.shell.shouldAutoPauseOnBackground
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -36,6 +47,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _aiBusy = MutableStateFlow(false)
     val aiBusy: StateFlow<Boolean> = _aiBusy.asStateFlow()
+
+    /**
+     * One-shot notifications for the shell's snackbar. Kept separate from [state] so a message
+     * is shown once and never replayed after a recomposition or a rotation.
+     */
+    private val _events = MutableSharedFlow<EditorEvent>(
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+
+    private val ledger = MessageLedger()
+    private var localConsoleSeq: Long = 0L
 
     var surface: EngineSurfaceView? = null
         private set
@@ -85,10 +109,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---------------------------------------------------------------- commands
 
+    /**
+     * Queues a command for the GL thread.
+     *
+     * A command that cannot be sent is never dropped in silence: it is traced, and if the user
+     * asked for it by tapping, the failure is shown. Refresh-loop commands stay quiet so a
+     * startup without a surface does not spray errors at the user.
+     */
     fun send(json: JSONObject) {
-        val view = surface ?: return
-        if (handle == 0L) return
-        view.command(json)
+        val command = json.optString("cmd")
+        when (val readiness = commandReadiness(surface != null, handle)) {
+            is CommandReadiness.Ready -> {
+                InputTrace.commandQueued(command)
+                surface?.command(json)
+            }
+            is CommandReadiness.NotReady -> {
+                InputTrace.commandDropped(command, readiness.reason)
+                if (isUserInitiatedCommand(command)) {
+                    reportError("$command: ${readiness.reason}", force = true)
+                }
+            }
+        }
     }
 
     fun send(command: String, vararg args: Pair<String, Any>) {
@@ -99,9 +140,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Called by [EngineSurfaceView] when a command reply arrives. */
     fun onCommandResult(request: JSONObject, response: JSONObject) {
-        if (!response.optBoolean("ok", false)) {
+        val command = request.optString("cmd")
+        val ok = response.optBoolean("ok", false)
+        InputTrace.reply(command, ok, response.optString("error"))
+        if (!ok) {
             val error = response.optString("error", "command failed")
-            _state.update { it.copy(message = error) }
+            // A tap that fails again must answer again: the dedupe window exists for the 1 Hz
+            // refresh loop, not for a user pressing the same button twice.
+            reportError(
+                if (command.isEmpty()) error else "$command: $error",
+                force = isUserInitiatedCommand(command)
+            )
             return
         }
         when (request.optString("cmd")) {
@@ -121,7 +170,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 notify("Imported ${response.optInt("entities", 0)} objects")
                 send("assets")
             }
-            "setTransform", "setMaterial" -> refreshAll()
+            "play" -> {
+                applyPlayback(response)
+                refreshAll()
+                notify("Playing ${_state.value.sceneName}")
+            }
+            "pause" -> {
+                applyPlayback(response)
+                notify(if (response.optBoolean("paused")) "Paused" else "Resumed")
+            }
+            "resume" -> {
+                applyPlayback(response)
+                notify("Resumed")
+            }
+            "stop" -> {
+                applyPlayback(response)
+                refreshAll()
+                notify("Stopped — scene restored")
+            }
+            "createObject", "deleteObject", "setTransform", "setMaterial" -> refreshAll()
             "undo", "redo" -> refreshAll()
             else -> Unit
         }
@@ -186,6 +253,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(inspector = inspector, selectedId = inspector.id) }
     }
 
+    /** Folds a play/pause/resume/stop reply so the transport never waits for a poll. */
+    private fun applyPlayback(document: JSONObject) {
+        _state.update {
+            it.copy(
+                playing = document.optBoolean("playing", it.playing),
+                paused = document.optBoolean("paused", it.paused)
+            )
+        }
+    }
+
     private fun applyStatus(document: JSONObject) {
         val gpu = document.optJSONObject("gpu")
         _state.update {
@@ -199,6 +276,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 culled = document.optInt("culled", 0),
                 entityCount = document.optInt("entities", 0),
                 playing = document.optBoolean("playing"),
+                paused = document.optBoolean("paused", it.paused),
                 undoDepth = document.optInt("undoDepth", 0),
                 redoDepth = document.optInt("redoDepth", 0),
                 deviceSummary = if (gpu != null) {
@@ -287,6 +365,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (ok) {
             send("tools")
             refreshAll()
+        } else {
+            emit(info.optString("error", "graphics initialisation failed"), EventLevel.Error)
         }
     }
 
@@ -335,9 +415,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun play() = send("play")
     fun pause() = send("pause")
+    fun resume() = send("resume")
     fun stop() {
         send("stop")
         refreshAll()
+    }
+
+    /**
+     * Called from the activity when the editor leaves the foreground.
+     *
+     * A running game is paused: rendering stops with the surface anyway, and pausing here
+     * means coming back does not drop an accumulated delta into the first physics step.
+     */
+    fun onBackgrounded() {
+        if (shouldAutoPauseOnBackground(_state.value.playing, _state.value.paused)) {
+            send("pause")
+        }
     }
 
     fun save() = send("saveScene")
@@ -359,6 +452,42 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun notify(text: String) {
         _state.update { it.copy(message = text) }
+        emit(text, EventLevel.Info)
+    }
+
+    /** A failed command: visible in the overlay, as a transient message, and in the console. */
+    private fun reportError(text: String, force: Boolean = false) {
+        _state.update { it.copy(message = text) }
+        emit(text, EventLevel.Error, force)
+    }
+
+    /**
+     * Emits a notification once per [MessageLedger] window and mirrors it into the console, so
+     * engine failures leave a trail even after the snackbar is gone.
+     */
+    private fun emit(text: String, level: EventLevel, force: Boolean = false) {
+        if (text.isBlank()) return
+        val now = System.currentTimeMillis()
+        // Always record, so de-duplication stays correct even for forced emissions.
+        val allowed = ledger.shouldEmit(text, now)
+        if (!allowed && !force) return
+        appendConsoleLine(level, text)
+        _events.tryEmit(EditorEvent(message = text, level = level, atMillis = now))
+    }
+
+    private fun appendConsoleLine(level: EventLevel, text: String) {
+        localConsoleSeq += 1
+        val line = ConsoleLine(
+            seq = -localConsoleSeq,
+            level = when (level) {
+                EventLevel.Info -> "INFO"
+                EventLevel.Warning -> "WARN"
+                EventLevel.Error -> "ERROR"
+            },
+            tag = "Editor",
+            message = text
+        )
+        _state.update { current -> current.copy(console = (current.console + line).takeLast(400)) }
     }
 
     fun consumeMessage() = _state.update { it.copy(message = null) }

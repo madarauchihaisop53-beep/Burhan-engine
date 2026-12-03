@@ -7,7 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "rendering/gl_api.hpp"
+#include "rhi/cmd_list.hpp"
+#include "rhi/rhi.hpp"
 
 namespace burhan {
 
@@ -36,20 +37,21 @@ public:
     GpuTexture& operator=(const GpuTexture&) = delete;
 
     // `srgb` selects GL_SRGB8_ALPHA8 (albedo/emissive) vs GL_RGBA8 (data maps).
-    bool create2D(const GlApi& gl, const ImageData& image, const TextureSampler& sampler, bool srgb,
-                  std::string* error);
+    bool create2D(rhi::Device& device, const ImageData& image, const TextureSampler& sampler,
+                  bool srgb, std::string* error);
     // 1x1 fallback textures used when a material has no map assigned.
-    bool createSolid(const GlApi& gl, float r, float g, float b, float a);
-    void destroy(const GlApi& gl);
+    bool createSolid(rhi::Device& device, float r, float g, float b, float a);
+    void destroy();
 
-    void bind(const GlApi& gl, gl::Uint unit) const;
-    bool valid() const { return handle_ != 0; }
-    gl::Handle handle() const { return handle_; }
+    void bind(rhi::CmdList& commands, int unit) const;
+    bool valid() const { return static_cast<bool>(handle_); }
+    rhi::TextureHandle handle() const { return handle_; }
     int width() const { return width_; }
     int height() const { return height_; }
 
 private:
-    gl::Handle handle_ = 0;
+    rhi::Device* device_ = nullptr;
+    rhi::TextureHandle handle_{};
     int width_ = 0;
     int height_ = 0;
 };

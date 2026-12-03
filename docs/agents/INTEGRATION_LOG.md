@@ -1,0 +1,75 @@
+# Integration log
+
+Append-only record of what was integrated into `arena/79a9944e-burhan-engine`, when, and what was
+actually run to verify it. Written by `python3 scripts/agent-task.py done <id> --verified "…"`; the
+entries below the line predate the ledger and were backfilled from the commit history so the record
+starts from the truth rather than from an empty file.
+
+Rules for entries:
+
+- **What was run, on which machine, with what result.** "Tests pass" is not an entry.
+- If something was verified only on the host (no device), say so.
+- If a packet was discarded or redone, say why. Silent rewrites are what this log exists to prevent.
+
+## Backfilled — M3 P0-a (runtime foundation)
+
+- `2026-11-30` **core runtime + integration + docs** (`196ecef`, `ff73192`, `cc5707b`, `c4a408c`,
+  `a40fbc9`) — host x86-64, 2 hardware threads: 114/114 cases after a clean rebuild with
+  `-Wall -Wextra -Wpedantic`; ThreadSanitizer clean (0 warnings); ASan+UBSan clean (0 reports);
+  3 stable runs. CI run `46463716465` succeeded (arm64 build + APK 13,517,233 B). Not verified on a
+  device: no phone, NDK or GPU in this session.
+  Discarded along the way: the first `JobSystem::parallelFor` completion protocol (TSan found a
+  use-after-scope; rewritten, ADR 0005 §"The interesting failure").
+
+## Log
+- `2026-12-01 10:02Z` **meta-coordinator-ledger** (qa) — acceptance run on host x86-64: py_compile ok, ledger validate ok (6 packets), plan lists 4 proposed + 1 blocked and starts nothing, doc grep ok; ownership gate tested against 3 fixtures (proposed packet refuses start, overlapping leases refuse, narrow lease fails check)
+- `2026-12-01 10:22Z` **p0b-rhi-resources** (rendering) — host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status.
+- `2026-12-01 10:46Z` **rendering-shadow-caster-cull** (graphics) — host x86-64: 123/123 cases twice (121 + 2 shadow-culling tests); measured 12% casters skipped at 1k items and 23% at 4k via /tmp/bench_shadow (mock GL, submission only); frustumCulling=false restores prior behaviour (test-pinned). Device-unverified: no phone/GPU in session
+
+## 2026-12-01 — P0.2b: command lists (commit `a2ed03a`)
+
+- `rhi::CmdList` + `PipelineState`, `GlCmdList` (issues the calls), `NullCmdList` (counts them).
+- The shadow pass states its pipeline through the command list; `gl::` state calls left that function.
+- **Parity proof**: the 40-event frame sequence test was captured *before* the migration and passed
+  *unchanged* after it. Two real bugs surfaced during the wiring (wrong namespace for `GlApi`, missing
+  depth-compare constants) — exactly what an unchanged expectation is for.
+- No state deduplication, by design and by comment: it changes the emitted sequence and needs the
+  render graph plus a measurement.
+- Verification: host 127/127 clean rebuild; TSan 127/127 0 warnings; ASan+UBSan 127/127 0 reports with
+  `detect_leaks=1`; CI APK `46658731143`, sanitizers `46658731223`, both success on `a2ed03a`.
+- Ledger: `p0b-rhi-commands` done; `p0b-rhi-migration` now the only ready packet. P1 untouched.
+
+## 2026-12-01 — P0.2c: resource migration
+
+- RHI: sampler/compare state on `TextureDesc`, depth `FramebufferHandle` with completeness check,
+  `VertexArrayHandle` with declarative attributes, `CmdList::bindFramebuffer/bindTexture/drawIndexed`.
+- `GpuTexture`, `GpuMesh`, `ShadowMap` migrated; `destroy()` is argument-free (the handle knows its owner).
+- Gate landed: `scripts/check-gl-isolation.py`, wired into the sanitizer workflow. Shader programs are a
+  pinned, documented exception until P1.1.
+- Bugs found by the migration: null backend accepted a colour texture as a depth attachment; two tests
+  gave the asset database a device that did not outlive the engine.
+- Verification: 130/130 host, TSan 130/130 (0 warnings), ASan+UBSan 130/130 with `detect_leaks=1`,
+  40-event parity test unchanged, gate green.
+- CI on `0050a79`: `46671213248` (android-build, arm64 + APK) and `46671213392` (sanitizers, including the
+  new isolation gate) — both success.
+
+## 2026-12-01 — P0.6 capability tiers
+
+- `rendering/capability_tier.{hpp,cpp}`: capabilities -> render settings, clamp-down only, every change logged.
+- Wired into `Renderer::initialize`; a capable device is provably untouched (test-pinned).
+- Verification: 134/134 host, TSan 134/134, ASan+UBSan 134/134 with leak detection, isolation gate green; CI `46863570587` (APK) and `46863570520` (sanitizers) success on `1027947`.
+
+## 2026-12-01 — P0.5 allocation counters
+
+- `memoryStats()` / `resetMemoryPeaks()` in `core/memory.*`; atomics updated by the allocator, CAS peak.
+- 3 tests; the aggregate test asserts monotonic totals because absolute live bytes raced with worker threads.
+- Verification: 137/137 host, TSan 137/137 (0 warnings), ASan+UBSan 137/137 with leak detection.
+
+## 2026-12-01 — P0.2d shader programs and pipeline objects
+
+- RHI: `ShaderProgramDesc` + `ShaderHandle`, tagged `UniformValue`, `PipelineDesc`/`PipelineHandle`,
+  `CmdList::bindPipeline`; GL backend compiles/links with per-program location cache and applies state
+  before `UseProgram`; null backend validates instead of compiling.
+- `Shader` is now a handle over the device; renderer call sites changed mechanically.
+- Gate: `shader.*` removed from `PINNED`; verified green with them absent.
+- Verification: 140/140 host, TSan 140/140 (0 warnings), ASan+UBSan 140/140 with leak detection.

@@ -1,0 +1,458 @@
+// Core infrastructure tests: frame arenas, the job pool, and the frame profiler.
+//
+// These cover the first slice of the M3 foundation (docs/M3_ROADMAP.md, P0-core): memory that
+// does not churn per frame, parallelism that is deterministic, and timing data the editor can
+// show. Everything here runs on the host with no GPU and no device.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/jobs.hpp"
+#include "core/memory.hpp"
+#include "core/profile.hpp"
+#include "rendering/shadow_map.hpp"
+#include "editor_bridge/native_bridge.hpp"
+#include "mock_gl.hpp"
+#include "platform/file_system.hpp"
+#include "test_framework.hpp"
+
+using namespace burhan;
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define BURHAN_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define BURHAN_TEST_SANITIZED 1
+#endif
+#endif
+#ifndef BURHAN_TEST_SANITIZED
+#define BURHAN_TEST_SANITIZED 0
+#endif
+
+namespace {
+
+double elapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Arena
+// ---------------------------------------------------------------------------------------------
+
+TEST(arena_aligns_allocations_and_tracks_usage) {
+    Arena arena(1024, "test");
+    EXPECT_EQ(static_cast<size_t>(1024), arena.capacity());
+    EXPECT_EQ(static_cast<size_t>(0), arena.used());
+
+    void* first = arena.allocate(3, 16);
+    EXPECT_TRUE(first != nullptr);
+    void* second = arena.allocate(1, 64);
+    EXPECT_TRUE(second != nullptr);
+    // The second pointer must be 64-byte aligned even though the first allocation was 3 bytes.
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(second) % 64u);
+    EXPECT_TRUE(arena.used() > 0);
+    EXPECT_EQ(static_cast<uint64_t>(0), arena.overflows());
+    // Alignment must not have shifted the payload start of the first block.
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(first) % 16u);
+}
+
+TEST(arena_reset_reuses_storage_and_reports_overflow) {
+    Arena arena(256, "test");
+    void* block = arena.allocate(128, 16);
+    EXPECT_TRUE(block != nullptr);
+    arena.reset();
+    EXPECT_EQ(static_cast<size_t>(0), arena.used());
+    // Same address after a reset: the storage is reused, nothing was freed.
+    void* again = arena.allocate(128, 16);
+    EXPECT_TRUE(again == block);
+    EXPECT_TRUE(arena.highWater() >= 128);
+
+    // A request larger than the capacity fails loudly instead of returning a short block.
+    EXPECT_TRUE(arena.allocate(4096, 16) == nullptr);
+    EXPECT_EQ(static_cast<uint64_t>(1), arena.overflows());
+    // Bad alignment is refused as well.
+    EXPECT_TRUE(arena.allocate(8, 24) == nullptr);
+    EXPECT_EQ(static_cast<uint64_t>(2), arena.overflows());
+}
+
+TEST(arena_create_constructs_objects_in_place) {
+    Arena arena(512, "test");
+    struct Point {
+        float x = 0.0f;
+        float y = 0.0f;
+        int tag = -1;
+    };
+    Point* point = arena.create<Point>();
+    EXPECT_TRUE(point != nullptr);
+    EXPECT_NEAR(0.0, point->x, 1e-6);
+    EXPECT_EQ(-1, point->tag);
+    Point* tagged = arena.create<Point>(Point{1.5f, -2.5f, 7});
+    EXPECT_TRUE(tagged != nullptr);
+    EXPECT_NEAR(1.5, tagged->x, 1e-6);
+    EXPECT_EQ(7, tagged->tag);
+    EXPECT_TRUE(tagged != point);
+}
+
+TEST(arena_allocate_array_constructs_contiguous_items) {
+    Arena arena(2048, "test");
+    auto* lights = arena.allocateArray<PointLight>(4);
+    EXPECT_TRUE(lights != nullptr);
+    if (lights != nullptr) {
+        // Defaults from the struct, not uninitialised arena memory.
+        EXPECT_NEAR(1.0, lights[0].color.r, 1e-6);
+        EXPECT_NEAR(10.0, lights[3].range, 1e-6);
+        EXPECT_NEAR(4.0, lights[2].intensity, 1e-6);
+        // Contiguous, evenly spaced elements.
+        EXPECT_EQ(static_cast<size_t>(sizeof(PointLight)),
+                  static_cast<size_t>(reinterpret_cast<const char*>(lights + 1) -
+                                      reinterpret_cast<const char*>(lights)));
+    }
+    EXPECT_TRUE(arena.allocateArray<PointLight>(0) == nullptr);
+    // 1000 lights (~36 KB) cannot fit in a 2 KB arena: nullptr, counted, no partial block.
+    const uint64_t before = arena.overflows();
+    EXPECT_TRUE(arena.allocateArray<PointLight>(1000) == nullptr);
+    EXPECT_EQ(before + 1, arena.overflows());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------------------------
+
+TEST(jobs_parallel_for_covers_every_index_once) {
+    JobSystem jobs(3);
+    EXPECT_EQ(3u, jobs.workerCount());
+    const size_t count = 100000;
+    std::vector<int> hits(count, 0);
+    jobs.parallelFor(count, 97, [&hits](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            hits[i] += 1;
+        }
+    });
+    size_t missing = 0;
+    size_t duplicated = 0;
+    for (int value : hits) {
+        if (value == 0) {
+            ++missing;
+        } else if (value > 1) {
+            ++duplicated;
+        }
+    }
+    EXPECT_EQ(static_cast<size_t>(0), missing);
+    EXPECT_EQ(static_cast<size_t>(0), duplicated);
+    const JobSystem::Stats stats = jobs.stats();
+    EXPECT_TRUE(stats.chunks == (count + 96) / 97);
+    EXPECT_TRUE(stats.dispatches >= 1);
+}
+
+TEST(jobs_parallel_for_is_deterministic) {
+    JobSystem jobs(3);
+    const size_t count = 50000;
+    auto run = [&jobs, count]() {
+        std::vector<uint64_t> sums((count + 255) / 256, 0);
+        jobs.parallelFor(count, 256, [&sums](size_t begin, size_t end) {
+            const size_t chunk = begin / 256;
+            uint64_t total = 0;
+            for (size_t i = begin; i < end; ++i) {
+                total += i * 3u + 1u;
+            }
+            sums[chunk] += total;
+        });
+        return sums;
+    };
+    const std::vector<uint64_t> first = run();
+    const std::vector<uint64_t> second = run();
+    EXPECT_TRUE(first.size() == second.size());
+    bool identical = first.size() == second.size();
+    for (size_t i = 0; identical && i < first.size(); ++i) {
+        identical = first[i] == second[i];
+    }
+    EXPECT_TRUE(identical);
+    // And the totals are right, not just stable.
+    uint64_t expected = 0;
+    for (size_t i = 0; i < count; ++i) {
+        expected += i * 3u + 1u;
+    }
+    uint64_t actual = 0;
+    for (uint64_t value : first) {
+        actual += value;
+    }
+    EXPECT_TRUE(actual == expected);
+}
+
+TEST(jobs_nested_parallel_for_runs_inline_without_deadlock) {
+    JobSystem jobs(3);
+    std::atomic<int> outerChunks{0};
+    std::atomic<int> innerChunks{0};
+    std::atomic<int> workerOuterChunks{0};
+    std::atomic<int> workerInnerChunks{0};
+    const bool wasWorker = jobs.currentThreadIsWorker();
+    jobs.parallelFor(64, 8, [&](size_t begin, size_t end) {
+        outerChunks.fetch_add(1);
+        if (jobs.currentThreadIsWorker()) {
+            workerOuterChunks.fetch_add(1);
+        }
+        // Long enough for the pool to pick up ranges, so worker-side nesting is actually exercised.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Nested dispatch from inside a job: must complete on the same thread, never wait on the
+        // pool (which is busy inside this very dispatch).
+        jobs.parallelFor(16, 4, [&](size_t innerBegin, size_t innerEnd) {
+            if (jobs.currentThreadIsWorker()) {
+                workerInnerChunks.fetch_add(1);
+            }
+            innerChunks.fetch_add(static_cast<int>(innerEnd - innerBegin));
+        });
+        (void)begin;
+        (void)end;
+    });
+    EXPECT_EQ(8, outerChunks.load());
+    EXPECT_EQ(8 * 16, innerChunks.load());
+    EXPECT_FALSE(wasWorker);
+    EXPECT_FALSE(jobs.currentThreadIsWorker());
+    // The pool took part, and nested dispatches from workers completed without deadlocking.
+    EXPECT_TRUE(workerOuterChunks.load() > 0);
+    if (workerOuterChunks.load() > 0) {
+        EXPECT_TRUE(workerInnerChunks.load() > 0);
+        EXPECT_TRUE(jobs.stats().inlineRuns >= 1);
+    }
+}
+
+TEST(jobs_parallel_for_beats_serial_on_multiple_cores) {
+    if (std::thread::hardware_concurrency() < 2) {
+        // Single-core CI: the pool still works, but a speedup assertion would be a lie.
+        return;
+    }
+    if (BURHAN_TEST_SANITIZED) {
+        // TSan (and ASan) serialise and instrument every atomic: a wall-clock comparison here
+        // measures the sanitizer, not the pool. Correctness still runs, the timing does not.
+        JobSystem jobs(0);
+        const size_t count = 10000;
+        std::vector<int> hits(count, 0);
+        jobs.parallelFor(count, 64, [&hits](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                hits[i] = 1;
+            }
+        });
+        EXPECT_EQ(static_cast<size_t>(count), static_cast<size_t>(std::count(hits.begin(), hits.end(), 1)));
+        return;
+    }
+    JobSystem jobs(0);
+    const size_t count = 4000000;
+    auto work = [](size_t begin, size_t end) {
+        volatile uint64_t sink = 0;
+        for (size_t i = begin; i < end; ++i) {
+            sink = sink + i;
+        }
+    };
+    double bestSerial = 1e9;
+    double bestParallel = 1e9;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto serialStart = std::chrono::steady_clock::now();
+        work(0, count);
+        bestSerial = std::min(bestSerial, elapsedMs(serialStart));
+
+        const auto parallelStart = std::chrono::steady_clock::now();
+        jobs.parallelFor(count, 4096, work);
+        bestParallel = std::min(bestParallel, elapsedMs(parallelStart));
+    }
+    // Deliberately lenient: hosted runners share cores, so this asserts "actually parallel",
+    // not a specific speedup factor.
+    EXPECT_TRUE(bestParallel < bestSerial);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profiler
+// ---------------------------------------------------------------------------------------------
+
+TEST(profiler_nests_zones_and_merges_worker_threads) {
+    Profiler& profiler = Profiler::instance();
+    profiler.setEnabled(true);
+    profiler.beginFrame();
+    {
+        BURHAN_PROFILE("outer");
+        for (int i = 0; i < 4; ++i) {
+            BURHAN_PROFILE("inner");
+        }
+    }
+    {
+        JobSystem jobs(2);
+        jobs.parallelFor(16, 1, [](size_t, size_t) {
+            BURHAN_PROFILE("worker");
+            volatile int spin = 0;
+            for (int i = 0; i < 1000; ++i) {
+                spin = spin + i;
+            }
+        });
+    }
+    profiler.endFrame();
+
+    const std::vector<Profiler::Sample> samples = profiler.samples();
+    const auto find = [&samples](const char* name) -> const Profiler::Sample* {
+        for (const Profiler::Sample& sample : samples) {
+            if (std::string(sample.name) == name) {
+                return &sample;
+            }
+        }
+        return nullptr;
+    };
+    const Profiler::Sample* outer = find("outer");
+    const Profiler::Sample* inner = find("inner");
+    const Profiler::Sample* worker = find("worker");
+    EXPECT_TRUE(outer != nullptr);
+    EXPECT_TRUE(inner != nullptr);
+    EXPECT_TRUE(worker != nullptr);
+    if (outer != nullptr && inner != nullptr) {
+        EXPECT_EQ(static_cast<uint64_t>(1), outer->calls);
+        EXPECT_EQ(static_cast<uint64_t>(4), inner->calls);
+        // The nested zones cannot exceed their parent.
+        EXPECT_TRUE(inner->milliseconds <= outer->milliseconds + 0.001);
+    }
+    if (worker != nullptr) {
+        // 16 zones recorded on worker threads must all be merged into one sample.
+        EXPECT_EQ(static_cast<uint64_t>(16), worker->calls);
+    }
+    EXPECT_TRUE(profiler.frameMilliseconds() >= 0.0);
+}
+
+TEST(profiler_disabled_records_nothing) {
+    Profiler& profiler = Profiler::instance();
+    profiler.setEnabled(false);
+    profiler.beginFrame();
+    {
+        BURHAN_PROFILE("ignored");
+    }
+    profiler.endFrame();
+    EXPECT_EQ(static_cast<size_t>(0), profiler.samples().size());
+    profiler.setEnabled(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Integration: the engine frame reports zones and job stats through the existing stats command.
+// ---------------------------------------------------------------------------------------------
+
+TEST(engine_frame_reports_profile_zones_and_job_workers) {
+    DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+    DiskFileSystem projectFs{burhan_test::freshDir("/tmp/burhan_core_stats")};
+    projectFs.createDirectories(".");
+
+    NativeBridge bridge;
+    Json created = bridge.createEngine(&assetFs, &projectFs);
+    EXPECT_TRUE(created["ok"].get<bool>());
+
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    Json surface = bridge.surfaceCreated(1280, 720, burhan_test::mockGlProcLoader, "mock");
+    EXPECT_TRUE(surface["ok"].get<bool>());
+
+    // More point lights than the renderer accepts: the engine stages them in its frame arena and
+    // must clamp to maxPointLights, not overflow or lose the ones that fit.
+    Scene& scene = bridge.session()->engine().scene();
+    for (int i = 0; i < 12; ++i) {
+        const EntityId id = scene.createEntity("light" + std::to_string(i));
+        Entity* entity = scene.find(id);
+        entity->light = LightComponent{};
+        entity->transform.position = glm::vec3(static_cast<float>(i) * 0.5f, 1.0f, 0.0f);
+    }
+
+    // Two frames: the first may be a cold start (shader compile, texture uploads).
+    bridge.renderFrame(1.0 / 60.0);
+    const Json frame = bridge.renderFrame(1.0 / 60.0);
+    EXPECT_TRUE(frame["ready"].get<bool>());
+    EXPECT_TRUE(frame["drawCalls"].get<int>() >= 0);
+
+    const Json stats = bridge.command("{\"cmd\":\"status\"}");
+    EXPECT_TRUE(stats["ok"].get<bool>());
+    const Json& cpu = stats["cpu"];
+    EXPECT_TRUE(cpu.is_object());
+    EXPECT_TRUE(cpu.contains("frameMs"));
+    const Json& zones = cpu["zones"];
+    EXPECT_TRUE(zones.is_array());
+    bool hasUpdate = false;
+    bool hasRender = false;
+    for (const auto& zone : zones) {
+        const std::string name = zone.value("name", std::string());
+        if (name == "update") {
+            hasUpdate = true;
+        }
+        if (name == "render") {
+            hasRender = true;
+        }
+    }
+    EXPECT_TRUE(hasUpdate);
+    EXPECT_TRUE(hasRender);
+
+    const Json& jobs = stats["jobs"];
+    EXPECT_TRUE(jobs.is_object());
+    EXPECT_TRUE(jobs["workers"].get<int>() >= 1);
+    EXPECT_TRUE(jobs["chunks"].is_number_unsigned());
+
+    const Json& lights = stats["lights"];
+    EXPECT_TRUE(lights.is_object());
+    EXPECT_EQ(8, lights["point"].get<int>());
+    EXPECT_EQ(8, lights["max"].get<int>());
+    EXPECT_EQ(static_cast<uint64_t>(0), lights["arenaOverflows"].get<uint64_t>());
+
+    bridge.surfaceDestroyed();
+}
+
+// --- P0.5: allocation counters ---
+
+TEST(memory_stats_track_arena_allocation_and_reset) {
+    const MemoryStats before = memoryStats();
+    {
+        Arena arena(1024, "stats-test");
+        EXPECT_TRUE(memoryStats().arenas == before.arenas + 1);
+        EXPECT_TRUE(memoryStats().capacityBytes == before.capacityBytes + 1024);
+        void* block = arena.allocate(128);
+        EXPECT_TRUE(block != nullptr);
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes + 128);
+        EXPECT_TRUE(memoryStats().peakUsedBytes >= before.peakUsedBytes + 128);
+        void* second = arena.allocate(64);
+        EXPECT_TRUE(second != nullptr);
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes + 192);
+        arena.reset();
+        // Reset returns the bytes but keeps the history: that is what a peak is for.
+        EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);
+        EXPECT_TRUE(memoryStats().peakUsedBytes >= before.peakUsedBytes + 192);
+    }
+    EXPECT_TRUE(memoryStats().arenas == before.arenas);
+    EXPECT_TRUE(memoryStats().capacityBytes == before.capacityBytes);
+    EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);
+}
+
+TEST(memory_stats_count_overflows_without_leaking_bytes) {
+    const MemoryStats before = memoryStats();
+    Arena arena(64, "overflow-test");
+    EXPECT_TRUE(arena.allocate(1024) == nullptr);
+    EXPECT_TRUE(arena.overflows() == 1);
+    EXPECT_TRUE(memoryStats().overflows == before.overflows + 1);
+    EXPECT_TRUE(memoryStats().usedBytes == before.usedBytes);  // a refusal costs nothing
+}
+
+TEST(memory_stats_aggregate_across_arenas_and_survive_reset_of_peaks) {
+    const MemoryStats baseline = memoryStats();
+    Arena first(256, "aggregate-a");
+    Arena second(512, "aggregate-b");
+    EXPECT_TRUE(first.allocate(100) != nullptr);
+    EXPECT_TRUE(second.allocate(200) != nullptr);
+    const MemoryStats stats = memoryStats();
+    // Monotonic totals only: worker threads from earlier tests may still be tearing arenas down, so
+    // an absolute live-bytes assertion here would be a race dressed up as a test.
+    EXPECT_TRUE(stats.allocations >= baseline.allocations + 2);
+    EXPECT_TRUE(stats.peakUsedBytes >= baseline.peakUsedBytes);
+    EXPECT_TRUE(first.used() == 100 && second.used() == 200);
+    EXPECT_TRUE(stats.capacityBytes >= 768);
+    resetMemoryPeaks();
+    const MemoryStats afterReset = memoryStats();
+    EXPECT_TRUE(afterReset.peakUsedBytes == afterReset.usedBytes);
+    EXPECT_TRUE(afterReset.allocations == 0);
+    // Live bytes are not history: a reset must not pretend the arenas are empty.
+    EXPECT_TRUE(afterReset.usedBytes == stats.usedBytes);
+    EXPECT_TRUE(afterReset.peakUsedBytes >= afterReset.usedBytes);
+}

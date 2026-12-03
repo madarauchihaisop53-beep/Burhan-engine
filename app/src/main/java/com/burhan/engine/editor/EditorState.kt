@@ -21,6 +21,7 @@ data class EditorState(
     val console: List<ConsoleLine> = emptyList(),
     val toolCount: Int = 0,
     val playing: Boolean = false,
+    val paused: Boolean = false,
     val sceneName: String = "",
     val gizmoMode: String = "translate",
     val fps: Double = 0.0,

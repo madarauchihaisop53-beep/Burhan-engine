@@ -1,5 +1,7 @@
 #include "editor_bridge/editor_session.hpp"
 
+#include "core/profile.hpp"
+
 #include <cmath>
 #include <limits>
 
@@ -19,6 +21,26 @@ Json okJson(Json data) {
         result[it.key()] = it.value();
     }
     return result;
+}
+
+// Commands that change scene content. While play mode runs, the live scene belongs to
+// physics and Lua: the editor must not write to it, or Stop would restore a snapshot that
+// silently discards whatever the user changed during play.
+bool isSceneMutation(const std::string& cmd) {
+    static const char* kMutations[] = {
+        "createObject",  "setTransform",   "renameObject",   "deleteObject",
+        "duplicateObject", "createMaterial", "setMaterialProperty", "assignMaterial",
+        "setMaterial",   "addLight",       "setLightProperty", "setEnvironment",
+        "generateTerrain", "scatterVegetation", "createCamera", "createPlayerController",
+        "attachScript",  "setPhysicsProperty", "undo",       "redo",
+        "saveScene",     "reloadScene",    "importAsset",    "tool",
+    };
+    for (const char* name : kMutations) {
+        if (cmd == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 glm::vec3 readVec3(const Json& value, glm::vec3 fallback) {
@@ -65,8 +87,14 @@ void EditorSession::shutdown() { engine_.shutdown(); }
 void EditorSession::resizeViewport(int width, int height) { engine_.resizeViewport(width, height); }
 
 Json EditorSession::renderFrame(double deltaSeconds) {
-    engine_.update(deltaSeconds);
+    // One telemetry frame per rendered frame: zones opened anywhere on any thread are merged here.
+    Profiler::instance().beginFrame();
+    {
+        BURHAN_PROFILE("update");
+        engine_.update(deltaSeconds);
+    }
     if (!engine_.graphicsReady()) {
+        Profiler::instance().endFrame();
         return Json{{"ready", false}, {"renderer", "not ready"}, {"drawCalls", 0}, {"triangles", 0}};
     }
     const EntityId selected = engine_.scene().selected();
@@ -82,6 +110,7 @@ Json EditorSession::renderFrame(double deltaSeconds) {
     }
     engine_.renderer().setGizmoOverlay(overlay);
     const RenderStats stats = engine_.renderFrame();
+    Profiler::instance().endFrame();
     return Json{{"ready", true},
                 {"drawCalls", stats.drawCalls},
                 {"triangles", stats.triangles},
@@ -163,6 +192,10 @@ Json EditorSession::buildConsole(uint64_t sinceSeq) {
 }
 
 Json EditorSession::applyTool(const std::string& name, const Json& args, AiPermissionMode mode) {
+    if (engine_.playing()) {
+        // Defence in depth: the command guard already rejects these in play mode.
+        return errorJson("editing is disabled in play mode");
+    }
     ToolContext context = engine_.makeToolContext(mode);
     const ToolResult result = engine_.tools().execute(context, name, args);
     if (!result.ok) {
@@ -173,12 +206,16 @@ Json EditorSession::applyTool(const std::string& name, const Json& args, AiPermi
 }
 
 Json EditorSession::handleCommand(const Json& command) {
+    BURHAN_PROFILE("command");
     if (!command.is_object()) {
         return errorJson("command must be a JSON object");
     }
     const std::string cmd = command.value("cmd", "");
     if (cmd.empty()) {
         return errorJson("missing 'cmd'");
+    }
+    if (engine_.playing() && isSceneMutation(cmd)) {
+        return errorJson("editing is disabled in play mode");
     }
     Scene& scene = engine_.scene();
     UndoStack& undo = engine_.undoStack();
@@ -251,7 +288,21 @@ Json EditorSession::handleCommand(const Json& command) {
         if (!imported->entities.empty()) {
             scene.select(imported->entities.front());
         }
-        engine_.saveAssetIndex();
+        // Durability. The asset index alone is not enough: it stores ids and paths, so after a
+        // restart the meshes could not be resolved and the model vanished. Save the scene (the
+        // entity graph) and the geometry index together, report a failure instead of pretending
+        // success, and frame the camera so an import of unknown size is visible immediately.
+        const Status sceneSaved = engine_.saveScene();
+        const Status indexSaved = engine_.saveAssetIndex();
+        if (!sceneSaved) {
+            return errorJson("imported, but the scene could not be saved: " + sceneSaved.error);
+        }
+        if (!indexSaved) {
+            return errorJson("imported, but the asset index could not be saved: " + indexSaved.error);
+        }
+        if (!imported->entities.empty()) {
+            focusOn(imported->entities.front());
+        }
         return okJson(data);
     }
     if (cmd == "undo") {
@@ -356,12 +407,7 @@ Json EditorSession::handleCommand(const Json& command) {
         if (selected == kInvalidEntity) {
             return errorJson("nothing selected");
         }
-        const AABB bounds = scene.worldBounds(selected);
-        if (bounds.valid) {
-            engine_.camera().focusOn(bounds.center(), bounds.radius());
-        } else {
-            engine_.camera().focusOn(scene.worldPosition(selected), 2.0f);
-        }
+        focusOn(selected);
         return okJson(Json{{"focused", idToHex(selected)}});
     }
     if (cmd == "camera") {
@@ -374,15 +420,39 @@ Json EditorSession::handleCommand(const Json& command) {
     }
     if (cmd == "play") {
         const Status status = engine_.play();
-        return status ? okJson(Json{{"playing", true}}) : errorJson(status.error);
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true},
+                           {"paused", false},
+                           {"entities", engine_.scene().entityCount()},
+                           {"snapshotBytes", engine_.runtimeSnapshotBytesEstimate()},
+                           {"playStartCostMs", engine_.playStartCostMs()},
+                           {"scriptErrors", engine_.scripts().errors().size()}});
     }
     if (cmd == "pause") {
-        engine_.pause(command.value("paused", true));
-        return okJson(Json{{"paused", engine_.paused()}});
+        const Status status = engine_.pause(command.value("paused", true));
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true}, {"paused", engine_.paused()}});
+    }
+    if (cmd == "resume") {
+        const Status status = engine_.resume();
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", true}, {"paused", false}});
     }
     if (cmd == "stop") {
-        engine_.stop();
-        return okJson(Json{{"playing", false}});
+        const Status status = engine_.stop();
+        if (!status) {
+            return errorJson(status.error);
+        }
+        return okJson(Json{{"playing", false},
+                           {"paused", false},
+                           {"entities", engine_.scene().entityCount()},
+                           {"snapshotBytes", engine_.runtimeSnapshotBytesEstimate()}});
     }
     if (cmd == "scriptErrors") {
         return okJson(Json{{"errors", engine_.scripts().errors()}});
@@ -429,6 +499,16 @@ Json EditorSession::handleCommand(const Json& command) {
 
 Json EditorSession::viewportEvent(const Json& event) {
     const std::string type = event.value("type", "");
+    if (engine_.playing()) {
+        // The runtime owns the scene and the game camera owns the view: no gizmo drags,
+        // no orbit/pan/zoom, no taps changing the restored selection.
+        pointerDown_ = false;
+        activeGizmoAxis_ = kGizmoAxisNone;
+        if (type == "up") {
+            return okJson(Json{{"picked", false}, {"playing", true}});
+        }
+        return okJson(Json{{"playing", true}, {"gizmoAxis", kGizmoAxisNone}});
+    }
     Camera& camera = engine_.camera();
     Scene& scene = engine_.scene();
 
@@ -575,6 +655,18 @@ Json EditorSession::viewportEvent(const Json& event) {
         return okJson(Json{{"distance", camera.distance()}});
     }
     return errorJson("unknown viewport event: " + type);
+}
+
+void EditorSession::focusOn(EntityId id) {
+    if (id == kInvalidEntity) {
+        return;
+    }
+    const AABB bounds = engine_.scene().worldBounds(id);
+    if (bounds.valid) {
+        engine_.camera().focusOn(bounds.center(), bounds.radius());
+    } else {
+        engine_.camera().focusOn(engine_.scene().worldPosition(id), 2.0f);
+    }
 }
 
 }  // namespace burhan

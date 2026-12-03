@@ -1,6 +1,9 @@
 #include "runtime/engine.hpp"
 
+#include "core/profile.hpp"
+
 #include <algorithm>
+#include <cmath>
 
 #include "core/log.hpp"
 #include "core/version.hpp"
@@ -19,6 +22,11 @@ Status Engine::initialize(const EngineConfig& config) {
     config_ = config;
     if (config_.projectFiles == nullptr) {
         return Status::failure("engine requires a writable project filesystem");
+    }
+    if (!jobs_) {
+        // Worker pool: max(1, cores - 1) threads, capped in JobSystem. Created here so every
+        // subsystem built afterwards can borrow it.
+        jobs_ = std::make_unique<JobSystem>();
     }
     assets_.setFileSystem(config_.projectFiles);
     scripts_.setFileSystem(config_.projectFiles);
@@ -39,6 +47,12 @@ Status Engine::initialize(const EngineConfig& config) {
     const Status indexStatus = assets_.loadIndex(config_.assetIndexPath);
     if (!indexStatus) {
         BURHAN_DEBUG(kTag, "no asset index yet (" << indexStatus.error << ")");
+    } else {
+        // The index stores ids and paths, not geometry. Without re-parsing the model files, a
+        // scene saved with an imported model reloads with its entities but no mesh data, and the
+        // model silently disappears - which is exactly what "the asset vanishes after restart"
+        // looked like. Registration is by path, so the saved asset ids stay valid.
+        assets_.restoreModelData();
     }
 
     if (!config_.projectFiles->exists(config_.defaultScenePath)) {
@@ -80,7 +94,7 @@ Status Engine::initializeGraphics(const GlApi& gl) {
         BURHAN_ERROR(kTag, "renderer initialisation failed: " << error);
         return Status::failure(error);
     }
-    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(glApi_, id, nullptr); });
+    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(renderer_.device(), id, nullptr); });
     renderer_.setViewport(camera_.viewportWidth(), camera_.viewportHeight());
     syncRenderSettings();
     graphicsReady_ = true;
@@ -96,9 +110,17 @@ void Engine::shutdownGraphics() {
 }
 
 void Engine::shutdown() {
+    if (playing_) {
+        stop();
+    }
+    runtimeScene_.reset();
+    hasSnapshot_ = false;
+    snapshotBytesEstimate_ = 0;
     shutdownGraphics();
     scripts_.shutdown();
     physics_.clear();
+    // Workers are joined before the subsystems they might reference are gone.
+    jobs_.reset();
     initialized_ = false;
 }
 
@@ -123,36 +145,118 @@ void Engine::syncRenderSettings() {
     renderer_.setSettings(settings);
 }
 
+namespace {
+
+// Rough heap footprint of a scene snapshot, for the status readout only. Entity and
+// material payloads are dominated by fixed-size structs plus their strings/vectors;
+// meshes and textures are referenced by AssetId and are never duplicated.
+std::size_t estimateSceneBytes(const Scene& scene) {
+    std::size_t bytes = 0;
+    for (EntityId id : scene.allEntities()) {
+        const Entity* entity = scene.find(id);
+        if (entity == nullptr) {
+            continue;
+        }
+        bytes += sizeof(Entity) + entity->name.size();
+        bytes += entity->children.size() * sizeof(EntityId);
+        if (entity->script.has_value()) {
+            bytes += entity->script->scriptPath.size();
+        }
+    }
+    bytes += scene.materials().size() * sizeof(PbrMaterial);
+    return bytes;
+}
+
+}  // namespace
+
 Status Engine::play() {
     if (!initialized_) {
         return Status::failure("engine not initialized");
     }
+    if (playing_) {
+        return Status::failure("already in play mode");
+    }
+    if (hasSnapshot_) {
+        // Defensive: a stale snapshot means a previous session never stopped.
+        return Status::failure("play mode state is inconsistent; stop first");
+    }
+    const double startMs = monotonicSeconds();
+    // Value copy of the same Scene type: bit-exact transforms, ids, hierarchy, materials,
+    // environment and selection. No serialisation, no asset duplication.
+    runtimeScene_.emplace(scene_);
+    snapshotBytesEstimate_ = estimateSceneBytes(scene_);
+    hasSnapshot_ = true;
     playing_ = true;
     paused_ = false;
     playTime_ = 0.0;
+    skipSimulationFrames_ = 1;
     scripts_.clearErrors();
     scripts_.resetInstances(scene_);
     physics_.syncFromScene(scene_);
     applyPoseFromSceneCamera();
-    BURHAN_INFO(kTag, "play mode started");
+    playStartCostMs_ = (monotonicSeconds() - startMs) * 1000.0;
+    BURHAN_INFO(kTag, "play mode started (" << scene_.entityCount() << " entities, snapshot ~"
+                                            << snapshotBytesEstimate_ << " bytes, "
+                                            << playStartCostMs_ << " ms)");
     return Status::success();
 }
 
-void Engine::pause(bool paused) {
+Status Engine::pause(bool paused) {
+    if (!playing_) {
+        return Status::failure("not in play mode");
+    }
+    if (paused_ == paused) {
+        return Status::success();  // idempotent: repeated presses cannot wedge the mode
+    }
     paused_ = paused;
-    BURHAN_INFO(kTag, std::string(paused ? "paused" : "resumed"));
+    if (!paused_) {
+        // Resuming: burn one frame with dt = 0 so a clamped delta is never spent at once.
+        skipSimulationFrames_ = 1;
+    }
+    BURHAN_INFO(kTag, std::string(paused ? "play mode paused" : "play mode resumed"));
+    return Status::success();
 }
 
-void Engine::stop() {
+Status Engine::resume() {
     if (!playing_) {
-        return;
+        return Status::failure("not in play mode");
     }
-    playing_ = false;
-    paused_ = false;
+    if (!paused_) {
+        return Status::failure("not paused");
+    }
+    return pause(false);
+}
+
+Status Engine::stop() {
+    if (!playing_) {
+        return Status::failure("not in play mode");
+    }
+    // Tear the runtime down first: scripts lose their instances and physics loses its
+    // bodies before the scene is replaced, so nothing keeps a pointer into a moved scene.
     scripts_.resetInstances(scene_);
     physics_.clear();
+    playing_ = false;
+    paused_ = false;
+    skipSimulationFrames_ = 0;
     camera_.clearPoseOverride();
-    BURHAN_INFO(kTag, "play mode stopped");
+    playTime_ = 0.0;
+    if (!runtimeScene_.has_value()) {
+        snapshotBytesEstimate_ = 0;
+        hasSnapshot_ = false;
+        BURHAN_ERROR(kTag, "stop without a runtime snapshot; runtime changes were discarded");
+        updateRenderCamera();
+        return Status::failure("no runtime snapshot to restore");
+    }
+    // Move-assign: the restore cannot fail, and the live scene is never left half-written.
+    scene_ = std::move(*runtimeScene_);
+    runtimeScene_.reset();
+    hasSnapshot_ = false;
+    snapshotBytesEstimate_ = 0;
+    syncRenderSettings();
+    updateRenderCamera();
+    BURHAN_INFO(kTag, "play mode stopped; editor scene restored (" << scene_.entityCount()
+                                                                  << " entities)");
+    return Status::success();
 }
 
 void Engine::applyPoseFromSceneCamera() {
@@ -178,13 +282,28 @@ void Engine::applyPoseFromSceneCamera() {
 }
 
 void Engine::update(double deltaSeconds) {
+    BURHAN_PROFILE("sim");
     timer_.tick();
-    if (playing_ && !paused_) {
-        playTime_ += deltaSeconds;
-        physics_.step(scene_, deltaSeconds);
-        scripts_.update(scene_, deltaSeconds);
-        applyPoseFromSceneCamera();
+    if (!playing_ || paused_) {
+        return;
     }
+    // Guard against negative/NaN deltas and against a long stall (backgrounding, a
+    // debugger pause, a slow first frame) turning into one enormous simulation step.
+    double dt = deltaSeconds;
+    if (!(dt > 0.0) || !std::isfinite(dt)) {
+        dt = 0.0;
+    }
+    dt = std::min(dt, kMaxSimulationStep);
+    if (skipSimulationFrames_ > 0) {
+        --skipSimulationFrames_;
+        dt = 0.0;
+    }
+    playTime_ += dt;
+    if (dt > 0.0) {
+        physics_.step(scene_, dt);
+    }
+    scripts_.update(scene_, dt);
+    applyPoseFromSceneCamera();
 }
 
 void Engine::updateRenderCamera() {
@@ -198,6 +317,7 @@ RenderStats Engine::renderFrame() {
     if (!graphicsReady_) {
         return RenderStats{};
     }
+    BURHAN_PROFILE("render");
     syncRenderSettings();
     updateRenderCamera();
     renderer_.beginFrame();
@@ -206,6 +326,8 @@ RenderStats Engine::renderFrame() {
     const EntityId selected = scene_.selected();
     AABB selectionBounds;
 
+    BURHAN_PROFILE("collect");
+    frameArena_.reset();
     for (EntityId id : scene_.allEntities()) {
         const Entity* entity = scene_.find(id);
         if (entity == nullptr || !entity->enabled || !entity->hasMesh() || !entity->mesh->visible) {
@@ -224,7 +346,7 @@ RenderStats Engine::renderFrame() {
                 mesh = &renderer_.cubeMesh();
             }
         } else {
-            mesh = assets_.mesh(glApi_, entity->mesh->meshAsset, nullptr);
+            mesh = assets_.mesh(renderer_.device(), entity->mesh->meshAsset, nullptr);
         }
         if (mesh == nullptr) {
             continue;
@@ -234,6 +356,7 @@ RenderStats Engine::renderFrame() {
         item.mesh = mesh;
         item.model = scene_.worldMatrix(id);
         item.material = scene_.material(entity->mesh->materialAsset);
+        item.castShadow = entity->mesh->castShadow;
         renderer_.submit(item);
         if (id == selected) {
             const AABB local = mesh->bounds();
@@ -244,7 +367,10 @@ RenderStats Engine::renderFrame() {
     renderer_.setSelectionBounds(selectionBounds);
 
     DirectionalLight sun = scene_.environment().sun;
-    std::vector<PointLight> pointLights;
+    // Lights are staged in the frame arena instead of a fresh std::vector each frame.
+    const size_t maxLights = static_cast<size_t>(renderer_.settings().maxPointLights);
+    PointLight* pointLights = frameArena_.allocateArray<PointLight>(maxLights);
+    size_t lightCount = 0;
     for (EntityId id : scene_.lightEntities()) {
         const Entity* entity = scene_.find(id);
         if (entity == nullptr || !entity->hasLight()) {
@@ -259,18 +385,19 @@ RenderStats Engine::renderFrame() {
             sun.castShadow = entity->light->castShadow;
             continue;
         }
-        PointLight light;
+        if (pointLights == nullptr || lightCount >= maxLights) {
+            continue;  // Arena overflow is counted; rendering continues with the lights we have.
+        }
+        PointLight& light = pointLights[lightCount++];
         light.position = scene_.worldPosition(id);
         light.color = entity->light->color;
         light.range = entity->light->range;
         light.intensity = entity->light->intensity;
-        const size_t maxLights = static_cast<size_t>(renderer_.settings().maxPointLights);
-        if (pointLights.size() < maxLights) {
-            pointLights.push_back(light);
-        }
     }
 
-    lastStats_ = renderer_.render(renderCamera_, sun, pointLights);
+    lastLightCount_ = static_cast<int>(lightCount);
+    lastStats_ = renderer_.render(renderCamera_, sun,
+                                  std::span<const PointLight>(pointLights, lightCount), jobs_.get());
     return lastStats_;
 }
 
@@ -288,6 +415,10 @@ Status Engine::saveScene() {
 Status Engine::loadScene() {
     if (config_.projectFiles == nullptr) {
         return Status::failure("no project filesystem");
+    }
+    if (playing_) {
+        // Replacing the scene under a live snapshot would resurrect the old scene on stop.
+        return Status::failure("cannot load a scene while playing");
     }
     Scene loaded(scene_.name());
     const Status status = SceneSerializer::load(&loaded, *config_.projectFiles, config_.defaultScenePath);
@@ -320,6 +451,10 @@ Status Engine::saveAssetIndex() {
 }
 
 void Engine::createStarterScene() {
+    if (playing_) {
+        // Leaving play mode first restores the editor scene, which this then replaces.
+        stop();
+    }
     scene_.clear();
     scene_.setName("Starter Scene");
     SceneEnvironment env;
@@ -406,6 +541,9 @@ Json Engine::statsJson() const {
     stats["redoDepth"] = undoStack_.redoDepth();
     stats["playing"] = playing_;
     stats["paused"] = paused_;
+    stats["playTime"] = playTime_;
+    stats["runtimeSnapshotBytes"] = snapshotBytesEstimate_;
+    stats["playStartCostMs"] = playStartCostMs_;
     stats["scriptErrors"] = scripts_.errors().size();
     stats["physics"] = physics_.statsJson();
     stats["drawCalls"] = lastStats_.drawCalls;
@@ -413,6 +551,25 @@ Json Engine::statsJson() const {
     stats["culled"] = lastStats_.culled;
     stats["shadowPass"] = lastStats_.shadowPass;
     stats["cpuMs"] = lastStats_.cpuMilliseconds;
+    {
+        Json zones = Json::array();
+        for (const auto& sample : Profiler::instance().samples()) {
+            zones.push_back(Json{{"name", sample.name},
+                                 {"ms", sample.milliseconds},
+                                 {"calls", sample.calls}});
+        }
+        stats["cpu"] = Json{{"frameMs", Profiler::instance().frameMilliseconds()}, {"zones", zones}};
+    }
+    if (jobs_) {
+        const JobSystem::Stats jobStats = jobs_->stats();
+        stats["jobs"] = Json{{"workers", jobs_->workerCount()},
+                             {"dispatches", jobStats.dispatches},
+                             {"chunks", jobStats.chunks},
+                             {"inlineRuns", jobStats.inlineRuns}};
+    }
+    stats["lights"] = Json{{"point", lastLightCount_},
+                           {"max", renderer_.settings().maxPointLights},
+                           {"arenaOverflows", frameArena_.overflows()}};
     stats["fps"] = timer_.fps();
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();
