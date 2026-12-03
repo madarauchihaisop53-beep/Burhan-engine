@@ -60,6 +60,12 @@ struct RenderSettings {
     bool bloomEnabled = true;
     float bloomThreshold = 1.0f;
     float bloomStrength = 0.08f;
+    // P1.3 FXAA: edge anti-aliasing after tone mapping. Off by default so the previous post
+    // output is unchanged unless the user/tier asks for it.
+    bool fxaaEnabled = false;
+    float fxaaSubpixel = 0.75f;
+    float fxaaEdgeThreshold = 0.166f;
+    float fxaaEdgeThresholdMin = 0.0833f;
     float exposure = 1.0f;
     float ambientIntensity = 0.35f;
     // MSAA on the HDR scene target. 1 = off; 2/4 = multisample renderbuffers resolved before post.
@@ -126,6 +132,8 @@ struct RenderStats {
     const char* bartReason = "disabled";
     int bartPerceptualLodReduced = 0;
     int bartPerceptualShadowsCulled = 0;
+    // FXAA post-chain state: whether the LDR FXAA pass actually ran this frame.
+    bool fxaaApplied = false;
     bool shadowPass = false;
     double cpuMilliseconds = 0.0;
 };
@@ -212,6 +220,10 @@ private:
     void drawSkyPass(const Camera& camera);
     void drawBloomPass();
     void drawPostPass();
+    // FXAA runs after tone mapping; the post pass writes an LDR intermediate when FXAA is on.
+    void drawFxaaPass();
+    bool createLdrTarget(std::string* error);
+    void destroyLdrTarget();
     // BART spatial reconstruction from the scaled scene target to native resolution. It is a
     // separate pass with its own shader, so a backend can replace it without touching post.
     void drawBartReconstructionPass();
@@ -317,9 +329,15 @@ private:
     Shader bloomShader_;
     Shader bartSpatialShader_;
     Shader bartTemporalShader_;
+    Shader fxaaShader_;
     rhi::TextureHandle sceneColor_{};
     rhi::TextureHandle sceneDepth_{};
     rhi::FramebufferHandle sceneFramebuffer_{};
+    // Native-resolution LDR target used only when FXAA is enabled. Post writes here; FXAA writes
+    // the window. Keeping it separate avoids read/write feedback on the swapchain.
+    rhi::TextureHandle ldrColor_{};
+    rhi::FramebufferHandle ldrFramebuffer_{};
+    bool fxaaTargetReady_ = false;
     // Multisample companion of the scene target; resolved into sceneColor_/sceneDepth_ before post.
     rhi::FramebufferHandle msaaFramebuffer_{};
     int activeMsaaSamples_ = 1;

@@ -78,7 +78,7 @@
         "measured shadow-zone numbers"
       ],
       "risks": [
-        "a wrongly fitted light frustum silently drops shadows — needs a conservative bounds check",
+        "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
         "no device in this session: host-verified only"
       ],
       "verified_at": "2026-12-01",
@@ -190,7 +190,7 @@
         "local script with the same flags"
       ],
       "risks": [
-        "doubles CI minutes; a flaky sanitizer job would be worse than none — the suite must be deterministic first (it is: 3 stable runs)"
+        "doubles CI minutes; a flaky sanitizer job would be worse than none \u2014 the suite must be deterministic first (it is: 3 stable runs)"
       ]
     },
     {
@@ -288,7 +288,7 @@
         "ADR 0002 accepted with a progress table"
       ],
       "risks": [
-        "the GlApi struct changed (one new entry point), so every TU must be rebuilt — the clean rebuild in the gate covers it"
+        "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
       ],
       "verified_at": "2026-12-01",
       "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
@@ -666,16 +666,18 @@
     {
       "id": "p1-post-chain",
       "area": "rendering",
-      "title": "P1.3: post chain with bloom, exposure and a toggle",
-      "objective": "Each post effect is a graph pass with a toggle and a stated cost. Adds half-resolution bloom (bright-pass extract + separable Gaussian) and routes exposure through the HDR post pass.",
+      "title": "P1.3: post chain with bloom, exposure and FXAA",
+      "objective": "Each post effect is a graph pass with a toggle and a stated cost. Adds half-resolution bloom and a native-resolution LDR FXAA edge-antialiasing pass after tone mapping.",
       "status": "done",
       "approval": "none",
       "blocked_reason": "",
       "owned_paths": [
         "app/src/main/assets/shaders/bloom.frag",
         "app/src/main/assets/shaders/post.frag",
+        "app/src/main/assets/shaders/fxaa.frag",
         "app/src/main/cpp/rendering/renderer.cpp",
         "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/rhi/render_graph.hpp",
         "app/src/main/cpp/tests/test_renderer.cpp",
         "docs/M3_PROGRESS.md",
         "docs/M3_MASTER_CHECKLIST.md"
@@ -689,12 +691,12 @@
           "command": "./scripts/build-host-tests.sh --run"
         },
         {
-          "what": "bloom shader exists",
-          "command": "test -f app/src/main/assets/shaders/bloom.frag && grep -q 'uThreshold' app/src/main/assets/shaders/bloom.frag"
+          "what": "FXAA shader exists",
+          "command": "test -f app/src/main/assets/shaders/fxaa.frag && grep -q 'subpixelOffset' app/src/main/assets/shaders/fxaa.frag"
         },
         {
-          "what": "bloom is a graph pass",
-          "command": "grep -q 'addPass(\"bloom\"' app/src/main/cpp/rendering/renderer.cpp"
+          "what": "FXAA is a graph pass",
+          "command": "grep -q 'addPass(\"fxaa\"' app/src/main/cpp/rendering/renderer.cpp"
         },
         {
           "what": "GL isolation gate",
@@ -708,15 +710,17 @@
       "deliverables": [
         "bloom.frag: bright-pass extraction + separable 9-tap Gaussian, half-resolution ping-pong",
         "post.frag: bloom composite before exposure/ACES/sRGB",
-        "Renderer: bloom toggle, threshold/strength settings, graph pass",
-        "Tests: toggle changes draw count; shader content"
+        "fxaa.frag: bounded edge-walk FXAA on the tone-mapped LDR image with subpixel correction",
+        "Renderer: bloom and FXAA toggles; post writes a native LDR target only when FXAA runs",
+        "RenderGraph: hasPass() introspection used by tests",
+        "Tests: FXAA toggle changes graph and stats; shader content"
       ],
       "risks": [
         "Bloom pass cost scales with resolution; half-res and a toggle keep Tier 0 viable."
       ],
       "notes": "Approved 2026-12-02 under the continuous-execution protocol (additive rendering work).",
-      "verified_at": "2026-12-02",
-      "verification": "Host x86-64 clean rebuild 158/158; TSan 158/158 rerun after known timing flake (no TSan warning); ASan+UBSan+LSan 158/158; bloom toggle draw-count test; GL isolation gate green. No device test."
+      "verified_at": "2026-12-03",
+      "verification": "Host x86-64 clean rebuild 190/190. FXAA default-off preserves the existing graph; enabling creates a native LDR target and appends fxaa after post; disabling removes both. Fixed initialization order so createLdrTarget sees hdrAttempted_. Shader uses a bounded 10-step edge walk plus subpixel correction. No physical-device test."
     },
     {
       "id": "p1-cascaded-shadows",
@@ -1011,7 +1015,7 @@
     {
       "id": "p1-bart",
       "area": "rendering",
-      "title": "P1.9: BART — BURHAN ADAPTIVE REALITY TECHNOLOGY",
+      "title": "P1.9: BART \u2014 BURHAN ADAPTIVE REALITY TECHNOLOGY",
       "objective": "Ship a dedicated adaptive graphics milestone that maximises practical perceived visual quality across hardware by adapting rendering resolution, geometry detail, reconstruction and resource cost to measured GPU capability, memory, frame time and thermal state. Not Bloom and not BART-99. Preserve P1.1-P1.8 behaviour and the MSAA/sRGB subphase.",
       "status": "done",
       "approval": "none",

@@ -144,7 +144,7 @@ the CI keeps call-order tests. Stated in the phase report either way.
 | --- | --- | --- |
 | P1.1 render graph | ✅ | stable topology, transient pool, 40-event parity |
 | P1.2 HDR + tone mapping | ✅ | RGBA16F target, ACES + piecewise sRGB EOTF⁻¹, LDR fallback |
-| P1.3 post chain | ◐ | bloom + exposure landed; FXAA/TAA-lite still open |
+| P1.3 post chain | ✅ | bloom + exposure + FXAA; TAA-lite remains a separate optional item |
 | P1.4 cascades | ◐ | 2 cascades host-verified; Tier-2 four cascades + device evidence remain |
 | P1.5 shadow culling | ✅ | light-frustum caster culling measured on host |
 | P1.6 spot lights | ✅ | cone + attenuation, shader/staging tests |

@@ -44,9 +44,10 @@ TEST(renderer_initializes_all_programs_and_builtin_meshes) {
     RendererFixture fixture;
     EXPECT_TRUE(fixture.ready);
     EXPECT_TRUE(fixture.error.empty());
-    // Eight shader programs, each built from a vertex + fragment stage (BART spatial + temporal).
-    EXPECT_EQ(16, burhan_test::MockGl::instance().shaderCompiles);
-    EXPECT_EQ(8, burhan_test::MockGl::instance().programLinks);
+    // Nine shader programs, each built from a vertex + fragment stage (BART spatial + temporal,
+    // plus the FXAA post-chain program).
+    EXPECT_EQ(18, burhan_test::MockGl::instance().shaderCompiles);
+    EXPECT_EQ(9, burhan_test::MockGl::instance().programLinks);
     // Built-in meshes are real geometry, not placeholders: the cylinder is its own
     // mesh and must differ from the sphere it used to fall back to.
     EXPECT_TRUE(fixture.renderer.cylinderMesh().valid());
@@ -1315,4 +1316,64 @@ TEST(renderer_bart_and_msaa_resolve_together_before_reconstruction) {
             EXPECT_TRUE(fixture.renderer.device().stats().resolves >= 1);
         }
     }
+}
+
+TEST(fxaa_shader_is_ldr_edge_antialiasing) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("fxaa.frag", &source));
+    EXPECT_TRUE(source.find("uSource") != std::string::npos);
+    EXPECT_TRUE(source.find("uTexel") != std::string::npos);
+    EXPECT_TRUE(source.find("luma") != std::string::npos);
+    // FXAA is an edge-walk with bounded taps and subpixel correction, not a blur.
+    EXPECT_TRUE(source.find("for (int i = 0; i < 10") != std::string::npos);
+    EXPECT_TRUE(source.find("subpixelOffset") != std::string::npos);
+}
+
+TEST(renderer_fxaa_can_be_toggled_as_post_chain_pass) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+
+    // Default preserves the previous graph exactly: post writes the window and there is no FXAA
+    // pass or LDR target.
+    EXPECT_TRUE(!fixture.renderer.settings().fxaaEnabled);
+    EXPECT_TRUE(!fixture.renderer.frameGraph().hasPass("fxaa"));
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(!stats.fxaaApplied);
+
+    // Enabling creates the native LDR target and appends FXAA after post.
+    RenderSettings settings = fixture.renderer.settings();
+    settings.fxaaEnabled = true;
+    fixture.renderer.setSettings(settings);
+    EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("fxaa"));
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "opaque", "grid",
+                                               "overlay", "bloom", "post", "fxaa"};
+    EXPECT_TRUE(fixture.renderer.frameGraph().order() == expected);
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.fxaaApplied);
+    EXPECT_TRUE(fixture.renderer.frameGraph().order().back() == "fxaa");
+
+    // Disabling removes both pass and target again; the graph must fall back to post.
+    settings.fxaaEnabled = false;
+    fixture.renderer.setSettings(settings);
+    EXPECT_TRUE(!fixture.renderer.frameGraph().hasPass("fxaa"));
+    EXPECT_TRUE(fixture.renderer.frameGraph().order().back() == "post");
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(!stats.fxaaApplied);
 }

@@ -239,6 +239,14 @@ public:
     }
 
     size_t passCount() const { return passes_.size(); }
+    bool hasPass(const std::string& name) const {
+        for (const Pass& pass : passes_) {
+            if (pass.name == name) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // Transient pool: same resource returns the same handle for as long as the graph lives, so a
     // graph built every frame does not churn GPU allocations. Entries are released in

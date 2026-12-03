@@ -54,15 +54,17 @@ void Renderer::setSettings(const RenderSettings& settings) {
                              settings.bartTargetFrameMs != settings_.bartTargetFrameMs ||
                              settings.bartMinScale != settings_.bartMinScale ||
                              settings.bartMaxScale != settings_.bartMaxScale;
+    const bool fxaaChanged = settings.fxaaEnabled != settings_.fxaaEnabled;
     settings_ = settings;
     if (!settings_.bartEnabled) {
         bartDecision_ = {};
         bartBackend_ = bart::ReconstructionBackend::None;
         bartBackendReason_ = "BART disabled";
     }
-    if ((msaaChanged || bartChanged) && ready_ && hdrAttempted_ && cmdList_ != nullptr) {
+    if ((msaaChanged || bartChanged || fxaaChanged) && ready_ && hdrAttempted_ && cmdList_ != nullptr) {
         std::string targetError;
-        if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+        if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError) ||
+            !createLdrTarget(&targetError)) {
             BURHAN_WARN(kTag, "HDR target rebuild after settings change failed: " << targetError);
             destroySceneTargets();
         }
@@ -75,7 +77,8 @@ void Renderer::updateBartTargets() {
         return;
     }
     std::string targetError;
-    if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+    if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError) ||
+        !createLdrTarget(&targetError)) {
         BURHAN_WARN(kTag, "BART scale target rebuild failed: " << targetError);
         destroySceneTargets();
     }
@@ -91,7 +94,8 @@ void Renderer::setViewport(int width, int height) {
         cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
         if (hdrAttempted_ && (sceneWidth_ != viewportWidth_ || sceneHeight_ != viewportHeight_)) {
             std::string targetError;
-            if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+            if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError) ||
+                !createLdrTarget(&targetError)) {
                 BURHAN_WARN(kTag, "HDR target resize failed: " << targetError);
                 destroySceneTargets();
             }
@@ -203,6 +207,11 @@ bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider&
         BURHAN_WARN(kTag, "BART temporal shader unavailable: " << shaderError);
         bartTemporalShader_.destroy();
     }
+    if (!buildShader(fxaaShader_, "post.vert", "fxaa.frag", &shaderError)) {
+        BURHAN_WARN(kTag, "FXAA shader unavailable: " << shaderError);
+        fxaaShader_.destroy();
+        settings_.fxaaEnabled = false;
+    }
 
     // Frame constants: one std140 block updated once per frame, bound for every PBR variant.
     rhi::BufferDesc frameDesc;
@@ -309,13 +318,15 @@ bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider&
     }
 
     // HDR target. Failure is not fatal: the renderer falls back to the LDR direct path and the
-    // tests still exercise the same frame graph.
+    // tests still exercise the same frame graph. Mark the attempt first: target creation (including
+    // the optional FXAA LDR target) depends on this flag, so it must be set before the calls.
+    hdrAttempted_ = true;
     std::string targetError;
-    if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError)) {
+    if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError) ||
+        !createLdrTarget(&targetError)) {
         BURHAN_WARN(kTag, "HDR target unavailable: " << targetError);
         destroySceneTargets();
     }
-    hdrAttempted_ = true;
 
     buildFrameGraph();
     ready_ = true;
@@ -481,6 +492,7 @@ void Renderer::destroySceneTargets() {
     }
     bloomWidth_ = 0;
     bloomHeight_ = 0;
+    destroyLdrTarget();
 }
 
 bool Renderer::createBloomTargets(std::string* error) {
@@ -507,6 +519,44 @@ bool Renderer::createBloomTargets(std::string* error) {
     return true;
 }
 
+bool Renderer::createLdrTarget(std::string* error) {
+    destroyLdrTarget();
+    fxaaTargetReady_ = false;
+    if (!settings_.fxaaEnabled || !hdrAttempted_) {
+        return true;  // FXAA off: post writes the swapchain exactly as before.
+    }
+    rhi::TextureDesc colorDesc;
+    colorDesc.extent = rhi::Extent{viewportWidth_, viewportHeight_};
+    colorDesc.format = rhi::Format::Rgba8Unorm;
+    colorDesc.renderTarget = true;
+    colorDesc.linear = true;
+    ldrColor_ = device_->createTexture(colorDesc, error);
+    if (!ldrColor_) {
+        return false;
+    }
+    rhi::FramebufferDesc framebufferDesc;
+    framebufferDesc.color = ldrColor_;
+    framebufferDesc.extent = colorDesc.extent;
+    ldrFramebuffer_ = device_->createFramebuffer(framebufferDesc, error);
+    if (!ldrFramebuffer_) {
+        return false;
+    }
+    fxaaTargetReady_ = true;
+    return true;
+}
+
+void Renderer::destroyLdrTarget() {
+    if (device_ != nullptr && ldrFramebuffer_) {
+        device_->destroyFramebuffer(ldrFramebuffer_);
+    }
+    if (device_ != nullptr && ldrColor_) {
+        device_->destroyTexture(ldrColor_);
+    }
+    ldrFramebuffer_ = {};
+    ldrColor_ = {};
+    fxaaTargetReady_ = false;
+}
+
 void Renderer::buildFrameGraph() {
     frameGraph_ = std::make_unique<rhi::RenderGraph>(*device_);
 
@@ -530,10 +580,16 @@ void Renderer::buildFrameGraph() {
     bartOutput.name = "bart.color";
     bartOutput.format = hdrActive() ? rhi::Format::Rgba16f : rhi::Format::Rgba8Unorm;
     bartOutput.extent = rhi::Extent{viewportWidth_, viewportHeight_};
+    // The post pass's native LDR output, consumed only when FXAA is enabled.
+    rhi::GraphResource postOutput;
+    postOutput.name = "post.color";
+    postOutput.format = rhi::Format::Rgba8Unorm;
+    postOutput.extent = rhi::Extent{viewportWidth_, viewportHeight_};
     frameGraph_->addResource(color)
         .addResource(depth)
         .addResource(shadow)
-        .addResource(bartOutput);
+        .addResource(bartOutput)
+        .addResource(postOutput);
 
     // Declaration order is intentional: it is the order the renderer has always used, and the
     // graph's stable topological sort must reproduce it (the 40-event test is the check).
@@ -626,12 +682,21 @@ void Renderer::buildFrameGraph() {
                 .write("bart.color");
         }
         // The HDR resolve: the only pass that writes the window. It reads the linear scene target
-        // (or BART's native reconstruction) and produces the display-referred image.
+        // (or BART's native reconstruction) and produces the display-referred image. FXAA then runs
+        // on that LDR image when enabled, so post renders to the LDR target instead.
+        const bool fxaa = settings_.fxaaEnabled && fxaaTargetReady_ && fxaaShader_.valid();
         frameGraph_->addPass("post", [this](rhi::PassContext&) {
                        BURHAN_PROFILE("post");
                        drawPostPass();
                    })
             .read("scene.color");
+        if (fxaa) {
+            frameGraph_->addPass("fxaa", [this](rhi::PassContext&) {
+                           BURHAN_PROFILE("fxaa");
+                           drawFxaaPass();
+                       })
+                .read("post.color");
+        }
     }
 
     std::string graphError;
@@ -670,6 +735,7 @@ void Renderer::shutdown() {
     bloomShader_.destroy();
     bartSpatialShader_.destroy();
     bartTemporalShader_.destroy();
+    fxaaShader_.destroy();
     destroySceneTargets();
     cubeMesh_.destroy();
     sphereMesh_.destroy();
@@ -888,7 +954,12 @@ void Renderer::drawBartReconstructionPass() {
 
 void Renderer::drawPostPass() {
     resolveSceneTarget(frameStats_);
-    cmdList_->bindFramebuffer(rhi::FramebufferHandle{});
+    const bool fxaa = settings_.fxaaEnabled && fxaaTargetReady_ && fxaaShader_.valid();
+    if (fxaa) {
+        cmdList_->bindFramebuffer(ldrFramebuffer_);
+    } else {
+        cmdList_->bindFramebuffer(rhi::FramebufferHandle{});
+    }
     cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
     cmdList_->setDepthTest(false);
     cmdList_->setDepthWrite(false);
@@ -914,6 +985,32 @@ void Renderer::drawPostPass() {
     }
     fullscreenMesh_.draw(*cmdList_);
     cmdList_->setDepthTest(true);
+}
+
+void Renderer::drawFxaaPass() {
+    if (!settings_.fxaaEnabled || !fxaaTargetReady_ || !fxaaShader_.valid()) {
+        return;
+    }
+    cmdList_->bindFramebuffer(rhi::FramebufferHandle{});
+    cmdList_->setViewport(0, 0, viewportWidth_, viewportHeight_);
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(false);
+    fxaaShader_.bind(*device_);
+    fxaaShader_.setInt(*device_, "uSource", 0);
+    fxaaShader_.setVec2(*device_, "uTexel",
+                        glm::vec2(1.0f / static_cast<float>(std::max(1, viewportWidth_)),
+                                  1.0f / static_cast<float>(std::max(1, viewportHeight_))));
+    fxaaShader_.setFloat(*device_, "uSubpixel", settings_.fxaaSubpixel);
+    fxaaShader_.setFloat(*device_, "uEdgeThreshold", settings_.fxaaEdgeThreshold);
+    fxaaShader_.setFloat(*device_, "uEdgeThresholdMin", settings_.fxaaEdgeThresholdMin);
+    cmdList_->bindTexture(0, ldrColor_);
+    fullscreenMesh_.draw(*cmdList_);
+    cmdList_->setDepthTest(true);
+    if (frameStats_ != nullptr) {
+        frameStats_->fxaaApplied = true;
+    }
 }
 
 void Renderer::computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible) {
