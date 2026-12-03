@@ -88,6 +88,9 @@ void GlDevice::queryCapabilities() {
     // Optimistic: the framebuffer completeness check is the real gate, and the renderer falls back
     // to LDR when a device refuses RGBA16F attachments.
     capabilities_.hdrColor = true;
+    value = 0;
+    gl_->GetIntegerv(gl::kMaxSamples, &value);
+    capabilities_.maxSamples = value;
 }
 
 gl::Enum GlDevice::bufferTarget(BufferUsage usage) {
@@ -351,11 +354,48 @@ FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::
         return FramebufferHandle{0};
     }
     gl_->BindFramebuffer(gl::kFramebuffer, name);
-    if (color != nullptr) {
-        gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kColorAttachment0, gl::kTexture2D, color->glHandle, 0);
-    }
-    if (depth != nullptr) {
-        gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D, depth->glHandle, 0);
+    FramebufferSlot slot;
+    slot.glHandle = name;
+    slot.desc = desc;
+    const int samples = std::max(1, desc.samples);
+    if (samples > 1) {
+        // Multisampled textures are not core ES3, so renderbuffer storage carries the samples.
+        auto makeRenderbuffer = [&](gl::Enum attachment, gl::Enum internalFormat, gl::Handle* out) {
+            gl::Handle renderbuffer = 0;
+            gl_->GenRenderbuffers(1, &renderbuffer);
+            if (renderbuffer == 0) {
+                return false;
+            }
+            gl_->BindRenderbuffer(gl::kRenderbuffer, renderbuffer);
+            gl_->RenderbufferStorageMultisample(gl::kRenderbuffer, samples, internalFormat,
+                                                desc.extent.width, desc.extent.height);
+            gl_->FramebufferRenderbuffer(gl::kFramebuffer, attachment, gl::kRenderbuffer, renderbuffer);
+            *out = renderbuffer;
+            return true;
+        };
+        if (color != nullptr &&
+            !makeRenderbuffer(gl::kColorAttachment0, formatInfo(color->desc.format).internalFormat,
+                              &slot.colorRenderbuffer)) {
+            gl_->DeleteFramebuffers(1, &name);
+            if (error != nullptr) *error = "glGenRenderbuffers returned 0";
+            return FramebufferHandle{0};
+        }
+        if (depth != nullptr &&
+            !makeRenderbuffer(gl::kDepthAttachment, formatInfo(depth->desc.format).internalFormat,
+                              &slot.depthRenderbuffer)) {
+            gl_->DeleteFramebuffers(1, &name);
+            if (error != nullptr) *error = "glGenRenderbuffers returned 0";
+            return FramebufferHandle{0};
+        }
+    } else {
+        if (color != nullptr) {
+            gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kColorAttachment0, gl::kTexture2D,
+                                      color->glHandle, 0);
+        }
+        if (depth != nullptr) {
+            gl_->FramebufferTexture2D(gl::kFramebuffer, gl::kDepthAttachment, gl::kTexture2D,
+                                      depth->glHandle, 0);
+        }
     }
     const gl::Enum status = gl_->CheckFramebufferStatus(gl::kFramebuffer);
     gl_->BindFramebuffer(gl::kFramebuffer, 0);
@@ -366,7 +406,7 @@ FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::
         }
         return FramebufferHandle{0};
     }
-    const uint32_t id = framebuffers_.add(FramebufferSlot{name, desc});
+    const uint32_t id = framebuffers_.add(slot);
     if (id == 0) {
         gl_->DeleteFramebuffers(1, &name);
         if (error != nullptr) {
@@ -379,12 +419,51 @@ FramebufferHandle GlDevice::createFramebuffer(const FramebufferDesc& desc, std::
     return FramebufferHandle{id};
 }
 
+bool GlDevice::resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) {
+    const FramebufferSlot* src = framebuffers_.find(source.id);
+    const FramebufferSlot* dst = framebuffers_.find(destination.id);
+    if (src == nullptr || dst == nullptr) {
+        return false;
+    }
+    gl_->BindFramebuffer(gl::kReadFramebuffer, src->glHandle);
+    gl_->BindFramebuffer(gl::kDrawFramebuffer, dst->glHandle);
+    const bool color = static_cast<bool>(src->desc.color);
+    const bool depth = static_cast<bool>(src->desc.depth);
+    if (!color && !depth) {
+        gl_->BindFramebuffer(gl::kFramebuffer, 0);
+        return false;
+    }
+    // Colour resolves may filter. Depth must never be filtered: GL rejects a depth blit with
+    // GL_LINEAR, and even where a driver accepts it the values are meaningless. When both
+    // attachments exist they are therefore resolved as two blits with their correct filters.
+    if (color) {
+        gl_->BlitFramebuffer(0, 0, src->desc.extent.width, src->desc.extent.height,
+                             0, 0, dst->desc.extent.width, dst->desc.extent.height,
+                             gl::kColorBufferBit, gl::kLinear);
+    }
+    if (depth) {
+        gl_->BlitFramebuffer(0, 0, src->desc.extent.width, src->desc.extent.height,
+                             0, 0, dst->desc.extent.width, dst->desc.extent.height,
+                             gl::kDepthBufferBit, gl::kNearest);
+    }
+    gl_->BindFramebuffer(gl::kReadFramebuffer, 0);
+    gl_->BindFramebuffer(gl::kDrawFramebuffer, 0);
+    gl_->BindFramebuffer(gl::kFramebuffer, 0);
+    return true;
+}
+
 bool GlDevice::destroyFramebuffer(FramebufferHandle handle) {
     FramebufferSlot slot;
     if (!framebuffers_.erase(handle.id, &slot)) {
         return false;
     }
     gl_->DeleteFramebuffers(1, &slot.glHandle);
+    if (slot.colorRenderbuffer != 0) {
+        gl_->DeleteRenderbuffers(1, &slot.colorRenderbuffer);
+    }
+    if (slot.depthRenderbuffer != 0) {
+        gl_->DeleteRenderbuffers(1, &slot.depthRenderbuffer);
+    }
     ++stats_.destroys;
     --stats_.framebuffers;
     return true;

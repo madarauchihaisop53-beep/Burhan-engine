@@ -78,7 +78,7 @@
         "measured shadow-zone numbers"
       ],
       "risks": [
-        "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
+        "a wrongly fitted light frustum silently drops shadows — needs a conservative bounds check",
         "no device in this session: host-verified only"
       ],
       "verified_at": "2026-12-01",
@@ -190,7 +190,7 @@
         "local script with the same flags"
       ],
       "risks": [
-        "doubles CI minutes; a flaky sanitizer job would be worse than none \u2014 the suite must be deterministic first (it is: 3 stable runs)"
+        "doubles CI minutes; a flaky sanitizer job would be worse than none — the suite must be deterministic first (it is: 3 stable runs)"
       ]
     },
     {
@@ -288,7 +288,7 @@
         "ADR 0002 accepted with a progress table"
       ],
       "risks": [
-        "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
+        "the GlApi struct changed (one new entry point), so every TU must be rebuilt — the clean rebuild in the gate covers it"
       ],
       "verified_at": "2026-12-01",
       "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
@@ -942,6 +942,170 @@
       ],
       "verified_at": "2026-12-03",
       "verification": "Host x86-64, clean builds via scripts/build-host-tests.sh. Normal: 168/168, 0 failures. TSan: first run 167/168 with the known pre-existing jobs_parallel_for_beats_serial_on_multiple_cores timing benchmark failing and zero TSan warnings; rerun 168/168, 0 failures, 0 warnings. ASan+UBSan with detect_leaks=1: 168/168, 0 reports. GL isolation gate green. RHI UBO tests plus renderer block-upload tests. No device test."
+    },
+    {
+      "id": "p1-msaa-srgb",
+      "area": "rendering",
+      "title": "P1.9: MSAA render targets and sRGB-correct post",
+      "objective": "Add multisample scene targets with an explicit resolve into the single-sample HDR texture before post, and replace the display gamma approximation with the sRGB EOTF^-1 transfer function. Single-sample stays the default fallback when the device cannot provide the requested sample count.",
+      "status": "done",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/assets/shaders/post.frag",
+        "app/src/main/cpp/rendering/gl_api.hpp",
+        "app/src/main/cpp/rendering/gl_types.hpp",
+        "app/src/main/cpp/rendering/capability_tier.cpp",
+        "app/src/main/cpp/rendering/capability_tier.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/rhi/rhi.hpp",
+        "app/src/main/cpp/rhi/rhi.cpp",
+        "app/src/main/cpp/rhi/gl_device.cpp",
+        "app/src/main/cpp/rhi/gl_device.hpp",
+        "app/src/main/cpp/rhi/null_device.cpp",
+        "app/src/main/cpp/rhi/null_device.hpp",
+        "app/src/main/cpp/tests/mock_gl.hpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md"
+      ],
+      "depends_on": [
+        "p1-post-chain"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "msaa resolve path",
+          "command": "grep -q 'resolveFramebuffer' app/src/main/cpp/rendering/renderer.cpp"
+        },
+        {
+          "what": "multisample renderbuffers",
+          "command": "grep -q 'RenderbufferStorageMultisample' app/src/main/cpp/rhi/gl_device.cpp"
+        },
+        {
+          "what": "srgb transfer",
+          "command": "grep -q 'linearToSrgb' app/src/main/assets/shaders/post.frag"
+        },
+        {
+          "what": "isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "MSAA renderer and fallback tests",
+          "command": "grep -q 'renderer_msaa_resolves_before_post_and_falls_back_when_unsupported' app/src/main/cpp/tests/test_renderer.cpp"
+        },
+        {
+          "what": "depth resolve uses nearest",
+          "command": "grep -q 'kDepthBufferBit, gl::kNearest' app/src/main/cpp/rhi/gl_device.cpp"
+        }
+      ],
+      "verified_at": "2026-12-03",
+      "verification": "Host x86-64, clean builds via scripts/build-host-tests.sh: 188/188 cases, 0 failures. TSan: 188/188, 0 warnings. ASan+UBSan with detect_leaks=1: 188/188, 0 reports. RHI MSAA tests: null multisample framebuffer/resolve and GL multisample renderbuffer + separate colour/depth blits (linear colour, nearest depth); renderer tests cover resolve-before-post, unsupported-device fallback, capability clamp, and MSAA+BART coexistence. GL isolation gate green. MSAA/sRGB work is now a completed subphase of the dedicated P1.9 BART milestone; role-aware sRGB/linear asset uploads are tracked by p1-bart. No physical-device or visual test.",
+      "notes": "Folded into the P1.9 BART milestone as its rendering-foundation subphase. The packet remains separate so the completed MSAA/sRGB evidence is not lost. Acceptance commands remain valid; the sRGB asset-role work is owned by p1-bart."
+    },
+    {
+      "id": "p1-bart",
+      "area": "rendering",
+      "title": "P1.9: BART — BURHAN ADAPTIVE REALITY TECHNOLOGY",
+      "objective": "Ship a dedicated adaptive graphics milestone that maximises practical perceived visual quality across hardware by adapting rendering resolution, geometry detail, reconstruction and resource cost to measured GPU capability, memory, frame time and thermal state. Not Bloom and not BART-99. Preserve P1.1-P1.8 behaviour and the MSAA/sRGB subphase.",
+      "status": "done",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/assets/shaders/bart_spatial.frag",
+        "app/src/main/assets/shaders/bart_temporal.frag",
+        "app/src/main/assets/shaders/post.frag",
+        "app/src/main/cpp/assets/asset_database.cpp",
+        "app/src/main/cpp/assets/asset_database.hpp",
+        "app/src/main/cpp/rendering/bart.hpp",
+        "app/src/main/cpp/rendering/bart_impl.hpp",
+        "app/src/main/cpp/rendering/bart_mesh.hpp",
+        "app/src/main/cpp/rendering/material.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/runtime/engine.hpp",
+        "app/src/main/cpp/tests/test_bart.cpp",
+        "app/src/main/cpp/tests/test_gltf.cpp",
+        "app/src/main/cpp/tests/test_native_bridge.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/BART.md",
+        "docs/M3_MASTER_CHECKLIST.md",
+        "docs/M3_ROADMAP.md"
+      ],
+      "depends_on": [
+        "p1-msaa-srgb",
+        "p1-uniform-blocks"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "BART adaptive core",
+          "command": "grep -q 'class AdaptiveController' app/src/main/cpp/rendering/bart.hpp"
+        },
+        {
+          "what": "spatial reconstruction shader",
+          "command": "grep -q 'BART conventional spatial reconstruction' app/src/main/assets/shaders/bart_spatial.frag"
+        },
+        {
+          "what": "real mesh LOD generation",
+          "command": "grep -q 'generateLod' app/src/main/cpp/rendering/bart_mesh.hpp"
+        },
+        {
+          "what": "role-aware texture upload",
+          "command": "grep -q 'TextureRole role' app/src/main/cpp/assets/asset_database.cpp"
+        },
+        {
+          "what": "renderer reconstruction pass",
+          "command": "grep -q 'bart.reconstruct' app/src/main/cpp/rendering/renderer.cpp"
+        },
+        {
+          "what": "renderer adaptive tests",
+          "command": "grep -q 'renderer_bart_scales_scene_and_reconstructs_before_post' app/src/main/cpp/tests/test_renderer.cpp"
+        },
+        {
+          "what": "temporal fallback is honest",
+          "command": "grep -q 'no valid depth/history target yet; spatial fallback' app/src/main/cpp/rendering/bart_impl.hpp"
+        },
+        {
+          "what": "isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "benchmark documentation",
+          "command": "grep -q 'Modelled GPU work' docs/BART.md"
+        },
+        {
+          "what": "ledger consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "capability tiers and hardware profile from RHI data",
+        "thermal- and frame-time-aware adaptive rendering controller",
+        "perceptual detail management with real generated LOD meshes",
+        "spatial reconstruction GPU pass and deterministic CPU reference",
+        "experimental temporal reconstruction with honest fallbacks",
+        "optional local-AI backend contract that never simulates AI",
+        "role-aware sRGB/linear/mipmapped asset uploads",
+        "renderer, engine telemetry, tests and reproducible benchmark documentation"
+      ],
+      "risks": [
+        "host quality metrics are CPU-reference measurements, not GPU frame-time claims",
+        "temporal reconstruction is experimental and requires device visual validation",
+        "vertex-clustering LOD is bounded and may not preserve UV seams or silhouette error like a dedicated optimizer",
+        "physical-device thermal, bandwidth and visual evidence remains outstanding"
+      ],
+      "verified_at": "2026-12-03",
+      "verification": "Host x86-64, clean builds via scripts/build-host-tests.sh: 188/188 cases, 0 failures. TSan: 188/188, 0 warnings. ASan+UBSan with detect_leaks=1: 188/188, 0 reports. check-gl-isolation.py green. 14 BART-focused tests cover adaptive decisions, thermal throttling, fallbacks, perceptual protection, deterministic reconstruction, role transfer functions, real LOD generation, renderer integration, MSAA coexistence and engine JSON. Deterministic CPU benchmark at 128x128: original PSNR 99 dB, spatial 0.75/0.50/0.35 scales at 21.960/22.014/19.581 dB with modelled work 0.5625/0.2500/0.1236 (not GPU timings). Real uvSphere LOD: 6144 -> 2970/1056/482/350 triangles. No physical-device test, no measured GPU time, bandwidth, thermals or visual sign-off."
     }
   ]
 }

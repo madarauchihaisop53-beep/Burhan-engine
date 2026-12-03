@@ -3,10 +3,11 @@
 Phased plan to reach the architecture in [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md),
 starting from the measured state in [M3_ASSESSMENT.md](M3_ASSESSMENT.md).
 
-> **Status (2026-11-30).** The owner approved a deliberately narrow first step, and that step is now
-> landed and verified: **P0-a — jobs, frame arenas, profiler** ([ADR 0005](adr/0005-core-runtime-foundation.md),
-> evidence in [M3_PROGRESS.md](M3_PROGRESS.md)). The rendering RHI (P0-b) is designed but **not
-> approved** and not started. The four decisions that shape the rest of this plan are recorded in §8.
+> **Status (2026-12-03).** P0-a and the P0.2 RHI are landed and verified. P1.1–P1.8 are complete
+> (graph, HDR, bloom, cascades, spot lights, variants, uniform blocks). **P1.9 is now BART — BURHAN
+> ADAPTIVE REALITY TECHNOLOGY** (adaptive rendering, perceptual detail, spatial/temporal
+> reconstruction, asset enhancement and hardware-aware optimisation), which also absorbs the former
+> MSAA+sRGB packet as a subphase. P1.9 is host-verified; device evidence remains outstanding.
 
 ## 1. Honest framing
 
@@ -136,6 +137,29 @@ test); no regressions in the 114 cases.
 
 Risk: software GL in CI may be unavailable → fallback: golden-image tests run locally/on device and
 the CI keeps call-order tests. Stated in the phase report either way.
+
+### P1 subphases — current state (2026-12-03)
+
+| Subphase | State | Evidence |
+| --- | --- | --- |
+| P1.1 render graph | ✅ | stable topology, transient pool, 40-event parity |
+| P1.2 HDR + tone mapping | ✅ | RGBA16F target, ACES + piecewise sRGB EOTF⁻¹, LDR fallback |
+| P1.3 post chain | ◐ | bloom + exposure landed; FXAA/TAA-lite still open |
+| P1.4 cascades | ◐ | 2 cascades host-verified; Tier-2 four cascades + device evidence remain |
+| P1.5 shadow culling | ✅ | light-frustum caster culling measured on host |
+| P1.6 spot lights | ✅ | cone + attenuation, shader/staging tests |
+| P1.7 shader variants | ✅ | 16-entry lazy PBR cache, ≤6-class variant strategy preserved |
+| P1.8 uniform blocks | ✅ | frame/material/object std140 blocks, RHI bindings |
+| **P1.9 BART** | ◐ | adaptive/perceptual/reconstruction/asset/hardware systems implemented and host-verified; device A/B evidence remains |
+| P1.10 IBL | ✲ | not started |
+
+**P1.9 BART** is a dedicated adaptive-graphics milestone, not a rename of bloom and not BART-99.
+Its dependency-ordered subphases are: research/feasibility → architecture/interfaces → hardware
+detection/profiles → adaptive rendering → perceptual detail → reconstruction/upscaling → asset
+enhancement → renderer integration → automated tests → performance/visual benchmarks. It includes
+the former P1.9 MSAA/sRGB work as a completed subphase (multisample targets, explicit resolve,
+capability clamp, correct colour/depth resolve filtering, and role-aware texture transfer). Full
+technical details, controls, fallback rules and measured results are in [BART.md](BART.md).
 
 ### P2 — World scale
 

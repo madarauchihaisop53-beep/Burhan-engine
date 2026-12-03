@@ -109,6 +109,9 @@ struct FramebufferDesc {
     TextureHandle color;
     TextureHandle depth;
     Extent extent{};
+    // 0 or 1 = regular single-sample target. 2/4/... requests multisample renderbuffer storage;
+    // the backend resolves into color/depth with resolveFramebuffer().
+    int samples = 1;
 };
 
 // Declarative vertex input. GL needs a VAO to bind attributes; the null backend needs nothing. Stating
@@ -189,6 +192,8 @@ struct Capabilities {
     // Rgba16f render targets. GL ES 3.0 does not guarantee float colour attachments on every
     // device, so the renderer tries and falls back to LDR rather than assuming.
     bool hdrColor = false;
+    // Maximum MSAA sample count (0 = unsupported). Capability tiers pick 4x only when allowed.
+    int maxSamples = 0;
 };
 
 struct DeviceStats {
@@ -204,6 +209,8 @@ struct DeviceStats {
     int vertexArrays = 0;
     int shaderPrograms = 0;
     int pipelines = 0;
+    // Multisample resolve blits; one per frame when MSAA is active.
+    int resolves = 0;
 };
 
 // Identical rejection on every backend.
@@ -232,6 +239,9 @@ public:
     // Depth-only framebuffer. Creation performs the backend completeness check and reports it.
     virtual FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) = 0;
     virtual bool destroyFramebuffer(FramebufferHandle handle) = 0;
+    // Resolves a multisample framebuffer into a single-sample one (colour + depth).
+    // Returns false if either handle is stale or the source is not multisampled.
+    virtual bool resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) = 0;
 
     // Vertex input state bound to two buffers created by this device.
     virtual VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) = 0;

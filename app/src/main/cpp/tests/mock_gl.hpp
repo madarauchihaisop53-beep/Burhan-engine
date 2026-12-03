@@ -30,6 +30,9 @@ struct MockGl {
     int blendEnables = 0;
     int depthTestDisables = 0;
     int framebufferBindings = 0;
+    int renderbufferStorageMultisampleCalls = 0;
+    int blitFramebufferCalls = 0;
+    int lastSampleCount = 0;
     int textureCreations = 0;
     int bufferCreations = 0;
     int shaderCompiles = 0;
@@ -113,6 +116,8 @@ inline void GetIntegerv(burhan::gl::Enum name, int* value) {
             *value = 4096;
         } else if (name == burhan::gl::kMaxTextureImageUnits) {
             *value = 16;
+        } else if (name == burhan::gl::kMaxSamples) {
+            *value = 4;
         } else {
             *value = 0;
         }
@@ -240,8 +245,15 @@ inline void GenRenderbuffers(int count, uint32_t* ids) {
 inline void BindRenderbuffer(burhan::gl::Enum, uint32_t) {}
 inline void DeleteRenderbuffers(int, const uint32_t*) {}
 inline void RenderbufferStorage(burhan::gl::Enum, burhan::gl::Enum, int, int) {}
+inline void RenderbufferStorageMultisample(burhan::gl::Enum, int samples, burhan::gl::Enum, int, int) {
+    ++m().renderbufferStorageMultisampleCalls;
+    m().lastSampleCount = samples;
+}
 inline void FramebufferRenderbuffer(burhan::gl::Enum, burhan::gl::Enum, burhan::gl::Enum, uint32_t) {}
 inline burhan::gl::Enum CheckFramebufferStatus(burhan::gl::Enum) { return burhan::gl::kFramebufferComplete; }
+inline void BlitFramebuffer(int, int, int, int, int, int, int, int, burhan::gl::Bitfield, burhan::gl::Enum) {
+    ++m().blitFramebufferCalls;
+}
 inline void DrawBuffers(int, const burhan::gl::Enum*) {}
 inline void ReadPixels(int, int, int, int, burhan::gl::Enum, burhan::gl::Enum, void*) {}
 
@@ -351,8 +363,10 @@ inline void installMockGl(burhan::GlApi* api) {
     api->BindRenderbuffer = mock::BindRenderbuffer;
     api->DeleteRenderbuffers = mock::DeleteRenderbuffers;
     api->RenderbufferStorage = mock::RenderbufferStorage;
+    api->RenderbufferStorageMultisample = mock::RenderbufferStorageMultisample;
     api->FramebufferRenderbuffer = mock::FramebufferRenderbuffer;
     api->CheckFramebufferStatus = mock::CheckFramebufferStatus;
+    api->BlitFramebuffer = mock::BlitFramebuffer;
     api->DrawBuffers = mock::DrawBuffers;
     api->ReadPixels = mock::ReadPixels;
 }

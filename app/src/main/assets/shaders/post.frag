@@ -13,6 +13,14 @@ uniform float uExposure;
 uniform int uBloomEnabled;
 uniform float uBloomStrength;
 
+// sRGB EOTF^-1: the piecewise transfer function, not a 1/2.2 power approximation. The power
+// curve is visibly wrong on dark UI/grid lines, which is where an editor spends its time.
+vec3 linearToSrgb(vec3 linearColor) {
+    vec3 low = linearColor * 12.92;
+    vec3 high = 1.055 * pow(max(linearColor, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(high, low, step(linearColor, vec3(0.0031308)));
+}
+
 vec3 acesFilm(vec3 x) {
     // Narkowicz ACES approximation.
     const float a = 2.51;
@@ -30,5 +38,5 @@ void main() {
     }
     hdr *= uExposure;
     vec3 mapped = acesFilm(hdr);
-    fragColor = vec4(pow(mapped, vec3(1.0 / 2.2)), 1.0);
+    fragColor = vec4(linearToSrgb(mapped), 1.0);
 }

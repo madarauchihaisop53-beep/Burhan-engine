@@ -137,6 +137,10 @@ constexpr Enum kColorAttachment0 = 0x8CE0;
 constexpr Enum kDepthAttachment = 0x8D00;
 constexpr Enum kDepthStencilAttachment = 0x821A;
 constexpr Enum kFramebufferComplete = 0x8CD5;
+// MSAA resolve: bind the multisampled target for reading and the single-sample target for drawing.
+constexpr Enum kReadFramebuffer = 0x8CA8;
+constexpr Enum kDrawFramebuffer = 0x8CA9;
+constexpr Enum kMaxSamples = 0x8D57;
 
 // --- misc ---------------------------------------------------------------------
 constexpr Enum kVendor = 0x1F00;
@@ -146,7 +150,7 @@ constexpr Enum kUnpackAlignment = 0x0CF5;
 constexpr Enum kMaxTextureSize = 0x0D33;
 constexpr Enum kMaxTextureImageUnits = 0x8872;
 constexpr Enum kUniformBuffer = 0x8A11;
-constexpr Enum kUniformBlockBinding = 0x8A36;
+constexpr Enum kUniformBlockBinding = 0x8A3F;
 constexpr Enum kInvalidIndex = 0xFFFFFFFFu;
 constexpr Enum kNoError = 0;
 
@@ -248,6 +252,9 @@ BURHAN_GL_CHECK(kColorAttachment0, GL_COLOR_ATTACHMENT0);
 BURHAN_GL_CHECK(kDepthAttachment, GL_DEPTH_ATTACHMENT);
 BURHAN_GL_CHECK(kDepthStencilAttachment, GL_DEPTH_STENCIL_ATTACHMENT);
 BURHAN_GL_CHECK(kFramebufferComplete, GL_FRAMEBUFFER_COMPLETE);
+BURHAN_GL_CHECK(kReadFramebuffer, GL_READ_FRAMEBUFFER);
+BURHAN_GL_CHECK(kDrawFramebuffer, GL_DRAW_FRAMEBUFFER);
+BURHAN_GL_CHECK(kMaxSamples, GL_MAX_SAMPLES);
 BURHAN_GL_CHECK(kVendor, GL_VENDOR);
 BURHAN_GL_CHECK(kRenderer, GL_RENDERER);
 BURHAN_GL_CHECK(kVersion, GL_VERSION);

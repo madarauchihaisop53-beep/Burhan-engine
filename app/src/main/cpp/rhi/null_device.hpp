@@ -34,6 +34,7 @@ public:
 
     FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) override;
     bool destroyFramebuffer(FramebufferHandle handle) override;
+    bool resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) override;
 
     VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) override;
     bool destroyVertexArray(VertexArrayHandle handle) override;

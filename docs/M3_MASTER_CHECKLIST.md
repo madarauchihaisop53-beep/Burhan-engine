@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-03 (P1.8 frame/material/object uniform blocks landed; P0 complete except owner-gated reflection/binary format).
+Last update: 2026-12-03 (P1.9 BART adaptive graphics landed with MSAA/sRGB subphase; P0 complete except owner-gated reflection/binary format).
 
 ## 1. Reading this correctly
 
@@ -70,7 +70,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | P1.6 | Spot lights (cone + attenuation) | ✅ 2026-12-02 | world-space direction + inner/outer cone staged by `Engine`; smooth cone factor in `pbr.frag`; 164/164 host | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
 | P1.7 | Shader variants (≤6 for PBR) | ✅ 2026-12-02 | 16-entry lazy PBR variant cache keyed by texture-presence mask; per-variant frame uniforms; 164/164 host | variant keyed by features; compile count asserted | P1.1 |
 | P1.8 | Uniform blocks (frame/view/material/object) | ✅ 2026-12-03 | std140 frame (112 B), material (48 B), object (128 B) blocks; one frame upload + one material + one object upload per draw; 168/168 host | GL maps to UBO entry points, null backend enforces ranges; block upload counts asserted | P0.2 |
-| P1.9 | MSAA + sRGB-correct pipeline | ✲ | no MSAA; sRGB textures only | Tier 2 MSAA 4×; colour-space test or screenshot | P1.2 |
+| P1.9 | BART — adaptive reality technology | ◐ | adaptive frame-time/thermal controller, capability tiers, real perceptual LOD generation, spatial reconstruction + experimental temporal path, role-aware sRGB/linear uploads, native reconstruction pass, MSAA resolve, engine telemetry; 188/188 host, TSan/ASan clean | physical-device frame-time/thermal/visual A/B evidence on Galaxy A17 5G and at least one higher-tier device; measured GPU/bandwidth where available | P1.2, P1.8 |
 | P1.10 | IBL / environment map | ✲ | flat sky colour | one HDR env map, roughness-based mip selection | P1.2 |
 
 ## 6. P2 — Scalable world and scene technology
@@ -169,7 +169,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 ```
 P0.1 ✅ ──► P0.2 (RHI) ⏳ ─┬─► P1.1 graph ─► P1.2 HDR ─┬─► P1.3 post ─► P3.1–P3.4
-                          │                            ├─► P1.9 MSAA
+                          │                            ├─► P1.9 BART (adaptive, perceptual, reconstruction, asset enhancement; MSAA/sRGB subphase)
                           │                            └─► P1.10 IBL
                           ├─► P1.8 uniform blocks ─► P5.3 skinning
                           ├─► P0.5 alloc counters ─► P2.2 transform cache ─► P2.5 batching
@@ -214,6 +214,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
 | 2026-12-03 | P1.8 uniform blocks | frame/material/object std140 blocks, GL + null RHI bind paths; 168/168 host |
+| 2026-12-03 | P1.9 BART adaptive reality technology | adaptive resolution/thermal control, perceptual real-mesh LOD, spatial + experimental temporal reconstruction, role-aware sRGB/linear asset enhancement, hardware profiles, MSAA resolve, engine telemetry; 188/188 host, TSan 188/188, ASan+UBSan 188/188; deterministic CPU quality/work benchmark + LOD table in `docs/BART.md`; no device test |
 | 2026-12-02 | P1.7 shader variants | 16-entry lazy PBR variant cache keyed by texture mask; per-variant frame uniforms; 164/164 host; TSan/ASan (see integration log) |
 | 2026-12-02 | P1.6 spot lights | world-space direction + inner/outer cone; smooth cone attenuation in pbr.frag; 164/164 host; TSan/ASan (see integration log) |
 | 2026-12-02 | P1.4 cascaded shadows | 2 cascades, practical near/far split, per-fragment selection; 164/164 host; TSan/ASan (see integration log) |

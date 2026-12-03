@@ -44,9 +44,9 @@ TEST(renderer_initializes_all_programs_and_builtin_meshes) {
     RendererFixture fixture;
     EXPECT_TRUE(fixture.ready);
     EXPECT_TRUE(fixture.error.empty());
-    // Six shader programs, each built from a vertex + fragment stage.
-    EXPECT_EQ(12, burhan_test::MockGl::instance().shaderCompiles);
-    EXPECT_EQ(6, burhan_test::MockGl::instance().programLinks);
+    // Eight shader programs, each built from a vertex + fragment stage (BART spatial + temporal).
+    EXPECT_EQ(16, burhan_test::MockGl::instance().shaderCompiles);
+    EXPECT_EQ(8, burhan_test::MockGl::instance().programLinks);
     // Built-in meshes are real geometry, not placeholders: the cylinder is its own
     // mesh and must differ from the sphere it used to fall back to.
     EXPECT_TRUE(fixture.renderer.cylinderMesh().valid());
@@ -858,7 +858,10 @@ TEST(post_shader_applies_exposure_aces_and_srgb) {
     EXPECT_TRUE(fs.readText("post.frag", &source));
     EXPECT_TRUE(source.find("acesFilm") != std::string::npos);
     EXPECT_TRUE(source.find("uExposure") != std::string::npos);
-    EXPECT_TRUE(source.find("1.0 / 2.2") != std::string::npos);
+    // sRGB EOTF^-1 piecewise function (not the old 1/2.2 power approximation).
+    EXPECT_TRUE(source.find("linearToSrgb") != std::string::npos);
+    EXPECT_TRUE(source.find("0.0031308") != std::string::npos);
+    EXPECT_TRUE(source.find("12.92") != std::string::npos);
     EXPECT_TRUE(source.find("uScene") != std::string::npos);
     // HDR values above 1 must be rolled off, not clamped at the source.
     EXPECT_TRUE(source.find("clamp") != std::string::npos);
@@ -870,6 +873,9 @@ TEST(renderer_bloom_can_be_toggled_off) {
     Camera camera;
     camera.setViewport(640, 360);
     camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    RenderSettings msaaSettings = fixture.renderer.settings();
+    msaaSettings.msaaSamples = 4;
+    fixture.renderer.setSettings(msaaSettings);
     PbrMaterial material;
     fixture.renderer.beginFrame();
     DrawItem item;
@@ -983,6 +989,9 @@ TEST(renderer_stages_spot_direction_and_cone) {
     Camera camera;
     camera.setViewport(640, 360);
     camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    RenderSettings msaaSettings = fixture.renderer.settings();
+    msaaSettings.msaaSamples = 4;
+    fixture.renderer.setSettings(msaaSettings);
     PbrMaterial material;
     fixture.renderer.beginFrame();
     DrawItem item;
@@ -1079,4 +1088,231 @@ TEST(renderer_pbr_shader_declares_std140_frame_block) {
     EXPECT_TRUE(vertexFs.readText("pbr.vert", &vertexSource));
     EXPECT_TRUE(vertexSource.find("layout(std140) uniform ObjectBlock") != std::string::npos);
     EXPECT_TRUE(vertexSource.find("mat4 uNormalMatrix") != std::string::npos);
+}
+
+TEST(renderer_msaa_resolves_before_post_and_falls_back_when_unsupported) {
+    // Null backend reports 4x MSAA by default: the graph must run a resolve before post.
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    RenderSettings msaaSettings = fixture.renderer.settings();
+    msaaSettings.msaaSamples = 4;
+    fixture.renderer.setSettings(msaaSettings);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.drawn == 1);
+    EXPECT_TRUE(stats.msaaSamples == 4);
+    EXPECT_TRUE(stats.msaaSamplesResolved == 4);
+    EXPECT_TRUE(fixture.renderer.device().stats().resolves >= 1);
+
+    // A device with no multisample support keeps the single-sample path working.
+    rhi::Capabilities caps = rhi::NullDevice::defaultCapabilities();
+    caps.maxSamples = 0;
+    rhi::NullDevice noMsaa(caps);
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(noMsaa, sourceProviderFromDisk(), &error));
+    renderer.beginFrame();
+    renderer.submit(item);
+    const RenderStats plain = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(plain.msaaSamples == 1);
+    EXPECT_TRUE(plain.msaaSamplesResolved == 0);
+    renderer.shutdown();
+}
+
+TEST(renderer_msaa_setting_is_clamped_to_device_capabilities) {
+    RenderSettings settings;
+    settings.msaaSamples = 4;
+    rhi::Capabilities caps = rhi::NullDevice::defaultCapabilities();
+    caps.maxSamples = 2;
+    std::string notes;
+    const CapabilityClamp clamp = applyCapabilityTier(caps, &settings, &notes);
+    EXPECT_TRUE(settings.msaaSamples == 2);
+    EXPECT_TRUE(clamp.msaaSamplesFrom == 4);
+    EXPECT_TRUE(clamp.msaaSamplesTo == 2);
+    EXPECT_TRUE(notes.find("MSAA 4x -> 2x") != std::string::npos);
+
+    RenderSettings off;
+    off.msaaSamples = 1;
+    applyCapabilityTier(caps, &off, &notes);
+    EXPECT_TRUE(off.msaaSamples == 1);
+}
+
+TEST(renderer_bart_scales_scene_and_reconstructs_before_post) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.bartEnabled = true;
+    settings.bartMinScale = 0.5f;
+    settings.bartMaxScale = 1.0f;
+    settings.bartTargetFrameMs = 0.0001f;  // force the controller to reduce scale
+    fixture.renderer.setSettings(settings);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    DrawItem item;
+    item.mesh = &fixture.renderer.sphereMesh();
+    item.material = &material;
+    for (int frame = 0; frame < 4; ++frame) {
+        fixture.renderer.beginFrame();
+        fixture.renderer.submit(item);
+        const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+        if (frame == 3) {
+            EXPECT_TRUE(stats.bartRenderScale < 1.0f);
+            EXPECT_TRUE(stats.bartSceneWidth < stats.bartOutputWidth);
+            EXPECT_TRUE(stats.bartSceneHeight < stats.bartOutputHeight);
+            EXPECT_TRUE(stats.bartReconstructed);
+            EXPECT_TRUE(std::string(stats.bartBackend) == "spatial");
+            EXPECT_TRUE(fixture.renderer.bart().state().scaleDecreases >= 1);
+            EXPECT_TRUE(fixture.renderer.bart().state().scale >= 0.5f);
+            const std::vector<std::string> order = fixture.renderer.frameGraph().order();
+            EXPECT_TRUE(std::find(order.begin(), order.end(), "bart.reconstruct") != order.end());
+        }
+    }
+}
+
+TEST(renderer_bart_disabled_preserves_native_path) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.bartRenderScale == 1.0f);
+    EXPECT_FALSE(stats.bartReconstructed);
+    EXPECT_TRUE(std::string(stats.bartBackend) == "none");
+    EXPECT_TRUE(stats.bartSceneWidth == 640);
+    EXPECT_TRUE(stats.bartSceneHeight == 360);
+}
+
+TEST(renderer_bart_perceptual_lod_uses_real_mesh_and_protects_selection) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.bartEnabled = true;
+    fixture.renderer.setSettings(settings);
+    int lodRequests = 0;
+    fixture.renderer.setLodProvider([&](const DrawItem&, int) -> const GpuMesh* {
+        ++lodRequests;
+        return &fixture.renderer.cubeMesh();  // real, lower-triangle mesh
+    });
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DrawItem distant;
+    distant.mesh = &fixture.renderer.sphereMesh();
+    distant.material = &material;
+    distant.model = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -150.0f));
+    distant.importance = 0.0f;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(distant);
+    DirectionalLight sun;
+    const RenderStats reduced = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(reduced.bartPerceptualLodReduced >= 1);
+    EXPECT_TRUE(lodRequests >= 1);
+    EXPECT_TRUE(reduced.triangles < static_cast<int>(fixture.renderer.sphereMesh().triangleCount()));
+
+    // Selection is explicit: even a distant selected object keeps its authored mesh.
+    lodRequests = 0;
+    DrawItem selected = distant;
+    selected.selected = true;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(selected);
+    const RenderStats kept = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(kept.triangles == static_cast<int>(fixture.renderer.sphereMesh().triangleCount()));
+    EXPECT_TRUE(lodRequests == 0);
+}
+
+TEST(renderer_bart_temporal_path_uses_history_and_resets_honestly) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    bart::TechniqueToggles toggles;
+    toggles.temporalReconstruction = true;
+    fixture.renderer.bart().configure(fixture.renderer.bart().settings(), toggles);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.bartEnabled = true;
+    settings.bartMinScale = 0.5f;
+    settings.bartTargetFrameMs = 0.0001f;
+    fixture.renderer.setSettings(settings);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    DirectionalLight sun;
+    bool sawTemporal = false;
+    for (int frame = 0; frame < 5; ++frame) {
+        fixture.renderer.beginFrame();
+        fixture.renderer.submit(item);
+        const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+        if (std::string(stats.bartBackend) == "temporal") {
+            sawTemporal = true;
+            EXPECT_TRUE(stats.bartReconstructed);
+        }
+    }
+    EXPECT_TRUE(sawTemporal);
+
+    // Reset must not claim temporal history until the next frame re-establishes it; the backend
+    // still reports temporal, but historyValid is internal to the pass.
+    fixture.renderer.resetBartHistory();
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    const RenderStats afterReset = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(std::string(afterReset.bartBackend) == "temporal");
+}
+
+TEST(renderer_bart_and_msaa_resolve_together_before_reconstruction) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.bartEnabled = true;
+    settings.bartMinScale = 0.5f;
+    settings.bartTargetFrameMs = 0.0001f;
+    settings.msaaSamples = 4;
+    fixture.renderer.setSettings(settings);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    DirectionalLight sun;
+    for (int frame = 0; frame < 3; ++frame) {
+        fixture.renderer.beginFrame();
+        fixture.renderer.submit(item);
+        const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+        if (frame == 2) {
+            EXPECT_TRUE(stats.msaaSamples == 4);
+            EXPECT_TRUE(stats.msaaSamplesResolved == 4);
+            EXPECT_TRUE(stats.bartReconstructed);
+            EXPECT_TRUE(stats.bartSceneWidth <= 640);
+            EXPECT_TRUE(fixture.renderer.device().stats().resolves >= 1);
+        }
+    }
 }

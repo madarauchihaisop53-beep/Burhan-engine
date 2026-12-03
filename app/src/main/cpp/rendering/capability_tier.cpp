@@ -40,6 +40,13 @@ std::string CapabilityClamp::describe() const {
         text += "point lights " + std::to_string(pointLightsFrom) + " -> " +
                 std::to_string(pointLightsTo);
     }
+    if (msaaSamplesFrom != 0) {
+        if (!text.empty()) {
+            text += "; ";
+        }
+        text += "MSAA " + std::to_string(msaaSamplesFrom) + "x -> " +
+                std::to_string(msaaSamplesTo) + "x";
+    }
     return text;
 }
 
@@ -70,6 +77,23 @@ CapabilityClamp applyCapabilityTier(const rhi::Capabilities& capabilities, Rende
 
     // Leave the four material samplers alone even on a starved device: dropping a point light is a
     // visible decision, silently failing to bind a texture is a broken material.
+    if (settings->msaaSamples > 1) {
+        const int requested = settings->msaaSamples;
+        int allowed = std::max(1, capabilities.maxSamples);
+        // Only power-of-two sample counts are useful across GL implementations.
+        int clamped = 1;
+        for (int candidate = 2; candidate <= allowed && candidate <= requested; candidate *= 2) {
+            clamped = candidate;
+        }
+        if (clamped != requested) {
+            settings->msaaSamples = clamped;
+            clamp.msaaSamplesFrom = requested;
+            clamp.msaaSamplesTo = clamped;
+            appendLine(notes, "capability tier: MSAA " + std::to_string(requested) + "x -> " +
+                                  std::to_string(clamped) + "x (max samples)");
+        }
+    }
+
     const int lightBudget = std::max(0, capabilities.maxTextureUnits - kMaterialTextureUnits);
     if (capabilities.maxTextureUnits > 0 && settings->maxPointLights > lightBudget) {
         const int requested = settings->maxPointLights;

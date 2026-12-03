@@ -38,6 +38,7 @@ public:
 
     FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) override;
     bool destroyFramebuffer(FramebufferHandle handle) override;
+    bool resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) override;
 
     VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) override;
     bool destroyVertexArray(VertexArrayHandle handle) override;
@@ -80,6 +81,9 @@ private:
     struct FramebufferSlot {
         gl::Handle glHandle = 0;
         FramebufferDesc desc{};
+        // Multisample attachments are renderbuffers (texture sampling them directly is not core ES3).
+        gl::Handle colorRenderbuffer = 0;
+        gl::Handle depthRenderbuffer = 0;
     };
     struct ShaderSlot {
         gl::Handle glHandle = 0;

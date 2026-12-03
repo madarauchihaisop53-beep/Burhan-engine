@@ -94,7 +94,32 @@ Status Engine::initializeGraphics(const GlApi& gl) {
         BURHAN_ERROR(kTag, "renderer initialisation failed: " << error);
         return Status::failure(error);
     }
-    renderer_.setTextureLookup([this](AssetId id) { return assets_.texture(renderer_.device(), id, nullptr); });
+    renderer_.setTextureLookup(
+        [this](AssetId id, TextureRole role) { return assets_.texture(renderer_.device(), id, role, nullptr); });
+    // Real LOD provider: BART asks for a lower-detail mesh only when perception says the authored
+    // geometry cannot be resolved. AssetDatabase generates and caches the actual reduced mesh.
+    renderer_.setLodProvider([this](const DrawItem& item, int lod) -> const GpuMesh* {
+        if (item.entity == 0) {
+            return nullptr;
+        }
+        const Entity* entity = scene_.find(item.entity);
+        if (entity == nullptr || !entity->hasMesh()) {
+            return nullptr;
+        }
+        return assets_.meshLod(renderer_.device(), entity->mesh->meshAsset, lod, nullptr, nullptr);
+    });
+    const rhi::Capabilities& caps = renderer_.device().capabilities();
+    hardwareProfile_.renderer = caps.renderer;
+    hardwareProfile_.vendor = caps.vendor;
+    hardwareProfile_.maxTextureSize = caps.maxTextureSize;
+    hardwareProfile_.maxTextureUnits = caps.maxTextureUnits;
+    hardwareProfile_.maxSamples = caps.maxSamples;
+    hardwareProfile_.hdrColor = caps.hdrColor;
+    hardwareProfile_.depthTextures = caps.depthTextures;
+    hardwareProfile_.instancing = caps.instancing;
+    hardwareProfile_.cpuCores = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    capabilityTier_ = bart::classify(hardwareProfile_);
+    BURHAN_INFO(kTag, std::string("BART capability tier: ") + bart::tierName(capabilityTier_));
     renderer_.setViewport(camera_.viewportWidth(), camera_.viewportHeight());
     syncRenderSettings();
     graphicsReady_ = true;
@@ -357,6 +382,8 @@ RenderStats Engine::renderFrame() {
         item.model = scene_.worldMatrix(id);
         item.material = scene_.material(entity->mesh->materialAsset);
         item.castShadow = entity->mesh->castShadow;
+        item.selected = id == selected;
+        item.importance = id == selected ? 1.0f : 0.5f;
         renderer_.submit(item);
         if (id == selected) {
             const AABB local = mesh->bounds();
@@ -408,6 +435,10 @@ RenderStats Engine::renderFrame() {
     }
 
     lastLightCount_ = static_cast<int>(lightCount);
+    // FrameTimer's raw delta is the measured present/vsync interval. It is supplied as such, not
+    // disguised as GPU time (the GPU timer is injected separately when the platform has one).
+    renderer_.bartTelemetry().presentMs = timer_.rawDeltaSeconds() * 1000.0;
+    renderer_.bartTelemetry().thermal = bart::ThermalState::Unknown;
     lastStats_ = renderer_.render(renderCamera_, sun,
                                   std::span<const PointLight>(pointLights, lightCount), jobs_.get());
     return lastStats_;
@@ -563,6 +594,28 @@ Json Engine::statsJson() const {
     stats["culled"] = lastStats_.culled;
     stats["shadowPass"] = lastStats_.shadowPass;
     stats["cpuMs"] = lastStats_.cpuMilliseconds;
+    stats["bart"] = Json{
+        {"enabled", renderer_.settings().bartEnabled},
+        {"tier", bart::tierName(capabilityTier_)},
+        {"renderScale", lastStats_.bartRenderScale},
+        {"sceneWidth", lastStats_.bartSceneWidth},
+        {"sceneHeight", lastStats_.bartSceneHeight},
+        {"outputWidth", lastStats_.bartOutputWidth},
+        {"outputHeight", lastStats_.bartOutputHeight},
+        {"reconstructed", lastStats_.bartReconstructed},
+        {"backend", lastStats_.bartBackend},
+        {"reason", lastStats_.bartReason},
+        {"perceptualLodReduced", lastStats_.bartPerceptualLodReduced},
+        {"perceptualShadowsCulled", lastStats_.bartPerceptualShadowsCulled},
+        {"adaptations", renderer_.bart().state().adaptations},
+        {"thermalThrottles", renderer_.bart().state().thermalThrottles},
+        {"thermal", bart::thermalName(renderer_.bartTelemetry().thermal)},
+        {"gpuFrameMs", renderer_.bartTelemetry().gpuFrameMs},
+        {"presentMs", renderer_.bartTelemetry().presentMs},
+        {"srgbTextures", assets_.srgbTextureCount()},
+        {"linearTextures", assets_.linearTextureCount()},
+        {"mipmappedTextures", assets_.mipmappedTextureCount()},
+    };
     {
         Json zones = Json::array();
         for (const auto& sample : Profiler::instance().samples()) {

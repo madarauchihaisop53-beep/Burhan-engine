@@ -92,8 +92,10 @@ namespace burhan {
     X(BindRenderbuffer)            \
     X(DeleteRenderbuffers)         \
     X(RenderbufferStorage)        \
+    X(RenderbufferStorageMultisample) \
     X(FramebufferRenderbuffer)     \
     X(CheckFramebufferStatus)      \
+    X(BlitFramebuffer)             \
     X(DrawBuffers)                 \
     X(ReadPixels)
 
@@ -186,8 +188,11 @@ struct GlApi {
     void (*BindRenderbuffer)(gl::Enum, gl::Uint) = nullptr;
     void (*DeleteRenderbuffers)(gl::Sizei, const gl::Uint*) = nullptr;
     void (*RenderbufferStorage)(gl::Enum, gl::Enum, gl::Sizei, gl::Sizei) = nullptr;
+    void (*RenderbufferStorageMultisample)(gl::Enum, gl::Sizei, gl::Enum, gl::Sizei, gl::Sizei) = nullptr;
     void (*FramebufferRenderbuffer)(gl::Enum, gl::Enum, gl::Enum, gl::Uint) = nullptr;
     gl::Enum (*CheckFramebufferStatus)(gl::Enum) = nullptr;
+    void (*BlitFramebuffer)(gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int,
+                            gl::Bitfield, gl::Enum) = nullptr;
     void (*DrawBuffers)(gl::Sizei, const gl::Enum*) = nullptr;
     void (*ReadPixels)(gl::Int, gl::Int, gl::Sizei, gl::Sizei, gl::Enum, gl::Enum, void*) = nullptr;
 

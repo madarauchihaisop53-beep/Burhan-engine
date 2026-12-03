@@ -833,3 +833,55 @@ TEST(rhi_uniform_buffer_binding_maps_to_gl_entry_points) {
     const bool block = device.bindUniformBlock(rhi::ShaderHandle{}, "FrameBlock", 0);
     EXPECT_FALSE(block);  // no such shader
 }
+
+TEST(rhi_msaa_targets_are_created_and_resolved_on_both_backends) {
+    // Null backend: multisample framebuffers and resolve are part of the contract.
+    rhi::NullDevice device;
+    std::string error;
+    rhi::TextureDesc color;
+    color.extent = {64, 64};
+    color.format = rhi::Format::Rgba16f;
+    color.renderTarget = true;
+    const rhi::TextureHandle colorHandle = device.createTexture(color, &error);
+    rhi::TextureDesc depth;
+    depth.extent = {64, 64};
+    depth.format = rhi::Format::Depth24;
+    depth.renderTarget = true;
+    const rhi::TextureHandle depthHandle = device.createTexture(depth, &error);
+    EXPECT_TRUE(static_cast<bool>(colorHandle));
+    EXPECT_TRUE(static_cast<bool>(depthHandle));
+
+    rhi::FramebufferDesc single;
+    single.color = colorHandle;
+    single.depth = depthHandle;
+    single.extent = {64, 64};
+    const rhi::FramebufferHandle resolved = device.createFramebuffer(single, &error);
+    EXPECT_TRUE(static_cast<bool>(resolved));
+
+    rhi::FramebufferDesc msaa = single;
+    msaa.samples = 4;
+    const rhi::FramebufferHandle multisampled = device.createFramebuffer(msaa, &error);
+    EXPECT_TRUE(static_cast<bool>(multisampled));
+    EXPECT_TRUE(device.resolveFramebuffer(multisampled, resolved));
+    EXPECT_EQ(1, device.stats().resolves);
+    // A single-sample source is refused: resolving it would be a no-op with no meaning.
+    EXPECT_FALSE(device.resolveFramebuffer(resolved, multisampled));
+
+    // GL backend: the same contract uses multisample renderbuffer storage + a blit.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    rhi::GlDevice glDevice(&gl);
+    EXPECT_TRUE(glDevice.initialize(&error));
+    const rhi::TextureHandle glColor = glDevice.createTexture(color, &error);
+    const rhi::TextureHandle glDepth = glDevice.createTexture(depth, &error);
+    const rhi::FramebufferHandle glResolved = glDevice.createFramebuffer(single, &error);
+    const rhi::FramebufferHandle glMsaa = glDevice.createFramebuffer(msaa, &error);
+    EXPECT_TRUE(static_cast<bool>(glMsaa));
+    EXPECT_EQ(4, burhan_test::MockGl::instance().lastSampleCount);
+    EXPECT_TRUE(burhan_test::MockGl::instance().renderbufferStorageMultisampleCalls == 2);
+    EXPECT_TRUE(glDevice.resolveFramebuffer(glMsaa, glResolved));
+    // colour resolves with linear filtering, depth with nearest: two independent blits.
+    EXPECT_EQ(2, burhan_test::MockGl::instance().blitFramebufferCalls);
+    (void)glColor;
+    (void)glDepth;
+}

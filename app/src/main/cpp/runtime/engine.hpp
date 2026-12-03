@@ -29,6 +29,7 @@
 #include "platform/file_system.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/renderer.hpp"
+#include "rendering/bart.hpp"
 #include "scene/commands.hpp"
 #include "scene/scene.hpp"
 #include "scripting/script_system.hpp"
@@ -112,6 +113,25 @@ public:
     // Applies the environment to the renderer settings (keeps both in sync).
     void syncRenderSettings();
 
+    // --- BART -----------------------------------------------------------------
+    // Thermal input is optional and platform-owned. Without it BART reports thermal state as
+    // unknown and does not fabricate throttling decisions.
+    void setThermalProvider(const bart::ThermalProvider* provider) {
+        renderer_.bart().setThermalProvider(provider);
+    }
+    const bart::ThermalProvider* thermalProvider() const { return renderer_.bart().thermalProvider(); }
+    // Measured GPU frame time, when the platform has a timer query or equivalent. Negative means
+    // unavailable; BART then uses CPU submission + present interval only.
+    void setGpuFrameTime(double milliseconds) { renderer_.bartTelemetry().gpuFrameMs = milliseconds; }
+    void setBartEnabled(bool enabled) { renderer_.setBartEnabled(enabled); }
+    void setBartTargetFrameMs(float milliseconds) {
+        RenderSettings settings = renderer_.settings();
+        settings.bartTargetFrameMs = milliseconds;
+        renderer_.setSettings(settings);
+    }
+    const bart::HardwareProfile& hardwareProfile() const { return hardwareProfile_; }
+    bart::CapabilityTier capabilityTier() const { return capabilityTier_; }
+
     // Camera that should be used for rendering this frame (editor orbit or game camera).
     const Camera& activeCamera() const { return renderCamera_; }
 
@@ -154,6 +174,8 @@ private:
     int skipSimulationFrames_ = 0;
     FrameTimer timer_;
     RenderStats lastStats_;
+    bart::HardwareProfile hardwareProfile_;
+    bart::CapabilityTier capabilityTier_ = bart::CapabilityTier::Unknown;
     double playTime_ = 0.0;
     // Upper bound for a single simulation step. PhysicsWorld clamps further (0.05 s).
     static constexpr double kMaxSimulationStep = 0.1;

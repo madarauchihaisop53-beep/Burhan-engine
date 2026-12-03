@@ -17,6 +17,7 @@ Capabilities NullDevice::defaultCapabilities() {
     caps.depthTextures = true;
     caps.instancing = true;
     caps.hdrColor = true;
+    caps.maxSamples = 4;
     return caps;
 }
 
@@ -331,6 +332,19 @@ bool NullDevice::destroyPipeline(PipelineHandle handle) {
 void NullDevice::bindPipeline(PipelineHandle handle) {
     const PipelineSlot* slot = pipelines_.find(handle.id);
     calls_.push_back(slot == nullptr ? "bindPipeline stale" : "bindPipeline");
+}
+
+
+bool NullDevice::resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) {
+    const FramebufferSlot* src = framebuffers_.find(source.id);
+    const FramebufferSlot* dst = framebuffers_.find(destination.id);
+    if (src == nullptr || dst == nullptr || src->desc.samples <= 1) {
+        calls_.push_back("resolveFramebuffer rejected");
+        return false;
+    }
+    ++stats_.resolves;
+    calls_.push_back("resolveFramebuffer");
+    return true;
 }
 
 }  // namespace rhi

@@ -25,6 +25,7 @@
 #include "rhi/cmd_list.hpp"
 #include "rhi/render_graph.hpp"
 #include "rhi/rhi.hpp"
+#include "rendering/bart.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
 #include "rendering/shader.hpp"
@@ -44,7 +45,7 @@ struct ShaderSourceProvider {
     std::function<bool(const std::string& name, std::string* out)> load;
 };
 
-using TextureLookup = std::function<const GpuTexture*(AssetId)>;
+using TextureLookup = std::function<const GpuTexture*(AssetId, TextureRole)>;
 
 struct RenderSettings {
     bool shadowsEnabled = true;
@@ -61,6 +62,14 @@ struct RenderSettings {
     float bloomStrength = 0.08f;
     float exposure = 1.0f;
     float ambientIntensity = 0.35f;
+    // MSAA on the HDR scene target. 1 = off; 2/4 = multisample renderbuffers resolved before post.
+    int msaaSamples = 1;
+    // BART (P1.9): adaptive resolution + reconstruction. `bartEnabled` is the master toggle;
+    // individual techniques are controlled through the BART controller's technique toggles.
+    bool bartEnabled = false;
+    float bartTargetFrameMs = 16.67f;
+    float bartMinScale = 0.5f;
+    float bartMaxScale = 1.0f;
     glm::vec3 skyTop{0.055f, 0.09f, 0.16f};
     glm::vec3 skyHorizon{0.36f, 0.45f, 0.56f};
     glm::vec3 groundAlbedo{0.19f, 0.18f, 0.17f};
@@ -75,7 +84,15 @@ struct DrawItem {
     // MeshRendererComponent::castShadow, honoured by the shadow pass. It was serialised and
     // ignored before the M3 audit.
     bool castShadow = true;
+    // BART perceptual inputs. Selection and gameplay importance protect objects from aggressive
+    // LOD reduction; both are plain data so the caller decides what matters.
+    bool selected = false;
+    float importance = 1.0f;
 };
+
+// Optional LOD chain provider. lod 0 is the authored mesh; the provider returns a real reduced
+// mesh (or nullptr to keep the authored mesh). BART uses it only when perceptual detail is on.
+using LodProvider = std::function<const GpuMesh*(const DrawItem&, int lod)>;
 
 struct RenderStats {
     int submitted = 0;
@@ -94,6 +111,21 @@ struct RenderStats {
     int materialBlockUploads = 0;
     // Per-object block updates: model + normal matrix in one 128-byte block per draw.
     int objectBlockUploads = 0;
+    // Sample count actually used this frame and resolve blits performed (1 when MSAA is on).
+    int msaaSamples = 1;
+    int msaaSamplesResolved = 0;
+    // BART: 1.0 = native; <1 = scaled scene target + reconstruction. The frame time fields are
+    // the controller's measured input (CPU frame + optional GPU/present timing).
+    float bartRenderScale = 1.0f;
+    int bartSceneWidth = 0;
+    int bartSceneHeight = 0;
+    int bartOutputWidth = 0;
+    int bartOutputHeight = 0;
+    bool bartReconstructed = false;
+    const char* bartBackend = "none";
+    const char* bartReason = "disabled";
+    int bartPerceptualLodReduced = 0;
+    int bartPerceptualShadowsCulled = 0;
     bool shadowPass = false;
     double cpuMilliseconds = 0.0;
 };
@@ -124,10 +156,11 @@ public:
     bool ready() const { return ready_; }
 
     void setViewport(int width, int height);
-    void setSettings(const RenderSettings& settings) { settings_ = settings; }
+    void setSettings(const RenderSettings& settings);
     RenderSettings& settings() { return settings_; }
     const RenderSettings& settings() const { return settings_; }
     void setTextureLookup(TextureLookup lookup) { textureLookup_ = std::move(lookup); }
+    void setLodProvider(LodProvider provider) { lodProvider_ = std::move(provider); }
     const GlDeviceInfo& deviceInfo() const { return deviceInfo_; }
 
     void beginFrame();
@@ -158,6 +191,20 @@ public:
     const GpuMesh& planeMesh() const { return planeMesh_; }
     const GpuMesh& cylinderMesh() const { return cylinderMesh_; }
 
+    // BART adaptive controller. The engine owns frame timing and thermal provider injection;
+    // callers may also drive it directly for deterministic tests.
+    bart::AdaptiveController& bart() { return bart_; }
+    const bart::AdaptiveController& bart() const { return bart_; }
+    const bart::QualityDecision& bartDecision() const { return bartDecision_; }
+    // Platform telemetry injection. Unknown values stay negative/unknown; the controller only
+    // uses measurements that are actually present.
+    bart::FrameTelemetry& bartTelemetry() { return bartTelemetry_; }
+    const bart::FrameTelemetry& bartTelemetry() const { return bartTelemetry_; }
+    void setBartEnabled(bool enabled) { settings_.bartEnabled = enabled; }
+    // Drops temporal history (camera cut, scene load, explicit user action). The next frame is
+    // reconstructed from current data only; history is never reused across an unknown transition.
+    void resetBartHistory() { bartHistoryValid_ = false; }
+
 private:
     // Shared body of both initialize overloads; `device` is the backend the passes will use.
     bool initializeDevice(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error);
@@ -165,12 +212,22 @@ private:
     void drawSkyPass(const Camera& camera);
     void drawBloomPass();
     void drawPostPass();
+    // BART spatial reconstruction from the scaled scene target to native resolution. It is a
+    // separate pass with its own shader, so a backend can replace it without touching post.
+    void drawBartReconstructionPass();
+    // Applies the BART scale to the HDR scene targets. Called when the adaptive decision changes.
+    void updateBartTargets();
     // Allocates the HDR colour/depth targets for the current viewport; falls back to the LDR
     // default framebuffer when the device cannot provide them.
     bool createSceneTargets(std::string* error);
     bool createBloomTargets(std::string* error);
     void destroySceneTargets();
     bool hdrActive() const { return sceneColor_ && sceneFramebuffer_; }
+    // Resolves the multisample scene target into the sampled scene texture before bloom/post.
+    void resolveSceneTarget(RenderStats* stats);
+    rhi::FramebufferHandle sceneDrawFramebuffer() const {
+        return activeMsaaSamples_ > 1 ? msaaFramebuffer_ : sceneFramebuffer_;
+    }
     void drawShadowPass(int cascade, const Camera& camera, const DirectionalLight& sun,
                         RenderStats* stats);
     // Computes one light matrix per cascade from the camera's depth range. The near cascade covers
@@ -182,6 +239,10 @@ private:
                         const std::vector<uint8_t>& visible, RenderStats* stats);
     // Fills `visible` (one byte per draw item) with the camera frustum test.
     void computeVisibility(const Camera& camera, JobSystem* jobs, std::vector<uint8_t>* visible);
+    // Computes one perceptual detail decision per submitted item. Shared by the shadow and opaque
+    // passes so LOD and shadow cost follow the same perceptual judgement.
+    void computePerceptualDecisions(const Camera& camera, RenderStats* stats);
+    const bart::PerceptualDecision& perceptualFor(size_t index) const;
     // Declares the frame's passes and their resource dependencies once. render() only updates the
     // per-frame inputs and executes the compiled graph.
     void buildFrameGraph();
@@ -254,12 +315,35 @@ private:
     // a feature the backend cannot provide.
     Shader postShader_;
     Shader bloomShader_;
+    Shader bartSpatialShader_;
+    Shader bartTemporalShader_;
     rhi::TextureHandle sceneColor_{};
     rhi::TextureHandle sceneDepth_{};
     rhi::FramebufferHandle sceneFramebuffer_{};
+    // Multisample companion of the scene target; resolved into sceneColor_/sceneDepth_ before post.
+    rhi::FramebufferHandle msaaFramebuffer_{};
+    int activeMsaaSamples_ = 1;
+    bool frameResolved_ = false;
     bool hdrAttempted_ = false;
     int sceneWidth_ = 0;
     int sceneHeight_ = 0;
+    // Native output size of the reconstruction target (usually the viewport).
+    int bartOutputWidth_ = 0;
+    int bartOutputHeight_ = 0;
+    static constexpr int kBartTargets = 2;
+    rhi::TextureHandle bartColor_[kBartTargets]{};
+    rhi::FramebufferHandle bartFramebuffer_[kBartTargets]{};
+    int bartOutputIndex_ = 0;
+    bool bartHistoryReady_ = false;
+    bool bartHistoryValid_ = false;
+    bool bartUseHistory_ = false;
+    glm::mat4 bartPreviousViewProj_{1.0f};
+    bart::AdaptiveController bart_;
+    bart::QualityDecision bartDecision_{};
+    bart::FrameTelemetry bartTelemetry_{};
+    bart::ReconstructionBackend bartBackend_ = bart::ReconstructionBackend::None;
+    bool bartReconstructionReady_ = false;
+    std::string bartBackendReason_;
 
     // Half-resolution bloom ping-pong. Transient-in-spirit; graph-owned transients arrive with a
     // graph API that can create framebuffers, so the renderer owns these explicitly for now.
@@ -275,6 +359,7 @@ private:
     RenderSettings settings_;
     ShaderSourceProvider shaderProvider_;
     TextureLookup textureLookup_;
+    LodProvider lodProvider_;
     GlDeviceInfo deviceInfo_;
 
     // Declared once in initializeDevice(); render() only updates the frame inputs below and executes
@@ -293,6 +378,11 @@ private:
     AABB selectionBounds_;
     bool hasSelection_ = false;
     RenderStats lastStats_;
+    // Per-object perceptual LOD decisions for the current frame (parallel to drawList_).
+    std::vector<bart::PerceptualDecision> perceptualDecisions_;
+    uint64_t bartFrameIndex_ = 0;
+    float activeBartScale_ = 1.0f;
+    bool bartActive_ = false;
 };
 
 }  // namespace burhan

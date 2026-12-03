@@ -110,6 +110,12 @@ namespace burhan {
 namespace rhi {
 
 bool validateFramebufferDesc(const FramebufferDesc& desc, std::string* error) {
+    if (desc.samples < 1) {
+        if (error != nullptr) {
+            *error = "framebuffer sample count must be at least 1";
+        }
+        return false;
+    }
     if (!desc.color && !desc.depth) {
         if (error != nullptr) {
             *error = "framebuffer needs a color or depth texture";

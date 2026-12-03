@@ -1,0 +1,182 @@
+# BART — BURHAN ADAPTIVE REALITY TECHNOLOGY
+
+Status: **P1.9 implementation landed, host-verified**. Physical-device measurements and visual
+sign-off are still required. This document describes what exists in the tree, not what is planned.
+
+BART is the engine's adaptive graphics system. It is **not Bloom** (a post effect) and it is **not
+BART-99** (the separate extreme asset compression/reconstruction R&D programme). BART decides how
+much rendering work to do each frame so that perceived quality survives contact with real hardware.
+The Galaxy A17 5G is a compatibility/test target; nothing in BART is capped by its specification.
+
+## 1. What is implemented
+
+| Subsystem | Real implementation | Where |
+| --- | --- | --- |
+| Hardware detection/profiles | `HardwareProfile` built from RHI capabilities, memory budget and CPU count; score-based `CapabilityTier` (`unknown/low/medium/high/ultra`) from measured capabilities, not device names | `rendering/bart.hpp`, `Engine::initializeGraphics()` |
+| Adaptive rendering | Frame-time-filtered controller with deadband, cooldown, asymmetric response, thermal penalties, resolution/shadow/texture/mip/post decisions | `bart::AdaptiveController` |
+| Perceptual detail | Screen-space triangle/pixel tests, distance falloff, selection/importance protection, real LOD selection and shadow-cost decisions | `bart::perceptualDetail`, `Renderer::computePerceptualDecisions()` |
+| Spatial reconstruction | Edge-aware Catmull-Rom upscaler with local-contrast restoration and chroma preservation; GPU shader + deterministic CPU reference | `shaders/bart_spatial.frag`, `bart::upscaleSpatial()` |
+| Temporal reconstruction | **Experimental** depth-reprojected history, 3×3 neighbourhood clamp, disocclusion rejection, explicit history reset | `shaders/bart_temporal.frag` |
+| Local AI | Optional backend contract. No runtime or model ships. Requests resolve to spatial with an explicit reason; AI is never simulated | `bart::resolveBackend()` |
+| Texture/material enhancement | Role-aware sRGB vs linear uploads, mipmaps, separate cache entries per role, real counters; fixes normal/metallic-roughness data corruption | `AssetDatabase::texture(device, id, role)`, `materialTextures()` |
+| Mesh LOD generation | Deterministic vertex-clustering decimation, degenerate removal, normal rebuild, honest "not generated" result | `rendering/bart_mesh.hpp`, `AssetDatabase::meshLod()` |
+| Hardware-aware optimisation | Capability-clamped MSAA, shadow resolution, reduced shadow/post decisions, texture mip bias, memory-aware tiering | `bart::QualityDecision`, `capability_tier.cpp` |
+| Renderer integration | Scaled HDR scene target, MSAA resolve, separate `bart.reconstruct` graph pass, native-resolution ping-pong history, post reads reconstructed image | `renderer.cpp` |
+| Telemetry | `RenderStats::bart*`, `stats["bart"]` JSON, engine thermal provider and GPU frame-time injection | `renderer.hpp`, `engine.cpp` |
+
+### What BART does not claim
+
+- No GPU frame-time, bandwidth or thermal improvement has been measured on a physical device.
+- No AI model is shipped and no local inference is executed. The AI path is a gated contract with a
+  fully functional conventional fallback, not a claim that AI works.
+- Temporal reconstruction is experimental and off by default. It needs two native-resolution HDR
+  targets plus depth and history; it is not a replacement for a future motion-vector TAA.
+- Vertex-clustering LOD is a real but bounded simplification method. It does not preserve UV seams
+  or silhouette error guarantees like a dedicated meshoptimizer; those are future improvements.
+- BART-99-style neural asset compression is not part of this milestone.
+
+## 2. Architecture
+
+```
+RHI capabilities ──► HardwareProfile ──► CapabilityTier
+                                            │
+Engine frame timer ─► FrameTelemetry ─► AdaptiveController ──► QualityDecision
+ThermalProvider (optional, injected) ───────┘                     │
+                                                                  ├─ renderScale
+                                                                  ├─ lodBias / shadow / mip / post
+                                                                  └─ thermal + budget reasons
+                                                                            │
+Renderer: scene (scaled, optional MSAA) ─► resolve ─► bart.reconstruct ─► post (native)
+                     ▲                                     │
+              PerceptualDetail ◄── camera, bounds, selection/importance
+                     │
+               AssetDatabase.meshLod / texture(role)
+```
+
+- The RHI is the only GPU surface. BART headers do not include GL, Vulkan or Metal.
+- Every technique has an independent toggle in `bart::TechniqueToggles`; the master switch is
+  `RenderSettings::bartEnabled` (default **off**, preserving pre-BART rendering).
+- Unsupported paths fall back: no MSAA → single-sample target; no HDR → LDR direct path; no spatial
+  shader → native target; no temporal history → spatial; no local AI → spatial with reason.
+- The implementation is header-only because `CMakeLists.txt` and `tests/CMakeLists.txt` are
+  protected paths. This avoids a silent build-system change and works with both the Android list and
+  the host compile script.
+
+## 3. Adaptive algorithm
+
+1. Measure CPU submission (`RenderStats::cpuMilliseconds`), optionally GPU time (platform timer
+   query), present interval (`FrameTimer::rawDeltaSeconds`) and injected thermal state.
+2. Filter with an asymmetric EMA: fast attack on slow frames, slow release, so a single hitch cannot
+   oscillate the resolution.
+3. If thermal state is `Throttling` or `Critical`, reduce scale by the thermal penalty immediately,
+   even inside the normal cooldown. `Warm` tightens the budget by 5%.
+4. Otherwise change at most one `scaleStep` when the filtered frame time is outside the deadband and
+   the cooldown has elapsed. Severe overload bypasses the cooldown to protect the experience.
+5. Clamp to `[bartMinScale, bartMaxScale]`. Derive LOD bias, shadow-resolution scale, texture mip
+   bias, reduced shadow/post flags and temporal-history validity.
+
+`bartTargetFrameMs` defaults to 16.67 ms and is user/platform configurable (a 30 fps mode can set
+33.3 ms). Decisions are deterministic for the same inputs.
+
+## 4. Evidence
+
+### Host (this change)
+
+- `./scripts/build-host-tests.sh --run`: **188/188, 0 failures**.
+- `python3 scripts/check-gl-isolation.py`: **gl isolation ok**.
+- Sanitizers: see `docs/agents/INTEGRATION_LOG.md` for the exact commands and results.
+- Deterministic CPU benchmark (synthetic 128×128 RGBA, same image at each scale, no GPU timers):
+
+| Mode | Source | Modelled GPU work | PSNR vs original | MSE |
+| --- | --- | --- | --- | --- |
+| original | 128×128 | 1.0000 | 99.000 dB | 0.000 |
+| BART spatial 0.75 | 96×96 | 0.5625 | 21.960 dB | 414.102 |
+| BART spatial 0.50 | 64×64 | 0.2500 | 22.014 dB | 408.959 |
+| BART spatial 0.35 | 45×45 | 0.1236 | 19.581 dB | 716.042 |
+
+"Modelled GPU work" is `sourcePixels / outputPixels`; it is **not** a GPU timing. PSNR/MSE are real
+measurements of the CPU reference upscaler against the original image. The numbers show the expected
+quality/work trade-off, not a claim of superior visual quality.
+
+Real mesh LOD reduction (uvSphere 64×48, 6144 source triangles, same algorithm the asset database
+uses):
+
+| LOD | Triangles | Ratio | Vertices |
+| --- | --- | --- | --- |
+| 1 | 2970 | 48.3% | 1487 |
+| 2 | 1056 | 17.2% | 530 |
+| 3 | 482 | 7.8% | 243 |
+| 4 | 350 | 5.7% | 177 |
+
+### Automated
+
+- 14 BART-focused tests: tiers, adaptive deadband/cooldown/thermal, toggles/fallbacks, perceptual
+  protection, deterministic upscaler, benchmark separation, role transfer functions, real LOD
+  generation, scaled renderer targets, MSAA+BART coexistence, temporal history, engine JSON.
+- The renderer's 40-event GL call-order test still passes unchanged with BART disabled (default).
+
+### Physical device
+
+- Not run. Required next: Galaxy A17 5G frame-time/thermal captures, BART on/off A/B, memory and
+  bandwidth counters where the platform exposes them, and visual captures for spatial/temporal
+  reconstruction. Results must be recorded here before any quality or performance claim.
+
+## 5. Controls and diagnostics
+
+```cpp
+RenderSettings settings = renderer.settings();
+settings.bartEnabled = true;          // master switch
+settings.bartTargetFrameMs = 16.67f;  // 33.3 for a 30 fps mode
+settings.bartMinScale = 0.5f;
+settings.bartMaxScale = 1.0f;
+renderer.setSettings(settings);
+
+auto& toggles = renderer.bart().toggles();
+toggles.adaptiveResolution = true;
+toggles.perceptualDetail = true;
+toggles.spatialReconstruction = true;
+toggles.temporalReconstruction = false;  // experimental
+toggles.assetEnhancement = true;
+toggles.hardwareOptimization = true;
+toggles.aiReconstruction = false;        // no model/runtime ships
+
+engine.setThermalProvider(&platformThermal);  // optional
+engine.setGpuFrameTime(gpuMs);                // optional measured GPU time
+```
+
+`stats["bart"]` reports enablement, tier, render scale, scene/output extents, backend, reason,
+perceptual reductions, adaptations, thermal throttles, GPU/present timings and sRGB/linear/mipmap
+texture counts.
+
+## 6. P1.9 subphase record (dependency order)
+
+1. **Research/feasibility** — RHI surface, frame target/resolve flow and asset roles inspected;
+   conventional fallbacks selected.
+2. **Architecture/interfaces** — `bart.hpp` toggles, controller, backend resolver, telemetry.
+3. **Hardware detection/profiles** — capability-derived tiers + engine hardware profile.
+4. **Adaptive rendering** — frame-time/thermal controller and scaled HDR targets.
+5. **Perceptual detail** — real LOD generation/caching, selection/importance protection, shadow
+   culling.
+6. **Reconstruction/upscaling** — spatial GPU path + CPU reference; experimental temporal path;
+   optional local-AI gate with honest fallback.
+7. **Asset enhancement** — role-aware sRGB/linear uploads, mipmaps, real counters.
+8. **Renderer integration** — graph pass, MSAA resolve before reconstruction, native post.
+9. **Automated tests** — 188 host cases; MSAA tests included in the same milestone evidence.
+10. **Benchmarks** — deterministic original-vs-BART quality and modelled work, real mesh LOD
+    reductions; physical-device benchmark procedure defined above.
+
+## 7. Relationship to older P1.9 MSAA/sRGB packet
+
+The earlier P1.9 "MSAA + sRGB-correct pipeline" packet was folded into this milestone rather than
+lost:
+
+- RHI multisample framebuffers and `resolveFramebuffer` (colour linear, depth nearest in separate
+  blits), GL + null implementations, capability clamp, renderer MSAA companion target and resolve
+  before post, sRGB EOTF⁻¹ output.
+- Regression tests: null resolve, GL multisample renderbuffers/resolve, renderer MSAA fallback,
+  capability clamp, MSAA+BART together.
+- sRGB texture correctness was completed as part of BART asset enhancement, because a "sRGB-correct
+  pipeline" cannot upload normal/metallic-roughness data maps as sRGB colour textures.
+
+See `docs/M3_MASTER_CHECKLIST.md`, `docs/M3_ROADMAP.md` and `docs/agents/backlog.json` for the
+current packet state.
