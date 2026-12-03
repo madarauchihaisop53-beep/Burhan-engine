@@ -1036,3 +1036,47 @@ TEST(renderer_compiles_one_pbr_variant_per_texture_combination) {
     const RenderStats again = fixture.renderer.render(camera, sun, {}, nullptr);
     EXPECT_TRUE(again.shaderVariants == 2);
 }
+
+TEST(renderer_uploads_frame_constants_through_one_uniform_block) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 20.0f, 15.0f);
+    PbrMaterial material;
+    fixture.renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.submit(item);
+    DirectionalLight sun;
+    sun.direction = glm::vec3(-0.3f, -1.0f, -0.2f);
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.drawn == 1);
+    // Camera/sun/ambient/exposure travel as one 112-byte block, not ~28 scalar uploads.
+    EXPECT_TRUE(stats.uniformBlockUploads == 1);
+    // One material block per draw; the 48-byte payload carries colour, emissive and scalars.
+    EXPECT_TRUE(stats.materialBlockUploads == 1);
+    EXPECT_TRUE(stats.objectBlockUploads == 1);
+}
+
+TEST(renderer_pbr_shader_declares_std140_frame_block) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string source;
+    EXPECT_TRUE(fs.readText("pbr.frag", &source));
+    EXPECT_TRUE(source.find("layout(std140) uniform FrameBlock") != std::string::npos);
+    EXPECT_TRUE(source.find("layout(std140) uniform MaterialBlock") != std::string::npos);
+    // Each member is vec4 so the CPU array and std140 layout agree without padding.
+    EXPECT_TRUE(source.find("vec4 uAmbientExposure") != std::string::npos);
+    EXPECT_TRUE(source.find("vec4 uMaterialParams") != std::string::npos);
+    EXPECT_TRUE(source.find("uniform vec3 uCameraPos") == std::string::npos);
+    EXPECT_TRUE(source.find("uniform float uLightIntensity") == std::string::npos);
+    EXPECT_TRUE(source.find("uniform vec3 uBaseColorFactor") == std::string::npos);
+    EXPECT_TRUE(source.find("uniform float uMetallic;") == std::string::npos);
+
+    DiskFileSystem vertexFs(BURHAN_SHADER_DIR);
+    std::string vertexSource;
+    EXPECT_TRUE(vertexFs.readText("pbr.vert", &vertexSource));
+    EXPECT_TRUE(vertexSource.find("layout(std140) uniform ObjectBlock") != std::string::npos);
+    EXPECT_TRUE(vertexSource.find("mat4 uNormalMatrix") != std::string::npos);
+}

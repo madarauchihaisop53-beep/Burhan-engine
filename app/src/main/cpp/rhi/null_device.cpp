@@ -265,6 +265,25 @@ void NullDevice::bindShaderProgram(ShaderHandle handle) {
                                                          : "bindShaderProgram");
 }
 
+bool NullDevice::bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) {
+    const BufferSlot* slot = buffers_.find(buffer.id);
+    if (slot == nullptr || offset + bytes > slot->desc.bytes) {
+        calls_.push_back("bindUniformBuffer rejected");
+        return false;
+    }
+    calls_.push_back("bindUniformBuffer " + std::to_string(binding));
+    return true;
+}
+
+bool NullDevice::bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) {
+    if (shaders_.find(shader.id) == nullptr || blockName == nullptr) {
+        calls_.push_back("bindUniformBlock rejected");
+        return false;
+    }
+    calls_.push_back("bindUniformBlock " + std::string(blockName) + " -> " + std::to_string(binding));
+    return true;
+}
+
 bool NullDevice::setUniform(ShaderHandle handle, const char* name, const UniformValue& value) {
     ShaderSlot* slot = shaders_.find(handle.id);
     if (slot == nullptr || name == nullptr) {

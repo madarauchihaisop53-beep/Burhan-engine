@@ -88,6 +88,12 @@ struct RenderStats {
     int triangles = 0;
     int pointLights = 0;
     int shaderVariants = 0;
+    // Number of per-frame uniform-buffer uploads. One means frame constants are block-backed.
+    int uniformBlockUploads = 0;
+    // Per-material block updates; one per drawn item instead of five uniform calls.
+    int materialBlockUploads = 0;
+    // Per-object block updates: model + normal matrix in one 128-byte block per draw.
+    int objectBlockUploads = 0;
     bool shadowPass = false;
     double cpuMilliseconds = 0.0;
 };
@@ -182,7 +188,7 @@ private:
     void drawGridPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawOverlayPass(const Camera& camera, const glm::mat4& viewProj, RenderStats* stats);
     void drawLineMesh(const GpuMesh& mesh, const glm::mat4& model, const glm::vec4& color);
-    void configureMaterialUniforms(const PbrMaterial& material);
+    void configureMaterialUniforms(const PbrMaterial& material, RenderStats* stats);
     int pbrVariantFor(const PbrMaterial& material) const;
     bool bindPbrVariant(int variant, std::string* error);
 
@@ -202,6 +208,16 @@ private:
     // the same math; variants remove per-material branches from the fragment hot path.
     // pbrShader_ is the default/no-texture variant and the fallback if a variant fails.
     Shader pbrShader_;
+    // Frame constants (camera/sun/ambient) in one std140 block, updated once per frame.
+    rhi::BufferHandle frameUniforms_{};
+    rhi::BufferHandle materialUniforms_{};
+    rhi::BufferHandle objectUniforms_{};
+    static constexpr uint32_t kFrameBinding = 0;
+    static constexpr uint32_t kMaterialBinding = 1;
+    static constexpr uint32_t kObjectBinding = 2;
+    static constexpr size_t kFrameBytes = 7 * 4 * sizeof(float);
+    static constexpr size_t kMaterialBytes = 3 * 4 * sizeof(float);
+    static constexpr size_t kObjectBytes = 2 * 16 * sizeof(float);
     static constexpr int kPbrVariantCount = 16;
     Shader pbrVariants_[kPbrVariantCount];
     std::string pbrFragmentSource_;

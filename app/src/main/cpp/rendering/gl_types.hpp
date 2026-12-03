@@ -145,6 +145,9 @@ constexpr Enum kVersion = 0x1F02;
 constexpr Enum kUnpackAlignment = 0x0CF5;
 constexpr Enum kMaxTextureSize = 0x0D33;
 constexpr Enum kMaxTextureImageUnits = 0x8872;
+constexpr Enum kUniformBuffer = 0x8A11;
+constexpr Enum kUniformBlockBinding = 0x8A36;
+constexpr Enum kInvalidIndex = 0xFFFFFFFFu;
 constexpr Enum kNoError = 0;
 
 }  // namespace gl
@@ -251,6 +254,8 @@ BURHAN_GL_CHECK(kVersion, GL_VERSION);
 BURHAN_GL_CHECK(kUnpackAlignment, GL_UNPACK_ALIGNMENT);
 BURHAN_GL_CHECK(kMaxTextureSize, GL_MAX_TEXTURE_SIZE);
 BURHAN_GL_CHECK(kMaxTextureImageUnits, GL_MAX_TEXTURE_IMAGE_UNITS);
+BURHAN_GL_CHECK(kUniformBuffer, GL_UNIFORM_BUFFER);
+BURHAN_GL_CHECK(kUniformBlockBinding, GL_UNIFORM_BLOCK_BINDING);
 BURHAN_GL_CHECK(kNoError, GL_NO_ERROR);
 
 #undef BURHAN_GL_CHECK

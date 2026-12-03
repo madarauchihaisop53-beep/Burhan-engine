@@ -27,13 +27,23 @@ in vec3 vTangent;
 
 out vec4 fragColor;
 
-uniform vec3 uCameraPos;
-uniform vec3 uCameraForward;
-uniform vec3 uBaseColorFactor;
-uniform float uMetallic;
-uniform float uRoughness;
-uniform vec3 uEmissiveFactor;
-uniform float uOpacity;
+// Frame constants in one std140 block: 7 vec4 = 112 bytes, one update per frame instead of
+// ~28 individual uploads. vec4 packing keeps the CPU and GPU layouts identical.
+layout(std140) uniform FrameBlock {
+    vec4 uCameraPos;        // xyz
+    vec4 uCameraForward;    // xyz
+    vec4 uLightDir;         // xyz
+    vec4 uLightColor;       // rgb = colour, a = intensity
+    vec4 uSkyColor;         // rgb
+    vec4 uGroundColor;      // rgb
+    vec4 uAmbientExposure;  // x = ambient, y = exposure, z = hdr flag
+};
+// Per-material constants. One 48-byte block per draw replaces five scalar/vector uploads.
+layout(std140) uniform MaterialBlock {
+    vec4 uBaseColorFactor;   // rgb
+    vec4 uEmissiveFactor;    // rgb
+    vec4 uMaterialParams;    // x = metallic, y = roughness, z = opacity
+};
 
 uniform sampler2D uBaseColorTex;
 uniform sampler2D uNormalTex;
@@ -43,15 +53,6 @@ uniform int uHasBaseColorTex;
 uniform int uHasNormalTex;
 uniform int uHasMetalRoughTex;
 uniform int uHasEmissiveTex;
-
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
-uniform float uLightIntensity;
-uniform vec3 uSkyColor;
-uniform vec3 uGroundColor;
-uniform float uAmbientIntensity;
-uniform float uExposure;
-uniform int uHdr;  // 1 = write linear HDR (post resolves); 0 = legacy LDR encode here
 
 uniform sampler2DShadow uShadowTex;
 uniform sampler2DShadow uShadowTexFar;
@@ -160,17 +161,19 @@ vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float metallic, f
 }
 
 void main() {
-    vec3 albedo = uBaseColorFactor;
+    vec3 albedo = uBaseColorFactor.rgb;
 #if HAS_BASE_COLOR_TEX
     albedo *= texture(uBaseColorTex, vUv).rgb;
 #endif
 
-    float metallic = uMetallic;
-    float roughness = uRoughness;
+    float metallic = clamp(uMaterialParams.x, 0.0, 1.0);
+    float roughness = clamp(uMaterialParams.y, 0.04, 1.0);
 #if HAS_METAL_ROUGH_TEX
     vec4 mr = texture(uMetalRoughTex, vUv);
     roughness *= mr.g;
     metallic *= mr.b;
+    roughness = clamp(roughness, 0.04, 1.0);
+    metallic = clamp(metallic, 0.0, 1.0);
 #endif
     roughness = clamp(roughness, 0.045, 1.0);
     metallic = clamp(metallic, 0.0, 1.0);
@@ -183,15 +186,15 @@ void main() {
         n = normalize(mat3(t, b, n) * tangentNormal);
 #endif
 
-    vec3 v = normalize(uCameraPos - vWorldPos);
-    float viewDepth = dot(vWorldPos - uCameraPos, uCameraForward);
+    vec3 v = normalize(uCameraPos.xyz - vWorldPos);
+    float viewDepth = dot(vWorldPos - uCameraPos.xyz, uCameraForward.xyz);
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 outgoing = vec3(0.0);
 
     // Directional light
-    vec3 l = normalize(-uLightDir);
+    vec3 l = normalize(-uLightDir.xyz);
     float visibility = shadowVisibility(n, l, viewDepth);
-    outgoing += shade(n, v, l, uLightColor * uLightIntensity * visibility, albedo, metallic, roughness, f0);
+    outgoing += shade(n, v, l, uLightColor.rgb * uLightColor.a * visibility, albedo, metallic, roughness, f0);
 
     // Point lights
     for (int i = 0; i < 8; ++i) {
@@ -220,23 +223,23 @@ void main() {
 
     // Hemispherical ambient approximation of image based lighting: diffuse from the surface
     // facing the sky, specular from the split-sum approximation above.
-    vec3 envRadiance = mix(uGroundColor, uSkyColor, 0.5 + 0.5 * n.y) * uAmbientIntensity;
+    vec3 envRadiance = mix(uGroundColor.rgb, uSkyColor.rgb, 0.5 + 0.5 * n.y) * uAmbientExposure.x;
     float nDotV = max(dot(n, v), 0.0);
     vec2 envBrdf = envBRDFApprox(roughness, nDotV);
     vec3 ambientDiffuse = envRadiance * albedo * (1.0 - metallic);
     vec3 ambientSpecular = envRadiance * (f0 * envBrdf.x + envBrdf.y);
     vec3 ambient = ambientDiffuse + ambientSpecular;
-    vec3 emissive = uEmissiveFactor;
+    vec3 emissive = uEmissiveFactor.rgb;
 #if HAS_EMISSIVE_TEX
     emissive *= texture(uEmissiveTex, vUv).rgb;
 #endif
 
     vec3 color = ambient + outgoing + emissive;
-    if (uHdr == 0) {
-        color *= uExposure;
+    if (uAmbientExposure.z < 0.5) {
+        color *= uAmbientExposure.y;
         color = acesFilm(color);
         color = pow(color, vec3(1.0 / 2.2));
     }
     // HDR: linear output; post owns exposure, tone map and the display encode.
-    fragColor = vec4(color, uOpacity);
+    fragColor = vec4(color, uMaterialParams.z);
 }

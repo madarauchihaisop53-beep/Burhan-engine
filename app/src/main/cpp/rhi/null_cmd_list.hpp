@@ -31,6 +31,7 @@ public:
         int frontFaces = 0;
         int scissorStates = 0;
         int vertexArrayBinds = 0;
+        int uniformBufferBinds = 0;
         std::uint32_t lastClearFlags = 0;
         BlendFactor lastBlendSrc = BlendFactor::SrcAlpha;
         BlendFactor lastBlendDst = BlendFactor::OneMinusSrcAlpha;
@@ -122,6 +123,10 @@ public:
     void bindVertexArray(VertexArrayHandle) override {
         ++stats_.vertexArrayBinds;
         events_.push_back("bindVertexArray");
+    }
+    void bindUniformBuffer(uint32_t binding, BufferHandle, size_t, size_t) override {
+        ++stats_.uniformBufferBinds;
+        events_.push_back("bindUniformBuffer:" + std::to_string(binding));
     }
     void endPass() override {
         ++stats_.endPasses;

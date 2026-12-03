@@ -58,6 +58,8 @@ public:
     virtual void setScissor(bool enabled) = 0;
     // A null handle unbinds the current vertex array (the backend's default input state).
     virtual void bindVertexArray(VertexArrayHandle vertexArray) = 0;
+    // Binds a uniform buffer range to a block binding point for subsequent draws.
+    virtual void bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) = 0;
 
     // Restores the state the following pass assumes: polygon offset off, back-face culling, depth
     // writes on. A pass that leaves state behind is the classic source of "the sky is inside out"

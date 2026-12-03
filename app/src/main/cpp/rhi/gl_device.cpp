@@ -603,6 +603,40 @@ void GlDevice::bindShaderProgram(ShaderHandle handle) {
     gl_->UseProgram(slot == nullptr ? 0 : slot->glHandle);
 }
 
+bool GlDevice::bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) {
+    if (!initialized_ || gl_->BindBufferBase == nullptr || gl_->BindBufferRange == nullptr) {
+        return false;
+    }
+    BufferSlot* slot = buffers_.find(buffer.id);
+    if (slot == nullptr || offset + bytes > slot->desc.bytes) {
+        return false;
+    }
+    if (offset == 0 && bytes == slot->desc.bytes) {
+        gl_->BindBufferBase(gl::kUniformBuffer, binding, slot->glHandle);
+    } else {
+        gl_->BindBufferRange(gl::kUniformBuffer, binding, slot->glHandle,
+                             static_cast<intptr_t>(offset), static_cast<gl::Uintptr>(bytes));
+    }
+    return true;
+}
+
+bool GlDevice::bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) {
+    if (!initialized_ || gl_->GetUniformBlockIndex == nullptr || gl_->UniformBlockBinding == nullptr ||
+        blockName == nullptr) {
+        return false;
+    }
+    ShaderSlot* slot = shaders_.find(shader.id);
+    if (slot == nullptr) {
+        return false;
+    }
+    const gl::Uint index = gl_->GetUniformBlockIndex(slot->glHandle, blockName);
+    if (index == gl::kInvalidIndex) {
+        return false;
+    }
+    gl_->UniformBlockBinding(slot->glHandle, index, binding);
+    return true;
+}
+
 bool GlDevice::setUniform(ShaderHandle handle, const char* name, const UniformValue& value) {
     ShaderSlot* slot = shaders_.find(handle.id);
     if (slot == nullptr || name == nullptr) {

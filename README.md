@@ -4,7 +4,7 @@ An AI-native, Android-first 3D game engine. It is a real native Android applicat
 editor shell, C++ engine core, OpenGL ES 3.0 renderer, and an AI agent that changes the scene
 through the engine's own documented tools — never through screenshots or mocked UI.
 
-> **Status: M3 in progress.** The native engine builds and passes **164 host tests** (clean under
+> **Status: M3 in progress.** The native engine builds and passes **168 host tests** (clean under
 > TSan and ASan/UBSan); the latest APK is built by CI and published on the releases page. The M3
 > runtime foundation has landed — see [`docs/M3_PROGRESS.md`](docs/M3_PROGRESS.md). This sandbox
 > still has no JDK/Android SDK/NDK, so the APK evidence comes from CI, not from here:
@@ -30,7 +30,7 @@ app/src/main/cpp/            native engine (CMake, also builds on the host)
   scene/ assets/             entities, undo, serializer, glTF, asset database
   physics/ scripting/ ai/    solver, Lua runtime, tool registry & built-in tools
   runtime/ editor_bridge/    engine orchestration, JSON command surface, JNI
-  tests/                     164 host test cases + recording GL mock
+  tests/                     168 host test cases + recording GL mock
 app/src/main/java/...        Kotlin editor (Compose UI, GL surface, AI agent, Keystore)
 app/src/main/assets/shaders  GLSL ES 3.0 shaders (validated with glslang)
 docs/                        architecture, roadmap, status, command protocol

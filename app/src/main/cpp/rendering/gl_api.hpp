@@ -73,6 +73,10 @@ namespace burhan {
     X(Uniform4fv)                  \
     X(UniformMatrix3fv)            \
     X(UniformMatrix4fv)            \
+    X(GetUniformBlockIndex)        \
+    X(UniformBlockBinding)         \
+    X(BindBufferBase)              \
+    X(BindBufferRange)             \
     X(GenTextures)                 \
     X(BindTexture)                 \
     X(DeleteTextures)              \
@@ -157,6 +161,11 @@ struct GlApi {
     void (*Uniform4fv)(gl::Int, gl::Sizei, const gl::Float*) = nullptr;
     void (*UniformMatrix3fv)(gl::Int, gl::Sizei, gl::Boolean, const gl::Float*) = nullptr;
     void (*UniformMatrix4fv)(gl::Int, gl::Sizei, gl::Boolean, const gl::Float*) = nullptr;
+    // Uniform buffer objects (P1.8): one block bind replaces a run of per-uniform uploads.
+    gl::Uint (*GetUniformBlockIndex)(gl::Uint, const gl::Char*) = nullptr;
+    void (*UniformBlockBinding)(gl::Uint, gl::Uint, gl::Uint) = nullptr;
+    void (*BindBufferBase)(gl::Enum, gl::Uint, gl::Uint) = nullptr;
+    void (*BindBufferRange)(gl::Enum, gl::Uint, gl::Uint, intptr_t, gl::Uintptr) = nullptr;
 
     // textures
     void (*GenTextures)(gl::Sizei, gl::Uint*) = nullptr;

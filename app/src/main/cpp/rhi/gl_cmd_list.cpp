@@ -123,6 +123,13 @@ void GlCmdList::drawIndexed(VertexArrayHandle vertexArray, int indexCount, bool 
                      gl::kUnsignedInt, nullptr);
 }
 
+void GlCmdList::bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) {
+    if (device_ == nullptr) {
+        return;
+    }
+    device_->bindUniformBuffer(binding, buffer, offset, bytes);
+}
+
 void GlCmdList::setClearColor(float red, float green, float blue, float alpha) {
     gl_.ClearColor(red, green, blue, alpha);
 }

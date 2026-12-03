@@ -251,6 +251,13 @@ public:
     virtual void bindPipeline(PipelineHandle handle) = 0;
 
     // Command lists are created by the device because they need its resource names.
+    // Binds a byte range of a uniform buffer to a block binding point. Returns false when the
+    // backend cannot do it (missing GL entry points, stale buffer), never crashes.
+    virtual bool bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) = 0;
+    // Binds a named uniform block in a shader to a binding point. Returns false if the block is
+    // absent (the driver may have optimised it away).
+    virtual bool bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) = 0;
+
     virtual std::unique_ptr<class CmdList> createCmdList() = 0;
 
     virtual DeviceStats stats() const = 0;

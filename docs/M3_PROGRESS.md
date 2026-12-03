@@ -405,3 +405,24 @@ isolation gate green.
 Evidence: TSan/ASan (see integration log). No device test.
 
 P1.6 evidence, for reference: 163/163 host; TSan/ASan (see integration log). No device test.
+
+## P1.8 uniform blocks
+
+`FrameBlock` (camera position/forward, sun direction/colour/intensity, sky/ground/ambient/exposure)
+is 112 bytes and uploaded once per frame. `MaterialBlock` (base colour, emissive, metallic,
+roughness, opacity) is 48 bytes per draw, and `ObjectBlock` (model plus a padded normal matrix) is
+128 bytes per draw. All three are std140, binding points 0/1/2, and the shader declares them as
+`layout(std140) uniform` blocks so the CPU arrays and the GPU layout cannot drift.
+
+The RHI gained `bindUniformBuffer` and `bindUniformBlock` on both device and command list. The GL
+backend maps them to `glBindBufferBase`/`glBindBufferRange`/`glGetUniformBlockIndex`/
+`glUniformBlockBinding`; the null backend validates buffer ranges and reports the block bindings.
+`Renderer` creates the three buffers at init, binds block indices once per program (including lazy
+PBR variants), updates frame state once, and updates material/object blocks per draw.
+
+Stats: `uniformBlockUploads == 1` per frame, `materialBlockUploads` and `objectBlockUploads` count
+per-draw updates. The GL uniform table is still used for everything outside the blocks (shadow
+matrices, light arrays, sampler units), which is intentional: those are the next candidates.
+
+Acceptance: 168 host cases, 0 failures; block tests in `test_rhi.cpp` and `test_renderer.cpp`;
+isolation gate green; TSan/ASan in verification log. No device test.

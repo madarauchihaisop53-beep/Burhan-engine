@@ -776,3 +776,60 @@ TEST(rhi_creates_color_framebuffers_and_rejects_wrong_attachment_types) {
     EXPECT_FALSE(static_cast<bool>(device.createFramebuffer(empty, &error)));
     EXPECT_TRUE(static_cast<bool>(both));
 }
+
+TEST(rhi_null_backend_binds_uniform_buffer_ranges) {
+    rhi::NullDevice device;
+    std::string error;
+    rhi::ShaderProgramDesc shaderDesc;
+    shaderDesc.vertexSource = "void main(){}";
+    shaderDesc.fragmentSource = "void main(){}";
+    const rhi::ShaderHandle shader = device.createShaderProgram(shaderDesc, &error);
+    EXPECT_TRUE(static_cast<bool>(shader));
+
+    rhi::BufferDesc desc;
+    desc.usage = rhi::BufferUsage::Uniform;
+    desc.bytes = 112;
+    desc.dynamic = true;
+    const rhi::BufferHandle buffer = device.createBuffer(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(buffer));
+
+    // Whole-buffer and sub-range bindings are both accepted, and visible in the call log.
+    EXPECT_TRUE(device.bindUniformBuffer(0, buffer, 0, 112));
+    EXPECT_TRUE(device.bindUniformBuffer(0, buffer, 16, 64));
+    EXPECT_TRUE(device.bindUniformBlock(shader, "FrameBlock", 0));
+    bool foundWhole = false;
+    bool foundBlock = false;
+    for (const auto& call : device.calls()) {
+        foundWhole = foundWhole || call.find("bindUniformBuffer 0") != std::string::npos;
+        foundBlock = foundBlock || call.find("FrameBlock") != std::string::npos;
+    }
+    EXPECT_TRUE(foundWhole);
+    EXPECT_TRUE(foundBlock);
+
+    // Out-of-range or stale handles are rejected, not clamped.
+    EXPECT_FALSE(device.bindUniformBuffer(0, buffer, 64, 64));
+    EXPECT_FALSE(device.bindUniformBuffer(0, rhi::BufferHandle{}, 0, 16));
+    EXPECT_FALSE(device.bindUniformBlock(rhi::ShaderHandle{}, "FrameBlock", 0));
+}
+
+TEST(rhi_uniform_buffer_binding_maps_to_gl_entry_points) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+
+    rhi::BufferDesc desc;
+    desc.usage = rhi::BufferUsage::Uniform;
+    desc.bytes = 112;
+    desc.dynamic = true;
+    const rhi::BufferHandle buffer = device.createBuffer(desc, &error);
+    EXPECT_TRUE(static_cast<bool>(buffer));
+    EXPECT_TRUE(device.bindUniformBuffer(3, buffer, 0, 112));
+    EXPECT_TRUE(burhan_test::MockGl::instance().bufferBaseBindings == 1);
+    EXPECT_TRUE(device.bindUniformBuffer(3, buffer, 16, 32));
+    EXPECT_TRUE(burhan_test::MockGl::instance().bufferBaseBindings == 2);
+
+    const bool block = device.bindUniformBlock(rhi::ShaderHandle{}, "FrameBlock", 0);
+    EXPECT_FALSE(block);  // no such shader
+}

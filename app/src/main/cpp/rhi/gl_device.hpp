@@ -48,6 +48,8 @@ public:
     bool destroyShaderProgram(ShaderHandle handle) override;
     void bindShaderProgram(ShaderHandle handle) override;
     bool setUniform(ShaderHandle handle, const char* name, const UniformValue& value) override;
+    bool bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) override;
+    bool bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) override;
 
     PipelineHandle createPipeline(const PipelineDesc& desc, std::string* error) override;
     bool destroyPipeline(PipelineHandle handle) override;

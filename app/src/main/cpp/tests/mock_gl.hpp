@@ -44,6 +44,8 @@ struct MockGl {
     int lastTexImageInternalFormat = 0;
     int texParameteriCalls = 0;
     int textureDeletions = 0;
+    int uniformBlockBindings = 0;
+    int bufferBaseBindings = 0;
     int blendFuncCalls = 0;
     int lastBlendSrc = 0;
     int lastBlendDst = 0;
@@ -203,6 +205,12 @@ inline void GenTextures(int count, uint32_t* ids) {
         ++m().textureCreations;
     }
 }
+inline burhan::gl::Uint GetUniformBlockIndex(uint32_t, const char*) { return 0; }
+inline void UniformBlockBinding(uint32_t, uint32_t, uint32_t) { ++m().uniformBlockBindings; }
+inline void BindBufferBase(burhan::gl::Enum, uint32_t, uint32_t) { ++m().bufferBaseBindings; }
+inline void BindBufferRange(burhan::gl::Enum, uint32_t, uint32_t, intptr_t, uintptr_t) {
+    ++m().bufferBaseBindings;
+}
 inline void BindTexture(burhan::gl::Enum, uint32_t) {}
 inline void DeleteTextures(int, const uint32_t*) {
     m().deleted = true;
@@ -324,6 +332,10 @@ inline void installMockGl(burhan::GlApi* api) {
     api->Uniform4fv = mock::Uniform4fv;
     api->UniformMatrix3fv = mock::UniformMatrix3fv;
     api->UniformMatrix4fv = mock::UniformMatrix4fv;
+    api->GetUniformBlockIndex = mock::GetUniformBlockIndex;
+    api->UniformBlockBinding = mock::UniformBlockBinding;
+    api->BindBufferBase = mock::BindBufferBase;
+    api->BindBufferRange = mock::BindBufferRange;
     api->GenTextures = mock::GenTextures;
     api->BindTexture = mock::BindTexture;
     api->DeleteTextures = mock::DeleteTextures;

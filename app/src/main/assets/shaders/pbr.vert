@@ -6,9 +6,14 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 layout(location = 3) in vec3 aTangent;
 
-uniform mat4 uModel;
 uniform mat4 uViewProj;
-uniform mat3 uNormalMatrix;
+
+// Per-object constants: model matrix plus the normal matrix stored in the upper 3x3 of a mat4.
+// std140 pads mat3 to mat4, so the CPU uploads exactly two mat4s per draw.
+layout(std140) uniform ObjectBlock {
+    mat4 uModel;
+    mat4 uNormalMatrix;
+};
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -18,8 +23,8 @@ out vec3 vTangent;
 void main() {
     vec4 worldPos = uModel * vec4(aPosition, 1.0);
     vWorldPos = worldPos.xyz;
-    vNormal = normalize(uNormalMatrix * aNormal);
-    vTangent = normalize(uNormalMatrix * aTangent);
+    vNormal = normalize(mat3(uNormalMatrix) * aNormal);
+    vTangent = normalize(mat3(uNormalMatrix) * aTangent);
     vUv = aUv;
     gl_Position = uViewProj * worldPos;
 }

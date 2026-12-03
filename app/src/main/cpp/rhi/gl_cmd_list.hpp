@@ -34,6 +34,7 @@ public:
     void setFrontFace(FrontFace face) override;
     void setScissor(bool enabled) override;
     void bindVertexArray(VertexArrayHandle vertexArray) override;
+    void bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) override;
     void drawIndexed(VertexArrayHandle vertexArray, int indexCount, bool lines) override;
     void endPass() override;
 

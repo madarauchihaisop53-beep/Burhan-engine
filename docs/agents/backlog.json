@@ -878,6 +878,70 @@
       "notes": "Approved 2026-12-02 under the continuous-execution protocol.",
       "verified_at": "2026-12-02",
       "verification": "Host x86-64 clean rebuild 164/164; TSan/ASan pending final combined run; GL isolation gate green. No device test."
+    },
+    {
+      "id": "p1-uniform-blocks",
+      "area": "rendering",
+      "title": "P1.8: frame, material and object uniform blocks",
+      "objective": "Move camera/sun/ambient, material and per-object constants into std140 UBOs: one frame update, one material block and one object block per draw. Removes the per-draw scalar/vector uniform uploads that dominate submission cost and gives Vulkan a natural descriptor shape. View projection stays per-program per-frame because it only changes with the camera, not per draw.",
+      "status": "done",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/assets/shaders/pbr.frag",
+        "app/src/main/cpp/rendering/gl_api.hpp",
+        "app/src/main/cpp/rendering/gl_types.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/rendering/shader.cpp",
+        "app/src/main/cpp/rendering/shader.hpp",
+        "app/src/main/cpp/rhi/cmd_list.hpp",
+        "app/src/main/cpp/rhi/gl_cmd_list.cpp",
+        "app/src/main/cpp/rhi/gl_cmd_list.hpp",
+        "app/src/main/cpp/rhi/gl_device.cpp",
+        "app/src/main/cpp/rhi/gl_device.hpp",
+        "app/src/main/cpp/rhi/null_cmd_list.hpp",
+        "app/src/main/cpp/rhi/null_device.cpp",
+        "app/src/main/cpp/rhi/null_device.hpp",
+        "app/src/main/cpp/rhi/rhi.hpp",
+        "app/src/main/cpp/tests/mock_gl.hpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "docs/M3_PROGRESS.md",
+        "docs/M3_MASTER_CHECKLIST.md",
+        "app/src/main/assets/shaders/pbr.vert"
+      ],
+      "depends_on": [
+        "p1-shader-variants"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite, clean rebuild",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "frame std140 block",
+          "command": "grep -q 'layout(std140) uniform FrameBlock' app/src/main/assets/shaders/pbr.frag"
+        },
+        {
+          "what": "material std140 block",
+          "command": "grep -q 'layout(std140) uniform MaterialBlock' app/src/main/assets/shaders/pbr.frag"
+        },
+        {
+          "what": "RHI bind entry points",
+          "command": "grep -q 'bindUniformBuffer' app/src/main/cpp/rhi/gl_device.cpp"
+        },
+        {
+          "what": "isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "object std140 block",
+          "command": "grep -q 'layout(std140) uniform ObjectBlock' app/src/main/assets/shaders/pbr.vert"
+        }
+      ],
+      "verified_at": "2026-12-03",
+      "verification": "Host x86-64, clean builds via scripts/build-host-tests.sh. Normal: 168/168, 0 failures. TSan: first run 167/168 with the known pre-existing jobs_parallel_for_beats_serial_on_multiple_cores timing benchmark failing and zero TSan warnings; rerun 168/168, 0 failures, 0 warnings. ASan+UBSan with detect_leaks=1: 168/168, 0 reports. GL isolation gate green. RHI UBO tests plus renderer block-upload tests. No device test."
     }
   ]
 }

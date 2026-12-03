@@ -28,6 +28,8 @@ public:
     rhi::ShaderHandle handle() const { return handle_; }
 
     void bind(rhi::Device& device) const;
+    // Binds a named std140 block in this program to a binding point. False if it is absent.
+    bool bindUniformBlock(rhi::Device& device, const char* blockName, uint32_t binding) const;
 
     void setInt(rhi::Device& device, const char* name, int value) const;
     void setFloat(rhi::Device& device, const char* name, float value) const;

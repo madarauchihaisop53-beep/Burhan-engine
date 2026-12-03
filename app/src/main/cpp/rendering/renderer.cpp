@@ -157,6 +157,44 @@ bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider&
         return false;
     }
 
+    // Frame constants: one std140 block updated once per frame, bound for every PBR variant.
+    rhi::BufferDesc frameDesc;
+    frameDesc.usage = rhi::BufferUsage::Uniform;
+    frameDesc.bytes = kFrameBytes;
+    frameDesc.dynamic = true;
+    frameUniforms_ = device_->createBuffer(frameDesc, error);
+    if (!frameUniforms_) {
+        if (error != nullptr && error->empty()) {
+            *error = "frame uniform buffer";
+        }
+        return false;
+    }
+    rhi::BufferDesc materialDesc;
+    materialDesc.usage = rhi::BufferUsage::Uniform;
+    materialDesc.bytes = kMaterialBytes;
+    materialDesc.dynamic = true;
+    materialUniforms_ = device_->createBuffer(materialDesc, error);
+    if (!materialUniforms_) {
+        if (error != nullptr && error->empty()) {
+            *error = "material uniform buffer";
+        }
+        return false;
+    }
+    rhi::BufferDesc objectDesc;
+    objectDesc.usage = rhi::BufferUsage::Uniform;
+    objectDesc.bytes = kObjectBytes;
+    objectDesc.dynamic = true;
+    objectUniforms_ = device_->createBuffer(objectDesc, error);
+    if (!objectUniforms_) {
+        if (error != nullptr && error->empty()) {
+            *error = "object uniform buffer";
+        }
+        return false;
+    }
+    pbrShader_.bindUniformBlock(*device_, "FrameBlock", kFrameBinding);
+    pbrShader_.bindUniformBlock(*device_, "MaterialBlock", kMaterialBinding);
+    pbrShader_.bindUniformBlock(*device_, "ObjectBlock", kObjectBinding);
+
     // The PBR variant cache recompiles this source with feature macros; keep the unmodified text.
     if (!loadShaderSource(provider, "pbr.frag", &pbrFragmentSource_)) {
         if (error != nullptr) {
@@ -457,6 +495,18 @@ void Renderer::shutdown() {
         return;
     }
     pbrShader_.destroy();
+    if (frameUniforms_) {
+        device_->destroyBuffer(frameUniforms_);
+        frameUniforms_ = {};
+    }
+    if (materialUniforms_) {
+        device_->destroyBuffer(materialUniforms_);
+        materialUniforms_ = {};
+    }
+    if (objectUniforms_) {
+        device_->destroyBuffer(objectUniforms_);
+        objectUniforms_ = {};
+    }
     for (auto& variant : pbrVariants_) {
         variant.destroy();
     }
@@ -535,13 +585,16 @@ bool Renderer::bindPbrVariant(int variant, std::string* error) {
             if (error != nullptr) *error = shaderError;
             return false;
         }
+        pbrVariants_[variant].bindUniformBlock(*device_, "FrameBlock", kFrameBinding);
+        pbrVariants_[variant].bindUniformBlock(*device_, "MaterialBlock", kMaterialBinding);
+        pbrVariants_[variant].bindUniformBlock(*device_, "ObjectBlock", kObjectBinding);
     }
     pbrVariants_[variant].bind(*device_);
     currentPbrVariant_ = variant;
     return true;
 }
 
-void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
+void Renderer::configureMaterialUniforms(const PbrMaterial& material, RenderStats* stats) {
     const GpuTexture* baseColor = textureLookup_ ? textureLookup_(material.baseColorTexture) : nullptr;
     const GpuTexture* normal = textureLookup_ ? textureLookup_(material.normalTexture) : nullptr;
     const GpuTexture* metalRough = textureLookup_ ? textureLookup_(material.metallicRoughnessTexture) : nullptr;
@@ -549,11 +602,16 @@ void Renderer::configureMaterialUniforms(const PbrMaterial& material) {
 
     if (currentPbrVariant_ >= 0) {
         Shader& active = pbrVariants_[currentPbrVariant_];
-        active.setVec3(*device_, "uBaseColorFactor", material.baseColor);
-        active.setFloat(*device_, "uMetallic", material.metallic);
-        active.setFloat(*device_, "uRoughness", material.roughness);
-        active.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
-        active.setFloat(*device_, "uOpacity", material.opacity);
+        const glm::vec3 emissiveColor = material.emissive * material.emissiveStrength;
+        const float materialBlock[12] = {
+            material.baseColor.r, material.baseColor.g, material.baseColor.b, 0.0f,
+            emissiveColor.r, emissiveColor.g, emissiveColor.b, 0.0f,
+            material.metallic, material.roughness, material.opacity, 0.0f,
+        };
+        if (materialUniforms_ && device_->updateBuffer(materialUniforms_, 0, materialBlock,
+                                                       sizeof(materialBlock))) {
+            ++stats->materialBlockUploads;
+        }
         // Variants compile the texture path in; the flags are still set for compatibility with
         // tools that introspect uniforms.
         active.setInt(*device_, "uHasBaseColorTex", baseColor ? 1 : 0);
@@ -794,20 +852,27 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         }
     }
 
-    // Frame state is per program, so a variant switch reapplies it. The base pbrShader_ stays as
-    // the fallback/default program and is not used for draws once variants are compiled.
+    // Frame constants are one std140 block, updated once per frame instead of per program.
+    const glm::vec3 sunDir = glm::length(sun.direction) > 1e-5f ? glm::normalize(sun.direction)
+                                                                : glm::vec3(0.0f, -1.0f, 0.0f);
+    const float frameBlock[28] = {
+        camera.position().x, camera.position().y, camera.position().z, 0.0f,
+        camera.forward().x, camera.forward().y, camera.forward().z, 0.0f,
+        sunDir.x, sunDir.y, sunDir.z, 0.0f,
+        sun.color.r, sun.color.g, sun.color.b, sun.intensity,
+        settings_.skyTop.r, settings_.skyTop.g, settings_.skyTop.b, 0.0f,
+        settings_.groundAlbedo.r, settings_.groundAlbedo.g, settings_.groundAlbedo.b, 0.0f,
+        settings_.ambientIntensity, settings_.exposure, hdrActive() ? 1.0f : 0.0f, 0.0f,
+    };
+    if (frameUniforms_ && device_->updateBuffer(frameUniforms_, 0, frameBlock, sizeof(frameBlock))) {
+        ++stats->uniformBlockUploads;
+    }
+    cmdList_->bindUniformBuffer(kFrameBinding, frameUniforms_, 0, sizeof(frameBlock));
+    cmdList_->bindUniformBuffer(kMaterialBinding, materialUniforms_, 0, kMaterialBytes);
+    cmdList_->bindUniformBuffer(kObjectBinding, objectUniforms_, 0, kObjectBytes);
+
     auto applyFrame = [&](Shader& target) {
         target.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
-        target.setVec3(*device_, "uCameraPos", camera.position());
-        target.setVec3(*device_, "uCameraForward", camera.forward());
-        target.setVec3(*device_, "uLightDir", glm::normalize(sun.direction));
-        target.setVec3(*device_, "uLightColor", sun.color);
-        target.setFloat(*device_, "uLightIntensity", sun.intensity);
-        target.setVec3(*device_, "uSkyColor", settings_.skyTop);
-        target.setVec3(*device_, "uGroundColor", settings_.groundAlbedo);
-        target.setFloat(*device_, "uAmbientIntensity", settings_.ambientIntensity);
-        target.setFloat(*device_, "uExposure", settings_.exposure);
-        target.setInt(*device_, "uHdr", hdrActive() ? 1 : 0);
         target.setMat4(*device_, "uShadowMatrix", lightMatrix);
         target.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
         target.setFloat(*device_, "uShadowTexelSize",
@@ -845,15 +910,28 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         }
         Shader& active = pbrVariants_[currentPbrVariant_];
         applyFrame(active);
-        active.setMat4(*device_, "uModel", item.model);
         const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(item.model)));
-        active.setMat3(*device_, "uNormalMatrix", normalMatrix);
-        active.setVec3(*device_, "uBaseColorFactor", material.baseColor);
-        active.setFloat(*device_, "uMetallic", material.metallic);
-        active.setFloat(*device_, "uRoughness", material.roughness);
-        active.setVec3(*device_, "uEmissiveFactor", material.emissive * material.emissiveStrength);
-        active.setFloat(*device_, "uOpacity", material.opacity);
-        configureMaterialUniforms(material);
+        glm::mat4 normalBlock(1.0f);
+        for (int column = 0; column < 3; ++column) {
+            for (int row = 0; row < 3; ++row) {
+                normalBlock[column][row] = normalMatrix[column][row];
+            }
+        }
+        const float objectBlock[32] = {
+            item.model[0][0], item.model[0][1], item.model[0][2], item.model[0][3],
+            item.model[1][0], item.model[1][1], item.model[1][2], item.model[1][3],
+            item.model[2][0], item.model[2][1], item.model[2][2], item.model[2][3],
+            item.model[3][0], item.model[3][1], item.model[3][2], item.model[3][3],
+            normalBlock[0][0], normalBlock[0][1], normalBlock[0][2], normalBlock[0][3],
+            normalBlock[1][0], normalBlock[1][1], normalBlock[1][2], normalBlock[1][3],
+            normalBlock[2][0], normalBlock[2][1], normalBlock[2][2], normalBlock[2][3],
+            normalBlock[3][0], normalBlock[3][1], normalBlock[3][2], normalBlock[3][3],
+        };
+        if (objectUniforms_ && device_->updateBuffer(objectUniforms_, 0, objectBlock,
+                                                     sizeof(objectBlock))) {
+            ++stats->objectBlockUploads;
+        }
+        configureMaterialUniforms(material, stats);
         item.mesh->draw(*cmdList_);
         ++stats->drawn;
         ++stats->drawCalls;

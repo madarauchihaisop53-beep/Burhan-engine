@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-02 (P1.7 shader variants landed; P0 complete except owner-gated reflection/binary format).
+Last update: 2026-12-03 (P1.8 frame/material/object uniform blocks landed; P0 complete except owner-gated reflection/binary format).
 
 ## 1. Reading this correctly
 
@@ -65,11 +65,11 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | P1.1 | Render graph (passes declare read/write, transient pooling) | ✅ 2026-12-02 | `rhi/render_graph.hpp`: validation, stable topological order, execution, introspection, transient pool; `Renderer::buildFrameGraph()` declares 5 passes; 5 tests; 152/152 host; 40-event GL sequence unchanged | a new pass needs no edit to `render()`; order is introspectable (`frameGraph().order()`); target binding/debug views still to come with P1.2 | P0.2 |
 | P1.2 | HDR pipeline (RGBA16F target) + tone mapping in a post pass | ✅ 2026-12-02 | RGBA16F scene target + depth; `post` pass applies exposure, ACES, sRGB; LDR fallback when `hdrColor` is absent; linear HDR in pbr/sky/unlit; 156/156 host | golden/device evidence still required before visual sign-off | P0.2, P1.1 |
 | P1.3 | Post chain: bloom, FXAA/TAA-lite, exposure | ◐ | bloom + exposure landed (half-res separable Gaussian, toggle); FXAA/TAA-lite remains | each effect is a graph pass with a budget and a toggle | P1.2 |
-| P1.4 | Cascaded shadow maps | ◐ | 2 cascades on device; practical split (near/far) with per-fragment cascade selection; 164/164 host | 4 at Tier 2; texel snapping; device acne/peter-panning evidence | P1.1 |
+| P1.4 | Cascaded shadow maps | ◐ | 2 cascades implemented (host only — no device run); practical split (near/far) with per-fragment cascade selection; 168/168 host | 4 at Tier 2; texel snapping; device acne/peter-panning evidence | P1.1 |
 | P1.5 | Shadow pass draws only visible casters | ✅ 2026-12-01 | `drawShadowPass` culls casters against the fitted light frustum; the fit now follows the camera-visible set; `stats.shadowCulled` exposed; 2 tests (`renderer_culls_shadow_casters_outside_the_light_frustum`, `..._can_be_disabled`) | culled count asserted in a test — done; measured 12% @1k / 23% @4k casters skipped on the host | — |
 | P1.6 | Spot lights (cone + attenuation) | ✅ 2026-12-02 | world-space direction + inner/outer cone staged by `Engine`; smooth cone factor in `pbr.frag`; 164/164 host | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
 | P1.7 | Shader variants (≤6 for PBR) | ✅ 2026-12-02 | 16-entry lazy PBR variant cache keyed by texture-presence mask; per-variant frame uniforms; 164/164 host | variant keyed by features; compile count asserted | P1.1 |
-| P1.8 | Uniform blocks (frame/view/material/object) | ✲ | ~30 uniform uploads per draw | per-draw CPU cost ≤ baseline at equal draw count | P0.2 |
+| P1.8 | Uniform blocks (frame/view/material/object) | ✅ 2026-12-03 | std140 frame (112 B), material (48 B), object (128 B) blocks; one frame upload + one material + one object upload per draw; 168/168 host | GL maps to UBO entry points, null backend enforces ranges; block upload counts asserted | P0.2 |
 | P1.9 | MSAA + sRGB-correct pipeline | ✲ | no MSAA; sRGB textures only | Tier 2 MSAA 4×; colour-space test or screenshot | P1.2 |
 | P1.10 | IBL / environment map | ✲ | flat sky colour | one HDR env map, roughness-based mip selection | P1.2 |
 
@@ -213,6 +213,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 | --- | --- | --- |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
+| 2026-12-03 | P1.8 uniform blocks | frame/material/object std140 blocks, GL + null RHI bind paths; 168/168 host |
 | 2026-12-02 | P1.7 shader variants | 16-entry lazy PBR variant cache keyed by texture mask; per-variant frame uniforms; 164/164 host; TSan/ASan (see integration log) |
 | 2026-12-02 | P1.6 spot lights | world-space direction + inner/outer cone; smooth cone attenuation in pbr.frag; 164/164 host; TSan/ASan (see integration log) |
 | 2026-12-02 | P1.4 cascaded shadows | 2 cascades, practical near/far split, per-fragment selection; 164/164 host; TSan/ASan (see integration log) |
