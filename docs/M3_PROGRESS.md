@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-12-02. P0-a (runtime foundation) and all of P0-b (RHI resources, command lists, resource migration, shader programs/pipelines) plus P0.5/P0.6/P0.7 are landed. P0.3 (reflection) is the next eligible packet.
+Last updated: 2026-12-02. P0-a (runtime foundation) and all of P0-b (RHI resources, command lists, resource migration, shader programs/pipelines) plus P0.5/P0.6/P0.7 are landed, P1.1–P1.9 (HDR, post chain, CSM, variants, uniform blocks, BART) and P1.10 (SSAO, directive numbering) are landed host-verified. P0.3 (reflection) and P0.4 (binary serialization) remain unfinished.
 
 ## 1. What is in the engine now
 
@@ -387,7 +387,7 @@ Acceptance: 163 host cases, 0 failures; `pbr_shader_applies_a_spot_cone` and
 `renderer_stages_spot_direction_and_cone`; isolation gate green.
 Evidence: TSan/ASan (see integration log). No device test.
 
-P1.4 evidence, for reference: 161/161 host; TSan 161/161; ASan+UBSan+LSan 161/161. No device test.
+P1.4 evidence, for reference: 161/161 host at landing; 193/193 after the 2026-12-03 increment (see §4p). No device test.
 
 ## 4o. P1.7 — PBR shader variants (landed 2026-12-02)
 `pbr.frag` now uses `HAS_BASE_COLOR_TEX`, `HAS_NORMAL_TEX`, `HAS_METAL_ROUGH_TEX` and
@@ -426,3 +426,76 @@ matrices, light arrays, sampler units), which is intentional: those are the next
 
 Acceptance: 168 host cases, 0 failures; block tests in `test_rhi.cpp` and `test_renderer.cpp`;
 isolation gate green; TSan/ASan in verification log. No device test.
+
+## 4p. P1.4 — four cascades and texel snapping (landed 2026-12-03)
+`kMaxShadowCascades` is now 4. `RenderSettings::shadowCascades` (default 2) still requests 1–4; the
+capability tier clamps the request to the device sampler budget (material samplers 0–3 are fixed;
+units 4–7 are the shadow cascades) and records the clamp in `CapabilityClamp`
+(`shadowCascadesFrom`/`shadowCascadesTo`). Six texture units clamp a 4-cascade request to 2
+cascades (and the point-light budget to 0); sixteen units keep 4 cascades and 8 point lights. The
+active shadow samplers are also deducted from the point-light budget, so a 4-cascade request can
+never silently over-subscribe a small device.
+
+Split scheme: two cascades keep the original practical split
+(`near + range * shadowCascadeSplit`, the 2026-12-02 image is unchanged). Three and four cascades
+blend 75% logarithmic (`nearZ * (farZ / nearZ)^p`) with 25% uniform (`nearZ + range * p`) at each
+slice boundary — logarithmic keeps resolution near the camera where contact detail lives, the
+uniform term protects the far slices. `shadowCascadeSplit` is retained only for the 2-cascade path.
+
+`ShadowMap::lightMatrix` gained an optional `snapResolution`: the light-view translation is
+snapped to whole shadow-map texels before the matrix is returned, so the projected texel grid no
+longer drifts sub-texel as the camera translates (classic shadow crawl). The renderer requests
+snapping at `settings_.shadowMapSize`; `snapResolution = 0` keeps the unsnapped path. This snaps
+the view translation only — a slice sphere that grows continuously still rescales the grid, so the
+increment reduces translation-induced sub-texel drift; it does not re-quantise the projection scale.
+No device shimmer was measured.
+
+The opaque pass binds cascades on sampler units 4–7 (`uShadowTex` … `uShadowTex3`), uploads
+`uShadowCascadeCount`, `uShadowSplit`/`uShadowSplit1`/`uShadowSplit2`, the four light matrices
+(dummy-filled from cascade 0 when a cascade is absent) and reports `stats.shadowCascades`
+(0 when shadows are off). `pbr.frag` picks the cascade per fragment from view depth against the
+three split uniforms; single-cascade devices clamp to cascade 0 cleanly.
+
+Acceptance: 193 host cases, 0 failures (was 190); new tests cover the capability clamp (6 units →
+2 cascades / 0 point lights; 16 units → 4 cascades / 8 point lights), the four-cascade render path,
+and light-matrix texel-snap stability (x/y/w rows stable under camera translation; snapped vs
+unsnapped projections differ for an off-center box). GL isolation gate green. No device test;
+anocost/peter-panning still unverified. Sanitizer runs: see the verification log and integration
+log.
+
+## 4q. P1.10 — screen-space ambient occlusion (landed 2026-12-02)
+
+A real SSAO subsystem, not a placeholder: a depth-only prepass re-submits the visible/LOD-filtered
+opaque set into a depth-only framebuffer over the scene depth texture (no colour attachment exists,
+so no colour can be written); `ssao.frag` reconstructs view-space positions from the resolved depth
+(`uInvProjection`), derives view-space normals from screen-space derivatives, and evaluates a
+cosine-weighted hemisphere kernel (deterministic, fixed-seed, z ≥ 0, progressive spacing) with one
+hashed in-plane rotation per AO texel and a range-weighted depth compare; the AO field is rendered
+at half scene resolution (`Rgba16f`, `Rgba8Unorm` fallback) and bilaterally upsampled to full scene
+resolution by `ssao_blur.frag` (5×5 Gaussian × view-space depth weight). `pbr.frag` multiplies the
+filtered AO into the ambient term only (diffuse + specular IBL approximation) on sampler unit 8;
+direct sun, point lights and emissive are never occluded.
+
+Scalable by construction: `ssaoQuality` 0 = auto (resolved at draw time from the sampler budget —
+9–11 units → Low, 12–15 → Medium, 16+ → High; unreported units → High), 1 = Low (8 taps), 2 = Medium
+(16), 3 = High (32). Quality is a draw-time uniform; changing it never rebuilds targets or programs.
+BART's adaptive core can reduce SSAO by exactly one tier under pressure (thermal Critical or scale
+< 0.65, `reducedSsao`), never below Low, never above the request; `stats.ssaoReducedByBart` reports
+when it engaged. Capability gate: no depth textures or ≤ 8 sampler units ⇒ SSAO disabled with a tier
+note and the AO unit deducted from the point-light budget; no HDR target ⇒ passes absent from the
+graph and the frame renders exactly as before P1.10.
+
+Acceptance: 205 host cases, 0 failures (was 193; +4 renderer-integration incl. toggle/order/quality
+fallback tests, +8 SSAO unit cases); TSan 205/205; ASan+UBSan 205/205; GL isolation gate green; the
+stable GL call sequence is deliberately extended with the three AO passes and restored to the
+pre-P1.10 order when SSAO is disabled (test-asserted); frame graph introspection is test-asserted at
+10 passes (SSAO on) and 7 (off); kernel table determinism, hemispheric distribution, progressive
+spacing and quadrant coverage are test-asserted; shaders are packaged in the APK (16 files incl.
+`ssao.frag`, `ssao_blur.frag`).
+
+Honesty box: no GPU cost measured, no device run, no visual sign-off. The pass list (one depth-only
+geometry re-submit, one half-res full-screen pass of 8/16/32 taps, one full-res 5×5 blur) is the
+cost model, not a measurement. A17 device checklist lives in [SSAO.md](SSAO.md) §7. The directive's
+P1.10 is SSAO; the roadmap's own P1.10 (IBL) remains ✲ unstarted, and the checklist's P3.1 moves to
+◐ (implementation + tier toggle done; measured cost pending device runs). MSAA+SSAO double geometry
+submission and derivative-normal faceting are documented in [SSAO.md](SSAO.md) §6.

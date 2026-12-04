@@ -139,6 +139,9 @@ struct QualityDecision {
     bool temporalHistoryValid = false;
     bool reducedShadows = false;
     bool reducedPost = false;
+    // Under severe pressure BART lowers SSAO quality by one tier instead of dropping it outright:
+    // contact occlusion degrades gracefully rather than vanishing.
+    bool reducedSsao = false;
     const char* reason = "steady";
 };
 
@@ -291,6 +294,15 @@ std::vector<uint8_t> makeReferenceImage(int width, int height);
 std::vector<uint8_t> upscaleSpatial(const uint8_t* source, int sourceWidth, int sourceHeight,
                                     int channels, int destinationWidth, int destinationHeight,
                                     float sharpness);
+
+// Linear-HDR CPU reference of bart_spatial.frag (P2-BART-2.4). RGB float input and output, row-major.
+// It follows the shader step for step: bilinear fetches with clamp-to-edge, Catmull-Rom taps at
+// texel centres, the cross-neighbourhood clamp, the luma-preserving sharpen that samples the source
+// at output-texel offsets, and a non-negative floor. There is NO upper clamp, so values above 1.0
+// survive. Returns an empty vector for invalid arguments.
+std::vector<float> upscaleSpatialLinear(const float* source, int sourceWidth, int sourceHeight,
+                                        int destinationWidth, int destinationHeight,
+                                        float sharpness);
 
 // ---------------------------------------------------------------------------------------------
 // Benchmark harness

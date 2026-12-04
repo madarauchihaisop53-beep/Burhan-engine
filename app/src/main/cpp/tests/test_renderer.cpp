@@ -8,6 +8,9 @@
 #include "rendering/procedural.hpp"
 #include "rendering/capability_tier.hpp"
 #include "rendering/renderer.hpp"
+#include <cstdio>
+#include <cstdlib>
+
 #include "test_framework.hpp"
 
 using namespace burhan;
@@ -44,10 +47,10 @@ TEST(renderer_initializes_all_programs_and_builtin_meshes) {
     RendererFixture fixture;
     EXPECT_TRUE(fixture.ready);
     EXPECT_TRUE(fixture.error.empty());
-    // Nine shader programs, each built from a vertex + fragment stage (BART spatial + temporal,
-    // plus the FXAA post-chain program).
-    EXPECT_EQ(18, burhan_test::MockGl::instance().shaderCompiles);
-    EXPECT_EQ(9, burhan_test::MockGl::instance().programLinks);
+    // Eleven shader programs, each built from a vertex + fragment stage (BART spatial + temporal,
+    // plus the FXAA post-chain program, plus the two SSAO programs (P1.10)).
+    EXPECT_EQ(22, burhan_test::MockGl::instance().shaderCompiles);
+    EXPECT_EQ(11, burhan_test::MockGl::instance().programLinks);
     // Built-in meshes are real geometry, not placeholders: the cylinder is its own
     // mesh and must differ from the sphere it used to fall back to.
     EXPECT_TRUE(fixture.renderer.cylinderMesh().valid());
@@ -447,8 +450,9 @@ TEST(renderer_declares_its_frame_as_a_render_graph) {
     HeadlessRendererFixture fixture;
     EXPECT_TRUE(fixture.ready);
     // The frame is a graph, not a hard-coded sequence; pass count and order are introspectable.
-    EXPECT_EQ(static_cast<size_t>(7), fixture.renderer.frameGraph().passCount());
-    const std::vector<std::string> expected = {"sky", "shadow.directional", "opaque", "grid",
+    EXPECT_EQ(static_cast<size_t>(10), fixture.renderer.frameGraph().passCount());
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "ssao.prepass",
+                                               "ssao", "ssao.blur", "opaque", "grid",
                                                "overlay", "bloom", "post"};
     EXPECT_TRUE(fixture.renderer.frameGraph().order() == expected);
 }
@@ -635,6 +639,9 @@ TEST(renderer_gl_call_sequence_is_stable) {
     }
     renderer.render(camera, sun, {}, nullptr);
 
+    // Baseline captured from the pre-migration implementation (2026-12-01). Deliberate changes:
+    // P1.10 adds the SSAO depth prepass (depth-only, visible geometry) plus the AO generate and
+    // bilateral blur passes ahead of opaque; the opaque pass then samples the AO texture.
     const std::vector<std::string> expected = {
         "disable:3089",
         "clear:16640",
@@ -672,6 +679,29 @@ TEST(renderer_gl_call_sequence_is_stable) {
         "draw-triangles",
         "disable:32823",
         "cull:1029",
+        // P1.10 SSAO depth prepass: depth-only framebuffer over the scene depth texture.
+        "clear:256",
+        "enable:2929",
+        "depthfunc:515",
+        "depthmask:1",
+        "enable:2884",
+        "cull:1029",
+        "disable:3042",
+        "draw-triangles",
+        "draw-triangles",
+        "draw-triangles",
+        // P1.10 SSAO: hemisphere AO generation from scene depth (half resolution).
+        "disable:2929",
+        "depthmask:0",
+        "disable:2884",
+        "disable:3042",
+        "draw-triangles",
+        // P1.10 SSAO: depth-aware bilateral upsample to full scene resolution.
+        "disable:2929",
+        "depthmask:0",
+        "disable:2884",
+        "disable:3042",
+        "draw-triangles",
         "enable:2929",
         "depthfunc:515",
         "depthmask:1",
@@ -690,12 +720,11 @@ TEST(renderer_gl_call_sequence_is_stable) {
         "draw-lines",
         "draw-lines",
         "disable:3042",
-        // P1.2 post pass: resolve the HDR scene to the window.
+        // P1.3 bloom: extract + two separable blur passes.
         "disable:2929",
         "depthmask:0",
         "disable:2884",
         "disable:3042",
-        // P1.3 bloom: extract + two separable blur passes.
         "draw-triangles",
         "draw-triangles",
         "draw-triangles",
@@ -776,18 +805,112 @@ TEST(capability_tier_leaves_a_capable_device_untouched) {
 TEST(capability_tier_clamps_point_lights_to_the_sampler_budget) {
     RenderSettings settings;
     settings.maxPointLights = 8;
+    settings.shadowCascades = 2;
     std::string notes;
-    // Six texture units minus the four material samplers leaves room for two lights.
+    // Six texture units minus four material samplers minus two shadow cascades leaves no light.
     const CapabilityClamp clamp = applyCapabilityTier(tierCaps(2048, 6, true), &settings, &notes);
-    EXPECT_TRUE(settings.maxPointLights == 2);
-    EXPECT_TRUE(clamp.pointLightsFrom == 8 && clamp.pointLightsTo == 2);
-    EXPECT_TRUE(clamp.describe().find("point lights 8 -> 2") != std::string::npos);
-    // The material samplers are never sacrificed to make room for lights.
+    EXPECT_TRUE(settings.maxPointLights == 0);
+    EXPECT_TRUE(clamp.pointLightsFrom == 8 && clamp.pointLightsTo == 0);
+    EXPECT_TRUE(clamp.describe().find("point lights 8 -> 0") != std::string::npos);
+    // A device with room for lights gets them, and the material samplers are never sacrificed.
+    RenderSettings roomy;
+    roomy.maxPointLights = 8;
+    roomy.shadowCascades = 1;
+    notes.clear();
+    applyCapabilityTier(tierCaps(2048, 16, true), &roomy, &notes);
+    EXPECT_TRUE(roomy.maxPointLights == 8);
     RenderSettings starved;
     starved.maxPointLights = 8;
     notes.clear();
     applyCapabilityTier(tierCaps(2048, 3, true), &starved, &notes);
     EXPECT_TRUE(starved.maxPointLights == 0);
+}
+
+TEST(capability_tier_clamps_shadow_cascades_to_sampler_budget) {
+    RenderSettings settings;
+    settings.shadowCascades = 4;
+    std::string notes;
+    // 4 material samplers + 4 cascades needs 8 units; 6 units can only carry 2 cascades.
+    const CapabilityClamp clamp = applyCapabilityTier(tierCaps(2048, 6, true), &settings, &notes);
+    EXPECT_TRUE(settings.shadowCascades == 2);
+    EXPECT_TRUE(clamp.shadowCascadesFrom == 4 && clamp.shadowCascadesTo == 2);
+    EXPECT_TRUE(clamp.any());
+    EXPECT_TRUE(notes.find("shadow cascades 4 -> 2") != std::string::npos);
+
+    RenderSettings capable;
+    capable.shadowCascades = 4;
+    notes.clear();
+    const CapabilityClamp none = applyCapabilityTier(tierCaps(2048, 16, true), &capable, &notes);
+    EXPECT_TRUE(capable.shadowCascades == 4);
+    EXPECT_TRUE(none.shadowCascadesFrom == 0);
+}
+
+TEST(renderer_supports_four_shadow_cascades_with_stable_splits) {
+    rhi::NullDevice device;
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    RenderSettings settings;
+    settings.shadowCascades = 4;
+    renderer.setSettings(settings);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setPerspective(60.0f, 0.1f, 200.0f);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &renderer.cubeMesh();
+    item.material = &material;
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.shadowPass);
+    EXPECT_TRUE(stats.shadowCascades == 4);
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    // One depth clear per cascade plus one for the SSAO prepass depth target.
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 5);
+    EXPECT_TRUE(countEvents(commands->events(), "draw-triangles:") >= 4);
+    renderer.shutdown();
+}
+
+TEST(shadow_light_matrix_texel_snap_is_stable) {
+    AABB box;
+    box.min = glm::vec3(-5.0f);
+    box.max = glm::vec3(5.0f);
+    box.valid = true;
+    const glm::vec3 lightDir = glm::normalize(glm::vec3(-0.4f, -0.8f, -0.3f));
+    const glm::mat4 a = ShadowMap::lightMatrix(box, lightDir, 1024);
+    // A sub-texel camera shift must leave the shadow sampling grid identical in x/y. Light-space
+    // depth (row 2, including the w translation) legitimately changes as the box moves.
+    AABB shifted = box;
+    shifted.min += glm::vec3(0.0001f);
+    shifted.max += glm::vec3(0.0001f);
+    const glm::mat4 b = ShadowMap::lightMatrix(shifted, lightDir, 1024);
+    bool gridStable = true;
+    for (int c = 0; c < 4; ++c) {
+        for (int r : {0, 1, 3}) {
+            if (std::abs(a[c][r] - b[c][r]) > 1e-7f) gridStable = false;
+        }
+    }
+    EXPECT_TRUE(gridStable);
+    // Unsnapped keeps the old behavior. An off-center box produces a different light-space origin,
+    // so the snapped projection must differ from the free one.
+    AABB offCenter;
+    offCenter.min = glm::vec3(-5.0f, -5.0f, -5.0f);
+    offCenter.max = glm::vec3(5.0f, 10.0f, 5.0f);
+    offCenter.valid = true;
+    const glm::mat4 snappedOff = ShadowMap::lightMatrix(offCenter, lightDir, 1024);
+    const glm::mat4 unsnappedOff = ShadowMap::lightMatrix(offCenter, lightDir, 0);
+    bool anyDifference = false;
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            if (std::abs(snappedOff[c][r] - unsnappedOff[c][r]) > 1e-7f) anyDifference = true;
+        }
+    }
+    EXPECT_TRUE(anyDifference);
 }
 
 TEST(renderer_hdr_target_uses_rgba16f_and_post_resolves_it) {
@@ -931,10 +1054,10 @@ TEST(renderer_renders_two_shadow_cascades) {
     DirectionalLight sun;
     const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
     EXPECT_TRUE(stats.shadowPass);
-    // Two shadow passes: both cascades clear depth and draw the caster.
+    // Two shadow passes: both cascades clear depth and draw the caster, plus the SSAO prepass.
     auto* commands = dynamic_cast<rhi::NullCmdList*>(fixture.renderer.commandList());
     EXPECT_TRUE(commands != nullptr);
-    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 2);
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 3);
     EXPECT_TRUE(countEvents(commands->events(), "draw-triangles:") >= 2);
 }
 
@@ -961,7 +1084,8 @@ TEST(renderer_cascades_can_be_limited_to_one) {
     EXPECT_TRUE(stats.shadowPass);
     auto* commands = dynamic_cast<rhi::NullCmdList*>(renderer.commandList());
     EXPECT_TRUE(commands != nullptr);
-    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 1);
+    // One cascade depth clear plus the SSAO prepass depth clear.
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 2);
     renderer.shutdown();
 }
 
@@ -970,7 +1094,12 @@ TEST(pbr_shader_selects_near_or_far_cascade) {
     std::string source;
     EXPECT_TRUE(fs.readText("pbr.frag", &source));
     EXPECT_TRUE(source.find("uShadowTexFar") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowTex2") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowTex3") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowCascadeCount") != std::string::npos);
     EXPECT_TRUE(source.find("uShadowSplit") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowSplit1") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowSplit2") != std::string::npos);
     EXPECT_TRUE(source.find("viewDepth < uShadowSplit") != std::string::npos);
 }
 
@@ -1358,7 +1487,8 @@ TEST(renderer_fxaa_can_be_toggled_as_post_chain_pass) {
     settings.fxaaEnabled = true;
     fixture.renderer.setSettings(settings);
     EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("fxaa"));
-    const std::vector<std::string> expected = {"sky", "shadow.directional", "opaque", "grid",
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "ssao.prepass",
+                                               "ssao", "ssao.blur", "opaque", "grid",
                                                "overlay", "bloom", "post", "fxaa"};
     EXPECT_TRUE(fixture.renderer.frameGraph().order() == expected);
     fixture.renderer.beginFrame();
@@ -1376,4 +1506,138 @@ TEST(renderer_fxaa_can_be_toggled_as_post_chain_pass) {
     fixture.renderer.submit(item);
     stats = fixture.renderer.render(camera, sun, {}, nullptr);
     EXPECT_TRUE(!stats.fxaaApplied);
+}
+
+namespace {
+// Thermal stand-in for BART's pressure reduction. Critical alone forces `reducedSsao`, which the
+// renderer applies as a one-tier reduction of the SSAO quality resolved for this frame.
+class CriticalThermal : public bart::ThermalProvider {
+public:
+    bart::ThermalState thermalState() const override { return bart::ThermalState::Critical; }
+};
+}  // namespace
+
+TEST(renderer_ssao_runs_by_default_and_reports_quality) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    // P1.10: SSAO is a real, default-on rendering effect in the HDR pipeline.
+    EXPECT_TRUE(fixture.renderer.settings().ssaoEnabled);
+    EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("ssao.prepass"));
+    EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("ssao"));
+    EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("ssao.blur"));
+    const std::vector<std::string> expected = {"sky", "shadow.directional", "ssao.prepass",
+                                               "ssao", "ssao.blur", "opaque", "grid",
+                                               "overlay", "bloom", "post"};
+    EXPECT_TRUE(fixture.renderer.frameGraph().order() == expected);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.ssaoApplied);
+    // NullDevice reports 16 texture units and depth textures: auto resolves to High.
+    EXPECT_TRUE(stats.ssaoQualityRequested == 0);
+    EXPECT_TRUE(stats.ssaoQuality == 3);
+    EXPECT_TRUE(!stats.ssaoReducedByBart);
+}
+
+TEST(renderer_ssao_can_be_toggled_and_fully_unwinds) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+
+    // Disabling removes the prepass and both AO passes from the graph, and the frame renders
+    // without them exactly as before P1.10.
+    RenderSettings settings = fixture.renderer.settings();
+    settings.ssaoEnabled = false;
+    fixture.renderer.setSettings(settings);
+    EXPECT_TRUE(!fixture.renderer.frameGraph().hasPass("ssao.prepass"));
+    EXPECT_TRUE(!fixture.renderer.frameGraph().hasPass("ssao"));
+    EXPECT_TRUE(!fixture.renderer.frameGraph().hasPass("ssao.blur"));
+    const std::vector<std::string> baseline = {"sky", "shadow.directional", "opaque", "grid",
+                                               "overlay", "bloom", "post"};
+    EXPECT_TRUE(fixture.renderer.frameGraph().order() == baseline);
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(!stats.ssaoApplied);
+    EXPECT_TRUE(stats.ssaoQuality == 0);
+
+    // Toggling back on restores the passes and the AO work.
+    settings.ssaoEnabled = true;
+    fixture.renderer.setSettings(settings);
+    EXPECT_TRUE(fixture.renderer.frameGraph().hasPass("ssao"));
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.ssaoApplied);
+}
+
+TEST(renderer_ssao_explicit_quality_is_honoured_and_reduces_under_bart_pressure) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    CriticalThermal thermal;
+    fixture.renderer.bart().setThermalProvider(&thermal);
+    RenderSettings settings = fixture.renderer.settings();
+    settings.bartEnabled = true;
+    settings.ssaoQuality = 3;  // explicit High: capability auto must not override it
+    fixture.renderer.setSettings(settings);
+
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.ssaoApplied);
+    // Critical thermal forces BART to reduce SSAO by exactly one tier: High -> Medium.
+    EXPECT_TRUE(stats.ssaoQuality == 2);
+    EXPECT_TRUE(stats.ssaoReducedByBart);
+    EXPECT_TRUE(stats.ssaoQualityRequested == 3);
+    fixture.renderer.bart().setThermalProvider(nullptr);
+}
+
+TEST(renderer_ssao_disabled_falls_back_cleanly_without_depth_textures) {
+    // A device with no depth textures must not be asked for SSAO work either.
+    rhi::Capabilities caps = rhi::NullDevice::defaultCapabilities();
+    caps.depthTextures = false;
+    rhi::NullDevice device(caps);
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    EXPECT_TRUE(!renderer.settings().ssaoEnabled);
+    EXPECT_TRUE(!renderer.frameGraph().hasPass("ssao"));
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setOrbit(glm::vec3(0.0f), 5.0f, 10.0f, 10.0f);
+    PbrMaterial material;
+    DrawItem item;
+    item.mesh = &renderer.planeMesh();
+    item.material = &material;
+    renderer.beginFrame();
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(!stats.ssaoApplied);
+    renderer.shutdown();
 }

@@ -49,5 +49,7 @@ Most useful entry points by task: rendering and lighting → `forge-basic-lighti
 python3 scripts/verify-skills.py            # Agent Skills integrity
 ```
 
-The APK is produced by GitHub Actions (`.github/workflows/android-build.yml`) and published to
-the rolling `debug-latest` release; see `docs/STATUS.md` for what is and is not verified.
+The APK is produced by GitHub Actions (`.github/workflows/android-build.yml`) and published as
+per-commit `debug-<short-sha>` prereleases, a rolling `debug-pr-<n>-latest` tag per pull request,
+and a rolling per-branch tag (`debug-latest` on `main`); see `docs/CI.md` and `docs/STATUS.md`
+for what is and is not verified.

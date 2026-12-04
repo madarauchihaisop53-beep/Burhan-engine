@@ -13,7 +13,7 @@ this environment (see §5)._
 | Fact | Value |
 | --- | --- |
 | APK | `app/build/outputs/apk/debug/app-debug.apk` |
-| Download | <https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk> |
+| Download | <https://github.com/madarauchihaisop53-beep/Burhan-engine/releases> — immutable per-commit `debug-<short-sha>` builds plus rolling `debug-latest` (main), `debug-<branch>-latest` and `debug-pr-<n>-latest` tags. (The size/SHA-256 below describe the historical build from run 46267990927, not whatever `debug-latest` currently carries.) |
 | Size | 13,296,806 bytes (12.7 MB) |
 | SHA-256 | `5b2a3704190f1a1f8a2212e47df468116900f33d9c24eb805cad21825b55aa46` — identical to the digest GitHub stores for the release asset, so the published file *is* the built file |
 | Package | `com.burhan.engine`, versionName `0.1.0`, versionCode `1`, label "BURHAN Engine" |

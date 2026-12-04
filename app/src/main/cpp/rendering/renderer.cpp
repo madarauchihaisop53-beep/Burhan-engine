@@ -55,13 +55,17 @@ void Renderer::setSettings(const RenderSettings& settings) {
                              settings.bartMinScale != settings_.bartMinScale ||
                              settings.bartMaxScale != settings_.bartMaxScale;
     const bool fxaaChanged = settings.fxaaEnabled != settings_.fxaaEnabled;
+    // SSAO changes reserve new passes (and their targets), so it rebuilds like FXAA. Quality tier
+    // changes do not: quality is a draw-time uniform.
+    const bool ssaoChanged = settings.ssaoEnabled != settings_.ssaoEnabled;
     settings_ = settings;
     if (!settings_.bartEnabled) {
         bartDecision_ = {};
         bartBackend_ = bart::ReconstructionBackend::None;
         bartBackendReason_ = "BART disabled";
     }
-    if ((msaaChanged || bartChanged || fxaaChanged) && ready_ && hdrAttempted_ && cmdList_ != nullptr) {
+    if ((msaaChanged || bartChanged || fxaaChanged || ssaoChanged) && ready_ && hdrAttempted_ &&
+        cmdList_ != nullptr) {
         std::string targetError;
         if (!createSceneTargets(&targetError) || !createBloomTargets(&targetError) ||
             !createLdrTarget(&targetError)) {
@@ -153,6 +157,21 @@ bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider&
     if (clamp.any()) {
         BURHAN_INFO(kTag, "capability tier: " << clamp.describe());
     }
+    // SSAO auto-quality follows the sampler budget: 9-11 units -> Low, 12-15 -> Medium,
+    // 16+ (or unreported) -> High. Explicit quality settings bypass this entirely.
+    {
+        const rhi::Capabilities& c = device_->capabilities();
+        const int units = c.maxTextureUnits;
+        if (!c.depthTextures || (units > 0 && units <= kSsaoTextureUnit)) {
+            capabilitySsaoQuality_ = 0;
+        } else if (units <= 0 || units >= 16) {
+            capabilitySsaoQuality_ = ssao::kHigh;
+        } else if (units >= 12) {
+            capabilitySsaoQuality_ = ssao::kMedium;
+        } else {
+            capabilitySsaoQuality_ = ssao::kLow;
+        }
+    }
     shaderProvider_ = provider;
     const rhi::Capabilities& caps = device_->capabilities();
     deviceInfo_.vendor = caps.vendor;
@@ -211,6 +230,15 @@ bool Renderer::initializeDevice(rhi::Device& device, const ShaderSourceProvider&
         BURHAN_WARN(kTag, "FXAA shader unavailable: " << shaderError);
         fxaaShader_.destroy();
         settings_.fxaaEnabled = false;
+    }
+    // SSAO programs are separated like the other post stages: failure disables only AO.
+    if (!buildShader(ssaoShader_, "post.vert", "ssao.frag", &shaderError)) {
+        BURHAN_WARN(kTag, "SSAO shader unavailable, AO disabled: " << shaderError);
+        ssaoShader_.destroy();
+    }
+    if (!buildShader(ssaoBlurShader_, "post.vert", "ssao_blur.frag", &shaderError)) {
+        BURHAN_WARN(kTag, "SSAO blur shader unavailable, AO disabled: " << shaderError);
+        ssaoBlurShader_.destroy();
     }
 
     // Frame constants: one std140 block updated once per frame, bound for every PBR variant.
@@ -396,6 +424,15 @@ bool Renderer::createSceneTargets(std::string* error) {
     sceneHeight_ = sceneHeight;
     bartOutputWidth_ = viewportWidth_;
     bartOutputHeight_ = viewportHeight_;
+    // SSAO targets follow the scene target size (half resolution for the raw AO field). Failure is
+    // not fatal: the scene renders without AO and the renderer says so once.
+    {
+        std::string ssaoError;
+        if (!createSsaoTargets(&ssaoError)) {
+            BURHAN_WARN(kTag, "SSAO targets unavailable, AO disabled: " << ssaoError);
+            destroySsaoTargets();
+        }
+    }
     bartReconstructionReady_ = false;
     bartHistoryReady_ = false;
     bartHistoryValid_ = false;
@@ -455,6 +492,7 @@ void Renderer::resolveSceneTarget(RenderStats* stats) {
 }
 
 void Renderer::destroySceneTargets() {
+    destroySsaoTargets();
     if (device_ == nullptr) {
         sceneColor_ = {};
         sceneDepth_ = {};
@@ -493,6 +531,116 @@ void Renderer::destroySceneTargets() {
     bloomWidth_ = 0;
     bloomHeight_ = 0;
     destroyLdrTarget();
+}
+
+bool Renderer::createSsaoTargets(std::string* error) {
+    destroySsaoTargets();
+    if (!hdrActive() || !settings_.ssaoEnabled) {
+        return true;  // AO stays inert; not an error.
+    }
+    const int aoWidth = std::max(1, sceneWidth_ / 2);
+    const int aoHeight = std::max(1, sceneHeight_ / 2);
+    // Prefer Rgba16f; when the device makes float colour targets but this particular allocation
+    // fails (or float targets are absent), Rgba8Unorm still holds a usable AO scalar.
+    const rhi::Format attempts[2] = {rhi::Format::Rgba16f, rhi::Format::Rgba8Unorm};
+    std::string lastError;
+    for (const rhi::Format format : attempts) {
+        rhi::TextureDesc rawDesc;
+        rawDesc.extent = rhi::Extent{aoWidth, aoHeight};
+        rawDesc.format = format;
+        rawDesc.renderTarget = true;
+        rawDesc.linear = true;
+        ssaoRaw_ = device_->createTexture(rawDesc, &lastError);
+        if (!ssaoRaw_) {
+            continue;
+        }
+        rhi::FramebufferDesc rawFb;
+        rawFb.color = ssaoRaw_;
+        rawFb.extent = rawDesc.extent;
+        ssaoRawFramebuffer_ = device_->createFramebuffer(rawFb, &lastError);
+        if (!ssaoRawFramebuffer_) {
+            continue;
+        }
+        rhi::TextureDesc filteredDesc;
+        filteredDesc.extent = rhi::Extent{sceneWidth_, sceneHeight_};
+        filteredDesc.format = format;
+        filteredDesc.renderTarget = true;
+        filteredDesc.linear = true;
+        ssaoFiltered_ = device_->createTexture(filteredDesc, &lastError);
+        if (!ssaoFiltered_) {
+            continue;
+        }
+        rhi::FramebufferDesc filteredFb;
+        filteredFb.color = ssaoFiltered_;
+        filteredFb.extent = filteredDesc.extent;
+        ssaoFilteredFramebuffer_ = device_->createFramebuffer(filteredFb, &lastError);
+        if (!ssaoFilteredFramebuffer_) {
+            continue;
+        }
+        // Depth-only framebuffer for the prepass; shares the scene depth texture.
+        rhi::FramebufferDesc depthOnly;
+        depthOnly.depth = sceneDepth_;
+        depthOnly.extent = rhi::Extent{sceneWidth_, sceneHeight_};
+        ssaoDepthFramebuffer_ = device_->createFramebuffer(depthOnly, &lastError);
+        if (!ssaoDepthFramebuffer_) {
+            continue;
+        }
+        ssaoWidth_ = aoWidth;
+        ssaoHeight_ = aoHeight;
+        ssaoTargetReady_ = true;
+        return true;
+    }
+    if (error != nullptr) {
+        *error = lastError.empty() ? "AO targets could not be created" : lastError;
+    }
+    return false;
+}
+
+void Renderer::destroySsaoTargets() {
+    ssaoTargetReady_ = false;
+    if (device_ != nullptr) {
+        if (ssaoDepthFramebuffer_) {
+            device_->destroyFramebuffer(ssaoDepthFramebuffer_);
+        }
+        if (ssaoRawFramebuffer_) {
+            device_->destroyFramebuffer(ssaoRawFramebuffer_);
+        }
+        if (ssaoFilteredFramebuffer_) {
+            device_->destroyFramebuffer(ssaoFilteredFramebuffer_);
+        }
+        if (ssaoRaw_) {
+            device_->destroyTexture(ssaoRaw_);
+        }
+        if (ssaoFiltered_) {
+            device_->destroyTexture(ssaoFiltered_);
+        }
+    }
+    ssaoDepthFramebuffer_ = {};
+    ssaoRawFramebuffer_ = {};
+    ssaoFilteredFramebuffer_ = {};
+    ssaoRaw_ = {};
+    ssaoFiltered_ = {};
+    ssaoWidth_ = 0;
+    ssaoHeight_ = 0;
+}
+
+bool Renderer::ssaoFrameActive() const {
+    // HDR target implies a sampleable depth texture; without one the AO passes have nothing to
+    // reconstruct from and the frame renders exactly as it did before SSAO existed.
+    return settings_.ssaoEnabled && hdrActive() && ssaoTargetReady_ && ssaoShader_.valid() &&
+           ssaoBlurShader_.valid();
+}
+
+int Renderer::frameSsaoBase() const {
+    const int base = settings_.ssaoQuality;
+    if (base < ssao::kLow || base > ssao::kHigh) {
+        return capabilitySsaoQuality_ > 0 ? capabilitySsaoQuality_ : ssao::kMedium;
+    }
+    return base;
+}
+
+int Renderer::resolveSsaoQuality() const {
+    return ssao::resolveQuality(frameSsaoBase(), settings_.bartEnabled && bartDecision_.reducedSsao);
 }
 
 bool Renderer::createBloomTargets(std::string* error) {
@@ -585,11 +733,23 @@ void Renderer::buildFrameGraph() {
     postOutput.name = "post.color";
     postOutput.format = rhi::Format::Rgba8Unorm;
     postOutput.extent = rhi::Extent{viewportWidth_, viewportHeight_};
+    const bool ssao = ssaoFrameActive();
+    rhi::GraphResource ssaoRaw;
+    ssaoRaw.name = "ssao.raw";
+    ssaoRaw.format = rhi::Format::Rgba16f;
+    ssaoRaw.extent = rhi::Extent{std::max(1, ssaoWidth_), std::max(1, ssaoHeight_)};
+    rhi::GraphResource ssaoAo;
+    ssaoAo.name = "ssao.ao";
+    ssaoAo.format = rhi::Format::Rgba16f;
+    ssaoAo.extent = rhi::Extent{std::max(1, viewportWidth_), std::max(1, viewportHeight_)};
     frameGraph_->addResource(color)
         .addResource(depth)
         .addResource(shadow)
         .addResource(bartOutput)
         .addResource(postOutput);
+    if (ssao) {
+        frameGraph_->addResource(ssaoRaw).addResource(ssaoAo);
+    }
 
     // Declaration order is intentional: it is the order the renderer has always used, and the
     // graph's stable topological sort must reproduce it (the 40-event test is the check).
@@ -641,6 +801,30 @@ void Renderer::buildFrameGraph() {
                })
         .write("shadow.depth");
 
+    if (ssao) {
+        // The prepass writes only depth (into a depth-only framebuffer over the scene depth
+        // texture); AO generation and its bilateral upsample follow. PBR consumes the AO texture
+        // later in the opaque pass.
+        frameGraph_->addPass("ssao.prepass", [this](rhi::PassContext&) {
+                       BURHAN_PROFILE("ssao.prepass");
+                       drawSsaoPrepassPass(*frameCamera_);
+                   })
+            .write("scene.depth");
+        frameGraph_->addPass("ssao", [this](rhi::PassContext&) {
+                       BURHAN_PROFILE("ssao");
+                       drawSsaoPass(*frameCamera_);
+                   })
+            .read("scene.depth")
+            .write("ssao.raw");
+        frameGraph_->addPass("ssao.blur", [this](rhi::PassContext&) {
+                       BURHAN_PROFILE("ssao.blur");
+                       drawSsaoBlurPass(*frameCamera_);
+                   })
+            .read("ssao.raw")
+            .read("scene.depth")
+            .write("ssao.ao");
+    }
+
     frameGraph_->addPass("opaque", [this](rhi::PassContext&) {
                    BURHAN_PROFILE("opaque");
                    drawOpaquePass(*frameCamera_, *frameSun_, frameLights_, frameLightMatrix_,
@@ -649,6 +833,11 @@ void Renderer::buildFrameGraph() {
         .read("shadow.depth")
         .read("scene.depth")
         .write("scene.color");
+    if (ssao) {
+        // PBR samples the AO texture in the opaque pass; declare the edge so the blur always
+        // lands first. read() attaches to the most recently added pass (opaque).
+        frameGraph_->read("ssao.ao");
+    }
 
     frameGraph_->addPass("grid", [this](rhi::PassContext&) {
                    drawGridPass(*frameCamera_, frameCamera_->viewProjectionMatrix(), frameStats_);
@@ -736,6 +925,8 @@ void Renderer::shutdown() {
     bartSpatialShader_.destroy();
     bartTemporalShader_.destroy();
     fxaaShader_.destroy();
+    ssaoShader_.destroy();
+    ssaoBlurShader_.destroy();
     destroySceneTargets();
     cubeMesh_.destroy();
     sphereMesh_.destroy();
@@ -869,6 +1060,96 @@ void Renderer::drawSkyPass(const Camera& camera) {
     fullscreenMesh_.draw(*cmdList_);
     cmdList_->setDepthWrite(true);
     cmdList_->setDepthTest(true);
+}
+
+void Renderer::drawSsaoPrepassPass(const Camera& camera) {
+    if (!ssaoFrameActive() || !ssaoDepthFramebuffer_) {
+        return;
+    }
+    // Depth-only: no colour attachment exists on this framebuffer, so no colour can be written.
+    // The cull set and the visible list mirror the opaque pass exactly, keeping the depth the AO
+    // generator sees identical to what gets shaded.
+    cmdList_->bindFramebuffer(ssaoDepthFramebuffer_);
+    cmdList_->setViewport(0, 0, sceneWidth_, sceneHeight_);
+    cmdList_->clear(rhi::kClearDepth);
+    cmdList_->setDepthTest(true);
+    cmdList_->setDepthCompare(rhi::CompareOp::Lequal);
+    cmdList_->setDepthWrite(true);
+    cmdList_->setCullEnabled(true);
+    cmdList_->setCullMode(rhi::CullMode::Back);
+    cmdList_->setBlendEnabled(false);
+    shadowShader_.bind(*device_);
+    shadowShader_.setMat4(*device_, "uLightViewProj", camera.viewProjectionMatrix());
+    for (size_t index = 0; index < drawList_.size(); ++index) {
+        const DrawItem& item = drawList_[index];
+        if (index < visibility_.size() && visibility_[index] == 0) {
+            continue;
+        }
+        if (!perceptualFor(index).draw) {
+            continue;
+        }
+        const GpuMesh* mesh = item.mesh;
+        if (lodProvider_ && perceptualFor(index).lod > 0) {
+            if (const GpuMesh* lod = lodProvider_(item, perceptualFor(index).lod)) {
+                mesh = lod;
+            }
+        }
+        shadowShader_.setMat4(*device_, "uModel", item.model);
+        mesh->draw(*cmdList_);
+    }
+}
+
+void Renderer::drawSsaoPass(const Camera& camera) {
+    if (!ssaoFrameActive()) {
+        return;
+    }
+    cmdList_->bindFramebuffer(ssaoRawFramebuffer_);
+    cmdList_->setViewport(0, 0, ssaoWidth_, ssaoHeight_);
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(false);
+    ssaoShader_.bind(*device_);
+    ssaoShader_.setInt(*device_, "uSceneDepth", 0);
+    ssaoShader_.setMat4(*device_, "uInvProjection", glm::inverse(camera.projectionMatrix()));
+    ssaoShader_.setMat4(*device_, "uProjection", camera.projectionMatrix());
+    ssaoShader_.setVec2(*device_, "uResolution",
+                        glm::vec2(static_cast<float>(ssaoWidth_), static_cast<float>(ssaoHeight_)));
+    ssaoShader_.setInt(*device_, "uSampleCount", ssao::samplesForQuality(frameSsaoQuality_));
+    ssaoShader_.setFloat(*device_, "uRadius", std::clamp(settings_.ssaoRadius, 0.05f, 4.0f));
+    ssaoShader_.setFloat(*device_, "uBias", std::clamp(settings_.ssaoBias, 0.0f, 0.25f));
+    ssaoShader_.setFloat(*device_, "uStrength", std::clamp(settings_.ssaoStrength, 0.0f, 1.0f));
+    ssaoShader_.setVec4Array(*device_, "uKernel[0]", ssaoKernel_.samples.data(), ssao::kMaxSamples);
+    cmdList_->bindTexture(0, sceneDepth_);
+    fullscreenMesh_.draw(*cmdList_);
+}
+
+void Renderer::drawSsaoBlurPass(const Camera& camera) {
+    if (!ssaoFrameActive()) {
+        return;
+    }
+    cmdList_->bindFramebuffer(ssaoFilteredFramebuffer_);
+    cmdList_->setViewport(0, 0, sceneWidth_, sceneHeight_);
+    cmdList_->setDepthTest(false);
+    cmdList_->setDepthWrite(false);
+    cmdList_->setCullEnabled(false);
+    cmdList_->setBlendEnabled(false);
+    ssaoBlurShader_.bind(*device_);
+    ssaoBlurShader_.setInt(*device_, "uSource", 0);
+    ssaoBlurShader_.setInt(*device_, "uSceneDepth", 1);
+    ssaoBlurShader_.setMat4(*device_, "uInvProjection", glm::inverse(camera.projectionMatrix()));
+    ssaoBlurShader_.setVec2(*device_, "uTexelSource",
+                            glm::vec2(1.0f / static_cast<float>(std::max(1, ssaoWidth_)),
+                                      1.0f / static_cast<float>(std::max(1, ssaoHeight_))));
+    ssaoBlurShader_.setFloat(*device_, "uDepthSigma",
+                             std::max(0.05f, std::clamp(settings_.ssaoRadius, 0.05f, 4.0f) * 0.5f));
+    cmdList_->bindTexture(0, ssaoRaw_);
+    cmdList_->bindTexture(1, sceneDepth_);
+    fullscreenMesh_.draw(*cmdList_);
+    if (frameStats_ != nullptr) {
+        frameStats_->ssaoApplied = true;
+        frameStats_->ssaoQuality = frameSsaoQuality_;
+    }
 }
 
 void Renderer::drawBloomPass() {
@@ -1082,18 +1363,37 @@ const bart::PerceptualDecision& Renderer::perceptualFor(size_t index) const {
 
 void Renderer::computeShadowCascades(const Camera& camera, const glm::vec3& lightDirection,
                                      const AABB& sceneBounds) {
-    // Practical split: a near slice of the view frustum plus the rest. The near cascade gets the
-    // contact detail; the far cascade covers the horizon.
-    const float nearZ = camera.nearZ();
-    const float farZ = camera.farZ();
-    const float split = nearZ + (farZ - nearZ) * std::clamp(settings_.shadowCascadeSplit, 0.01f, 0.5f);
+    // Practical split scheme (Zhang et al.): blend a logarithmic split (good near the camera) and
+    // a uniform split (good for the horizon). `shadowCascadeSplit` is retained as the near-cascade
+    // control so the original 2-cascade image is preserved: for 2 cascades this produces exactly
+    // the previous linear split.
+    const float nearZ = std::max(0.01f, camera.nearZ());
+    const float farZ = std::max(nearZ + 0.01f, camera.farZ());
+    const float range = farZ - nearZ;
+    const float ratio = farZ / nearZ;
+    const int count = std::clamp(shadowCascadeCount_, 1, kMaxShadowCascades);
     shadowCascadeSplits_[0] = nearZ;
-    shadowCascadeSplits_[1] = shadowCascadeCount_ > 1 ? split : farZ;
-    shadowCascadeSplits_[2] = farZ;
+    shadowCascadeSplits_[count] = farZ;
+    if (count == 1) {
+        shadowCascadeSplits_[1] = farZ;
+    } else if (count == 2) {
+        const float split = nearZ + range * std::clamp(settings_.shadowCascadeSplit, 0.01f, 0.5f);
+        shadowCascadeSplits_[1] = std::clamp(split, nearZ + 0.01f, farZ - 0.01f);
+        shadowCascadeSplits_[2] = farZ;
+    } else {
+        for (int cascade = 1; cascade < count; ++cascade) {
+            const float p = static_cast<float>(cascade) / static_cast<float>(count);
+            const float logSplit = nearZ * std::pow(ratio, p);
+            const float uniformSplit = nearZ + range * p;
+            // Bias toward the log split: near-camera contact shadows are what users notice.
+            shadowCascadeSplits_[cascade] =
+                std::clamp(0.75f * logSplit + 0.25f * uniformSplit, nearZ + 0.01f, farZ - 0.01f);
+        }
+    }
 
     const glm::vec3 dir = glm::length(lightDirection) > 1e-5f ? glm::normalize(lightDirection)
                                                               : glm::vec3(0.0f, -1.0f, 0.0f);
-    for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+    for (int cascade = 0; cascade < count; ++cascade) {
         // A sphere around the cascade's depth slice is rotation-invariant, so the light box does
         // not swim as the camera turns. It is a little conservative, and it is stable.
         const float sliceNear = shadowCascadeSplits_[cascade];
@@ -1105,11 +1405,12 @@ void Renderer::computeShadowCascades(const Camera& camera, const glm::vec3& ligh
         box.max = center + glm::vec3(radius);
         box.valid = true;
         // The far cascade is the safety net for occluders outside the view slices.
-        if (cascade == shadowCascadeCount_ - 1 && sceneBounds.valid) {
+        if (cascade == count - 1 && sceneBounds.valid) {
             box.grow(sceneBounds.min);
             box.grow(sceneBounds.max);
         }
-        shadowCascadeMatrices_[cascade] = ShadowMap::lightMatrix(box, dir);
+        shadowCascadeMatrices_[cascade] =
+            ShadowMap::lightMatrix(box, dir, settings_.shadowMapSize);
     }
     // Keep the single-matrix API meaningful for tests and debug views.
     frameLightMatrix_ = shadowCascadeMatrices_[0];
@@ -1212,11 +1513,15 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         spotAngles[i] = glm::vec4(-1.0f, -1.0f, 0.0f, 0.0f);
     }
     if (settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid()) {
-        // Shadow samplers live on units 4-5; material samplers use 0-3.
-        cmdList_->bindTexture(4, shadowMap_[0].depth());
-        if (shadowCascadeCount_ > 1) {
-            cmdList_->bindTexture(5, shadowMap_[1].depth());
+        // Shadow samplers live on units 4-7; material samplers use 0-3.
+        for (int cascade = 0; cascade < shadowCascadeCount_ && cascade < kMaxShadowCascades; ++cascade) {
+            cmdList_->bindTexture(4 + cascade, shadowMap_[cascade].depth());
         }
+    }
+    const bool ssaoActive = ssaoFrameActive();
+    if (ssaoActive) {
+        // The filtered AO texture occupies unit 8, above the cascade range.
+        cmdList_->bindTexture(kSsaoTextureUnit, ssaoFiltered_);
     }
 
     // Frame constants are one std140 block, updated once per frame instead of per program.
@@ -1240,12 +1545,20 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
 
     auto applyFrame = [&](Shader& target) {
         target.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
-        target.setMat4(*device_, "uShadowMatrix", lightMatrix);
+        target.setMat4(*device_, "uShadowMatrix", shadowCascadeMatrices_[0]);
         target.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
+        target.setInt(*device_, "uShadowCascadeCount", shadowCascadeCount_);
         target.setFloat(*device_, "uShadowTexelSize",
                         1.0f / static_cast<float>(std::max(1, shadowMap_[0].size())));
         target.setFloat(*device_, "uShadowSplit", shadowCascadeSplits_[1]);
-        target.setMat4(*device_, "uShadowMatrixFar", shadowCascadeMatrices_[1]);
+        target.setFloat(*device_, "uShadowSplit1", shadowCascadeSplits_[2]);
+        target.setFloat(*device_, "uShadowSplit2", shadowCascadeSplits_[3]);
+        target.setMat4(*device_, "uShadowMatrixFar",
+                       shadowCascadeCount_ > 1 ? shadowCascadeMatrices_[1] : shadowCascadeMatrices_[0]);
+        target.setMat4(*device_, "uShadowMatrix2",
+                       shadowCascadeCount_ > 2 ? shadowCascadeMatrices_[2] : shadowCascadeMatrices_[0]);
+        target.setMat4(*device_, "uShadowMatrix3",
+                       shadowCascadeCount_ > 3 ? shadowCascadeMatrices_[3] : shadowCascadeMatrices_[0]);
         target.setInt(*device_, "uPointLightCount", lightCount);
         if (lightCount > 0) {
             target.setVec4Array(*device_, "uPointLightPos[0]", positions, lightCount);
@@ -1259,6 +1572,10 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         target.setInt(*device_, "uEmissiveTex", 3);
         target.setInt(*device_, "uShadowTex", 4);
         target.setInt(*device_, "uShadowTexFar", 5);
+        target.setInt(*device_, "uShadowTex2", 6);
+        target.setInt(*device_, "uShadowTex3", 7);
+        target.setInt(*device_, "uAoEnabled", ssaoActive ? 1 : 0);
+        target.setInt(*device_, "uAoTex", kSsaoTextureUnit);
     };
 
     for (size_t index = 0; index < drawList_.size(); ++index) {
@@ -1457,6 +1774,20 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
         bartBackend_ = bart::ReconstructionBackend::None;
         bartBackendReason_ = "BART disabled";
     }
+    // SSAO quality for this frame: the capability-resolved setting, reduced by one tier under BART
+    // pressure (thermal critical or scale < 0.65). Resolution only; nothing is rebuilt per frame.
+    frameSsaoQuality_ = resolveSsaoQuality();
+    if (settings_.ssaoEnabled && !ssaoFrameActive() && !ssaoWarned_) {
+        ssaoWarned_ = true;
+        BURHAN_WARN(kTag, "SSAO requested but unavailable (needs the HDR target, depth textures "
+                        << "and both AO shaders); rendering without AO");
+    }
+    stats.ssaoQualityRequested = settings_.ssaoEnabled ? settings_.ssaoQuality : 0;
+    stats.ssaoQuality = ssaoFrameActive() ? frameSsaoQuality_ : 0;
+    stats.ssaoReducedByBart =
+        stats.ssaoQuality > 0 &&
+        ssao::resolveQuality(frameSsaoBase(), false) > frameSsaoQuality_;
+    stats.ssaoApplied = false;  // set by the blur pass once the AO work has actually run
     stats.bartRenderScale = settings_.bartEnabled ? activeBartScale_ : 1.0f;
     stats.bartSceneWidth = sceneWidth_;
     stats.bartSceneHeight = sceneHeight_;
@@ -1519,6 +1850,7 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     frameUseShadows_ = settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid();
     frameStats_ = &stats;
     stats.shadowPass = frameUseShadows_;
+    stats.shadowCascades = frameUseShadows_ ? shadowCascadeCount_ : 0;
 
     bartUseHistory_ = bartBackend_ == bart::ReconstructionBackend::Temporal &&
                       bartHistoryReady_ && bartHistoryValid_;

@@ -15,7 +15,7 @@ The Galaxy A17 5G is a compatibility/test target; nothing in BART is capped by i
 | Hardware detection/profiles | `HardwareProfile` built from RHI capabilities, memory budget and CPU count; score-based `CapabilityTier` (`unknown/low/medium/high/ultra`) from measured capabilities, not device names | `rendering/bart.hpp`, `Engine::initializeGraphics()` |
 | Adaptive rendering | Frame-time-filtered controller with deadband, cooldown, asymmetric response, thermal penalties, resolution/shadow/texture/mip/post decisions | `bart::AdaptiveController` |
 | Perceptual detail | Screen-space triangle/pixel tests, distance falloff, selection/importance protection, real LOD selection and shadow-cost decisions | `bart::perceptualDetail`, `Renderer::computePerceptualDecisions()` |
-| Spatial reconstruction | Edge-aware Catmull-Rom upscaler with local-contrast restoration and chroma preservation; GPU shader + deterministic CPU reference | `shaders/bart_spatial.frag`, `bart::upscaleSpatial()` |
+| Spatial reconstruction | Edge-aware Catmull-Rom upscaler with local-contrast restoration and chroma preservation; GPU shader + deterministic CPU reference. HDR-safe: no upper clamp before exposure/ACES (P2-BART-2.4) | `shaders/bart_spatial.frag`, `bart::upscaleSpatial()` (8-bit), `bart::upscaleSpatialLinear()` (linear float HDR) |
 | Temporal reconstruction | **Experimental** depth-reprojected history, 3×3 neighbourhood clamp, disocclusion rejection, explicit history reset | `shaders/bart_temporal.frag` |
 | Local AI | Optional backend contract. No runtime or model ships. Requests resolve to spatial with an explicit reason; AI is never simulated | `bart::resolveBackend()` |
 | Texture/material enhancement | Role-aware sRGB vs linear uploads, mipmaps, separate cache entries per role, real counters; fixes normal/metallic-roughness data corruption | `AssetDatabase::texture(device, id, role)`, `materialTextures()` |
@@ -82,7 +82,8 @@ Renderer: scene (scaled, optional MSAA) ─► resolve ─► bart.reconstruct �
 
 ### Host (this change)
 
-- `./scripts/build-host-tests.sh --run`: **188/188, 0 failures**.
+- `./scripts/build-host-tests.sh --run`: **209/209, 0 failures** after P2-BART-2.4 (205 at the
+  pre-change base `03eca48`, measured on this host with g++ 12.2; the older "188" figure is stale).
 - `python3 scripts/check-gl-isolation.py`: **gl isolation ok**.
 - Sanitizers: see `docs/agents/INTEGRATION_LOG.md` for the exact commands and results.
 - Deterministic CPU benchmark (synthetic 128×128 RGBA, same image at each scale, no GPU timers):
@@ -164,6 +165,31 @@ texture counts.
 9. **Automated tests** — 188 host cases; MSAA tests included in the same milestone evidence.
 10. **Benchmarks** — deterministic original-vs-BART quality and modelled work, real mesh LOD
     reductions; physical-device benchmark procedure defined above.
+
+## 6a. P2-BART-2.4 record: HDR-correct spatial reconstruction
+
+Scope: report defect D2. `bart_spatial.frag` clamped its sharpened output to `[0,1]` before
+`post.frag` applied exposure and ACES, so highlights above 1.0 were lost on BART frames.
+
+Change: the upper clamp became `max(sharpened, vec3(0.0))`. The reconstruction target keeps its
+existing format. The HDR path is `Rgba16f`. When HDR is inactive, the scene target is `Rgba8Unorm`,
+so the clamp had no visible effect there. The fix matters only on HDR-capable devices.
+
+Evidence, by category (no claim beyond these):
+
+| Category | Result |
+| --- | --- |
+| Implemented | Shader clamp replaced; `upscaleSpatialLinear()` float CPU reference added |
+| Compiled | Host build (g++ 12.2, `-Wall -Wextra -Wpedantic`), 209 cases, 0 failures |
+| Host-tested | 4 new tests: highlights above 1.0 survive; overshoot bounded (`4·(1+0.6·sharpness)`); flat-field identity; determinism; invalid-argument rejection; shader contract grep |
+| Shader-validated (proxy) | All 16 shaders pass a glslang SPIR-V compile after mechanical GLSL ES 3.10 adaptation (see P2 implementation record). This is **not** a GLES 3.00 driver compile |
+| CI-tested | Pending the PR's Android APK build and sanitizer jobs |
+| Device-tested | **Not run.** No Galaxy A17 5G capture |
+| Visually validated | **Not run** |
+| Performance-measured | **Not run.** Removing the clamp has no measured GPU cost |
+
+The sharpen term can exceed the brightest source texel by up to `amount · (color − blur)`. This is
+intended and bounded; it is not a clip.
 
 ## 7. Relationship to older P1.9 MSAA/sRGB packet
 

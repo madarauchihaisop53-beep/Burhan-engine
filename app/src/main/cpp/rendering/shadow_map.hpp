@@ -45,7 +45,10 @@ public:
     int size() const { return size_; }
 
     // Orthographic light-space matrix covering `bounds` for the given direction.
-    static glm::mat4 lightMatrix(const AABB& bounds, const glm::vec3& lightDirection);
+    // `snapResolution` > 0 snaps the projection to that shadow-map texel grid, which removes
+    // sub-texel shimmer as the camera moves; 0 keeps the previous unsnapped behavior.
+    static glm::mat4 lightMatrix(const AABB& bounds, const glm::vec3& lightDirection,
+                                 int snapResolution = 0);
 
 private:
     rhi::Device* device_ = nullptr;

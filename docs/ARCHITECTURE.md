@@ -55,8 +55,8 @@ Three small systems under `core/` carry the runtime load, all covered by `tests/
 The engine's own frame arena stages the point-light array every frame; the renderer takes that as a
 `std::span`, so lights no longer cost a heap allocation per frame.
 
-Current zones: `sim`, `collect`, `render` (engine), `cull`, `shadow`, `opaque`, `overlay` (renderer),
-`update`, `command` (editor bridge).
+Current zones: `sim`, `collect`, `render` (engine), `cull`, `shadow`, `ssao.prepass`, `ssao`,
+`ssao.blur`, `opaque`, `overlay` (renderer), `update`, `command` (editor bridge).
 
 ## Rendering
 
@@ -64,11 +64,21 @@ Current zones: `sim`, `collect`, `render` (engine), `cull`, `shadow`, `opaque`, 
 of every entry point. `loadGlApi()` resolves them through EGL on device; tests install a
 recording mock. The renderer is a forward PBR pipeline:
 
-1. shadow pass into a depth map (back-face rendering, polygon offset, honours `castShadow`),
-2. visibility pass (frustum test, on the job pool above 256 draws), opaque pass with PCF shadow
+1. sky gradient (full-screen triangle, depth-off) into the HDR scene target,
+2. shadow pass into a depth map (back-face rendering, polygon offset, honours `castShadow`),
+3. SSAO (P1.10, when enabled and the HDR target exists): a depth-only prepass into a
+   depth-only framebuffer over the scene depth texture, view-space AO generation at half
+   resolution (cosine hemisphere kernel, depth-derived normals, per-texel hash rotation), then a
+   full-resolution bilateral upsample weighted by view-space depth. The opaque pass scales its
+   ambient term (diffuse + specular IBL approximation) by the filtered AO texture on sampler
+   unit 8; direct light and emissive are never occluded. AO is resolved at Low/Medium/High tap
+   counts (8/16/32), reduced by one tier under BART thermal pressure; unavailable on devices
+   without depth textures or nine sampler units,
+4. visibility pass (frustum test, on the job pool above 256 draws), opaque pass with PCF shadow
    sampling, up to 8 point lights,
-3. sky gradient + grid/axes + gizmo overlay,
-4. post pass (tone mapping/exposure) rendered to a full-screen quad.
+5. grid/axes + gizmo overlay,
+6. bloom (half-res bright pass + separable Gaussian), BART reconstruction when enabled, then the
+   post pass (exposure, ACES, sRGB) rendered to a full-screen quad.
 
 Every draw is submitted through `Renderer::submit`; statistics (`drawCalls`, `triangles`,
 `culled`) drive both the editor HUD and the tests.
