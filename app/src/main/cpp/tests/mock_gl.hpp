@@ -57,6 +57,22 @@ struct MockGl {
     int bufferDeletions = 0;
     size_t lastBufferDataBytes = 0;
     int finishCalls = 0;
+    // GL_EXT_disjoint_timer_query model (P2-BART-2.1). Defaults describe a device that does not
+    // advertise the extension; a test opts in by setting `extensions` and installing the table.
+    std::string extensions = "OpenGL ES 3.0 Mock";
+    int timerCounterBits = 36;
+    bool timerCreateFails = false;
+    bool timerResultReady = true;
+    uint64_t timerNanoseconds = 1500000;
+    int timerDisjointPending = 0;   // set by a test; GetIntegerv(GPU_DISJOINT) reads and clears it
+    int timerQueriesCreated = 0;
+    int timerQueriesDeleted = 0;
+    int timerBegins = 0;
+    int timerEnds = 0;
+    int timerResultReads = 0;
+    int timerAvailabilityPolls = 0;
+    int timerDisjointReads = 0;
+    uint32_t nextTimerQuery = 1000;
 };
 
 namespace mock {
@@ -108,6 +124,9 @@ inline const burhan::gl::Ubyte* GetString(burhan::gl::Enum name) {
     if (name == burhan::gl::kRenderer) {
         return reinterpret_cast<const burhan::gl::Ubyte*>("MockRenderer");
     }
+    if (name == burhan::gl::kExtensions) {
+        return reinterpret_cast<const burhan::gl::Ubyte*>(m().extensions.c_str());
+    }
     return reinterpret_cast<const burhan::gl::Ubyte*>("OpenGL ES 3.0 Mock");
 }
 inline void GetIntegerv(burhan::gl::Enum name, int* value) {
@@ -118,9 +137,60 @@ inline void GetIntegerv(burhan::gl::Enum name, int* value) {
             *value = 16;
         } else if (name == burhan::gl::kMaxSamples) {
             *value = 4;
+        } else if (name == burhan::gl::kGpuDisjointExt) {
+            *value = m().timerDisjointPending;
+            m().timerDisjointPending = 0;
+            ++m().timerDisjointReads;
         } else {
             *value = 0;
         }
+    }
+}
+// GL_EXT_disjoint_timer_query entry points. Each records what the driver was asked to do.
+inline void GenQueriesEXT(int count, uint32_t* ids) {
+    for (int i = 0; i < count; ++i) {
+        ids[i] = m().timerCreateFails ? 0 : m().nextTimerQuery++;
+        if (ids[i] != 0) {
+            ++m().timerQueriesCreated;
+        }
+    }
+}
+inline void DeleteQueriesEXT(int count, const uint32_t* ids) {
+    for (int i = 0; i < count; ++i) {
+        if (ids[i] != 0) {
+            ++m().timerQueriesDeleted;
+        }
+    }
+}
+inline void BeginQueryEXT(burhan::gl::Enum target, uint32_t) {
+    if (target == burhan::gl::kTimeElapsedExt) {
+        ++m().timerBegins;
+        m().events.push_back("timer-begin");
+    }
+}
+inline void EndQueryEXT(burhan::gl::Enum target) {
+    if (target == burhan::gl::kTimeElapsedExt) {
+        ++m().timerEnds;
+        m().events.push_back("timer-end");
+    }
+}
+inline void GetQueryivEXT(burhan::gl::Enum target, burhan::gl::Enum pname, int* value) {
+    if (value != nullptr) {
+        *value = (target == burhan::gl::kTimeElapsedExt && pname == burhan::gl::kQueryCounterBitsExt)
+                     ? m().timerCounterBits
+                     : 0;
+    }
+}
+inline void GetQueryObjectivEXT(uint32_t, burhan::gl::Enum pname, int* value) {
+    if (value != nullptr) {
+        ++m().timerAvailabilityPolls;
+        *value = (pname == burhan::gl::kQueryResultAvailableExt && m().timerResultReady) ? 1 : 0;
+    }
+}
+inline void GetQueryObjectui64vEXT(uint32_t, burhan::gl::Enum pname, uint64_t* value) {
+    if (value != nullptr) {
+        ++m().timerResultReads;
+        *value = pname == burhan::gl::kQueryResultExt ? m().timerNanoseconds : 0;
     }
 }
 inline void GenVertexArrays(int count, uint32_t* ids) {
@@ -281,6 +351,45 @@ inline void* mockGlProcLoader(const char* name) {
         return nullptr;
     }
     for (const Entry& entry : table) {
+        if (std::strcmp(entry.name, name) == 0) {
+            return entry.pointer;
+        }
+    }
+    return nullptr;
+}
+
+// Installs the optional timer-query table into `api`. Call after installMockGl, which resets state.
+inline void installMockTimerQuery(burhan::GlApi* api) {
+    api->timerQuery.GenQueries = mock::GenQueriesEXT;
+    api->timerQuery.DeleteQueries = mock::DeleteQueriesEXT;
+    api->timerQuery.BeginQuery = mock::BeginQueryEXT;
+    api->timerQuery.EndQuery = mock::EndQueryEXT;
+    api->timerQuery.GetQueryiv = mock::GetQueryivEXT;
+    api->timerQuery.GetQueryObjectiv = mock::GetQueryObjectivEXT;
+    api->timerQuery.GetQueryObjectui64v = mock::GetQueryObjectui64vEXT;
+}
+
+// Loader for the optional table only, resolving the EXT-suffixed names.
+inline void* mockTimerProcLoader(const char* name) {
+    if (name == nullptr) {
+        return nullptr;
+    }
+    burhan::GlApi api{};
+    installMockTimerQuery(&api);
+    struct Entry {
+        const char* name;
+        void* pointer;
+    };
+    const Entry entries[] = {
+        {"glGenQueriesEXT", reinterpret_cast<void*>(api.timerQuery.GenQueries)},
+        {"glDeleteQueriesEXT", reinterpret_cast<void*>(api.timerQuery.DeleteQueries)},
+        {"glBeginQueryEXT", reinterpret_cast<void*>(api.timerQuery.BeginQuery)},
+        {"glEndQueryEXT", reinterpret_cast<void*>(api.timerQuery.EndQuery)},
+        {"glGetQueryivEXT", reinterpret_cast<void*>(api.timerQuery.GetQueryiv)},
+        {"glGetQueryObjectivEXT", reinterpret_cast<void*>(api.timerQuery.GetQueryObjectiv)},
+        {"glGetQueryObjectui64vEXT", reinterpret_cast<void*>(api.timerQuery.GetQueryObjectui64v)},
+    };
+    for (const Entry& entry : entries) {
         if (std::strcmp(entry.name, name) == 0) {
             return entry.pointer;
         }

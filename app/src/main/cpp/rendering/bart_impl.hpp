@@ -184,19 +184,25 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
                                       ? thermal_->thermalState()
                                       : telemetry.thermal;
 
+    // Frame-time input (P2-BART-2.1). Resolution scale only relieves GPU-bound work, so a fresh valid
+    // GPU sample is the input. CPU submission time is used only when no valid GPU sample exists. The
+    // previous max(cpu, gpu, present) let the vsync interval and CPU-only hitches drive scale down.
+    // A GPU-bound frame therefore ignores CPU time, and a CPU-bound frame with valid GPU timing is
+    // not resolution-limited. That is deliberate and is reported via frameTimeSource.
+    const bool gpuUsable = telemetry.gpuState == GpuSampleState::Valid && telemetry.gpuFrameMs > 0.0;
     double measured = 0.0;
-    if (telemetry.cpuFrameMs > 0.0) {
-        measured = std::max(measured, telemetry.cpuFrameMs);
-    }
-    if (telemetry.gpuFrameMs > 0.0) {
-        measured = std::max(measured, telemetry.gpuFrameMs);
-    }
-    if (telemetry.presentMs > 0.0) {
-        measured = std::max(measured, telemetry.presentMs);
+    const char* source = "none";
+    if (gpuUsable) {
+        measured = telemetry.gpuFrameMs;
+        source = "gpu";
+    } else if (telemetry.cpuFrameMs > 0.0) {
+        measured = telemetry.cpuFrameMs;
+        source = "cpu";
     }
     if (measured <= 0.0) {
         measured = state_.filteredFrameMs > 0.0 ? state_.filteredFrameMs : target;
     }
+    decision.frameTimeSource = source;
     if (state_.filteredFrameMs <= 0.0) {
         state_.filteredFrameMs = measured;
     } else {
@@ -205,7 +211,7 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
         const double alpha = measured > state_.filteredFrameMs ? 0.35 : 0.08;
         state_.filteredFrameMs += alpha * (measured - state_.filteredFrameMs);
     }
-    if (telemetry.gpuFrameMs > 0.0) {
+    if (gpuUsable) {
         if (state_.filteredGpuMs <= 0.0) {
             state_.filteredGpuMs = telemetry.gpuFrameMs;
         } else {

@@ -120,9 +120,10 @@ public:
         renderer_.bart().setThermalProvider(provider);
     }
     const bart::ThermalProvider* thermalProvider() const { return renderer_.bart().thermalProvider(); }
-    // Measured GPU frame time, when the platform has a timer query or equivalent. Negative means
-    // unavailable; BART then uses CPU submission + present interval only.
-    void setGpuFrameTime(double milliseconds) { renderer_.bartTelemetry().gpuFrameMs = milliseconds; }
+    // Deprecated no-op (P2-BART-2.1). GPU frame time used to be injected here by the platform, which
+    // let an unverified value reach the quality controller. It is now measured by the renderer with
+    // GL_EXT_disjoint_timer_query and reported in stats["bart"]; see statsJson().
+    void setGpuFrameTime(double milliseconds) { (void)milliseconds; }
     void setBartEnabled(bool enabled) { renderer_.setBartEnabled(enabled); }
     void setBartTargetFrameMs(float milliseconds) {
         RenderSettings settings = renderer_.settings();

@@ -22,8 +22,8 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 | 1. Repository audit | Done (git state, PRs, docs, source, tests, CI) |
 | 2. Verify research report against code | In progress. Verified items listed below. Unverified items listed as open |
 | 3. Baseline report | Host baseline recorded (below). Full report pending remaining verification |
-| 4. Packet plan | P2-BART-2.4 executed first. P2-BART-2.1 planned next |
-| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 not started |
+| 4. Packet plan | P2-BART-2.4 executed first, then P2-BART-2.1. Next: P2-BART-2.2 and P2-BART-2.3 (not started) |
+| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 implemented and host-tested (section below); device evidence pending |
 | 6. Validation | Host, native gate, proxy shader check done. Device and GPU validation not possible here |
 | 7. Delivery | P2-BART-2.4 committed (`60953b7`) and open as PR #6, stacked on PR #4 (`arena/13766739-burhan-engine`). Not merged. CI pending |
 
@@ -31,6 +31,8 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 
 - Commit `03eca48` (pre-change), via `./scripts/build-host-tests.sh --run`: **205 cases, 0 failures**
   (g++ 12.2, `-O2`, 2 cores). Reproduced on a clean HEAD build.
+- `main` at `3089ce6` (P2-BART-2.4 merged): **209 cases, 0 failures**, re-run before P2-BART-2.1.
+- With P2-BART-2.1: **234 cases, 0 failures**. `./scripts/verify-native.sh` exit 0 (see P2-BART-2.1).
 - The research report's "152" and this repo's older "188" figures are stale. Do not use them.
 
 ## P2-BART-2.4: HDR-correct spatial reconstruction (ledger `p2-bart-2-4-hdr-spatial`)
@@ -111,20 +113,141 @@ explicit locations and bindings, std140 wrappers for loose uniforms). The method
 - D7: `memoryBudgetBytes` has no setter outside BART.
 - Report §4–§9 claims, and the 5 proposed ledger packets (not BART).
 
-## Next packet: P2-BART-2.1 (GPU timing and telemetry), planned
+## P2-BART-2.1: GPU timing and telemetry (ledger `p2-bart-2-1-gpu-timing`)
 
-Scope: an optional `GlApi` timer table (`EXT_disjoint_timer_query`), capability detection, a
-disjoint-safe query ring, and `gpuFrameMs` populated only when a real query result is available. No
-fake timings. No `BURHAN_GL_FUNCTION_LIST` change, so startup gating is unaffected. The null backend
-reports unavailable.
+Problem. BART's controller had no GPU signal. The CPU time around `render()` measures command
+submission, not GPU execution. The controller also took `max(cpu, gpu, present)`, so the vsync
+interval and CPU-only hitches could drive resolution down.
 
-Acceptance: host tests for capability gating, ring behaviour, and disjoint handling against the mock
-GL. `gpuFrameMs` stays -1 when the extension is absent. No device timing claim until measured on
-Galaxy A17 5G.
+### What was built
+
+| Piece | Location | Notes |
+| --- | --- | --- |
+| Backend-neutral timer core | `rhi/gpu_timing.hpp` (header-only, no GL symbols) | `GpuFrameTimer`, `GpuQueryBackend` port, `GpuTimingStatus`, `GpuTimingCapability`, `hasExtensionToken` |
+| Optional GL timer table | `rendering/gl_api.hpp/.cpp`: `BURHAN_GL_TIMER_QUERY_FUNCTION_LIST`, `GlTimerQueryApi`, `loadGlTimerQueryApi` | Outside `BURHAN_GL_FUNCTION_LIST`. Resolved under `EXT`-suffixed names. Never part of `GlApi::complete()` |
+| GL tokens | `rendering/gl_types.hpp` | `GL_EXTENSIONS` (in vendored header), and the EXT tokens from the Khronos spec (not in vendored header), each with a comment |
+| Capability probe and adapter | `rhi/gl_device.cpp`: `GlDevice::initGpuTiming()`, `GlTimerBackend` | Probe order below. Every GL call goes through `GlApi` |
+| Device surface | `rhi/rhi.hpp`: `Device::gpuFrameTimer()` (pure virtual), `Capabilities::gpuTiming` | Implemented by `GlDevice` (owns the timer) and `NullDevice` (returns null) |
+| Frame bracket and telemetry | `rendering/renderer.cpp` `render()` | Poll, derive state, begin before the frame graph, end after it |
+| Validity model | `rendering/bart.hpp`: `GpuSampleState`, `FrameTelemetry::gpuState`, `gpuSampleFrame`, `kGpuSampleMaxAgeFrames = 8` | `gpuFrameMs` is set only for a fresh `Valid` sample |
+| Controller input | `rendering/bart_impl.hpp` `AdaptiveController::update()` | Valid GPU sample, else CPU submission. `presentMs` excluded. `QualityDecision::frameTimeSource` reports which |
+| Stats | `RenderStats::gpuFrameMs`, `gpuTimingState`, `gpuTimingReason`; `stats["bart"]` in `engine.cpp` | `frameTimeSource` is also reported |
+| Injection removed | `runtime/engine.hpp`: `setGpuFrameTime` | Now a documented no-op. The value was unverified, and nothing else may write `gpuFrameMs` |
+
+### Probe order (GL)
+
+Each step can fail. Failure leaves timing off, records the specific reason, and never blocks startup:
+
+1. `GetString(GL_EXTENSIONS)` contains the exact token `GL_EXT_disjoint_timer_query`
+   (`hasExtensionToken` rejects substrings such as `..._webgl2`).
+2. Every optional entry point resolved.
+3. `GetQueryiv(TIME_ELAPSED_EXT, QUERY_COUNTER_BITS_EXT) > 0`. A zero means no usable timing.
+4. Query objects can be created (`GenQueriesEXT`). Partial failure deletes what was created.
+
+Reasons are reported verbatim in `gpuTimingReason`, for example `GL_EXT_disjoint_timer_query not advertised`.
+
+### Ring, disjoint handling and validity
+
+- A ring of `kGpuTimerSlots = 4` query objects (maximum 8). One `TIME_ELAPSED` query is active at a time.
+- `begin()` and `end()` never wait. A frame with no free slot, or a frame begun while another is open, is
+  counted in `framesUntimed` and is not waited for.
+- `poll()` harvests a finished query only when `QUERY_RESULT_AVAILABLE` is true. Reading a result
+  before that forces a GPU wait, so the timer never does it.
+- A read result is provisional. It becomes `Valid` only when the **next** `GPU_DISJOINT` check is clean.
+  This two-phase confirmation covers the whole window from `begin` to confirmation.
+- `GPU_DISJOINT` is read-and-clear. A disjoint seen while queries are in flight invalidates every
+  in-flight sample without reading it. A disjoint seen while nothing is in flight is consumed at
+  the next `begin()` so it is not attributed to a new query.
+- Durations of 0 ns, or above `kMaxPlausibleGpuNanoseconds` (10 s), are `Invalid`.
+- The newest frame wins, even if completions arrive out of order.
+
+Telemetry states (`GpuSampleState`), derived each frame from the newest sample:
+
+| State | Meaning | Controller |
+| --- | --- | --- |
+| `unsupported` | No timer (null backend, or the probe failed) | CPU fallback |
+| `missing` | Supported, but no sample has completed | CPU fallback |
+| `valid` | Completed, confirmed clean, age ≤ 8 frames | **GPU input** |
+| `disjoint` | A disjoint event invalidated the sample | CPU fallback |
+| `invalid` | Zero or implausible duration | CPU fallback |
+| `stale` | Valid, but older than 8 frames | CPU fallback |
+
+### Decisions (routine; recorded for review)
+
+- **Controller input.** A valid GPU sample replaces `max(cpu, gpu, present)`. Reasoning: resolution
+  scale only relieves GPU work, so a CPU-bound frame should not lower it. Consequence: a CPU spike
+  with valid GPU timing does not change scale. This is deliberate, and it is visible in `frameTimeSource`.
+- **`presentMs` is telemetry only.** It is the display interval, not a cost.
+- **`setGpuFrameTime` is a no-op.** Injection let an unverified number reach the controller. The
+  method stays so existing callers still compile.
+- **Timed region.** `frameGraph_->execute()` is bracketed. `GlCmdList` issues GL calls as it records,
+  so this covers scene, shadow and post passes. Excluded: target creation, the swap and presentation.
+  Per-pass timing is an extension point only, not implemented.
+- **Frame index.** The renderer's own `gpuFrameIndex_`, advanced on every `render()`. It is independent
+  of `bartFrameIndex_`, which only advances while BART is enabled.
+
+### Evidence by category
+
+| Category | Status | Evidence |
+| --- | --- | --- |
+| Implemented | Yes | Files and symbols in the table above |
+| Compiled | Yes | `build-host-tests.sh` (g++ 12.2) and `verify-native.sh` (CMake 4.5.1): no new warnings |
+| Host-tested | Yes | **234 cases, 0 failures** (209 before, +25 new). See the list below |
+| Mutation-checked | Yes | (1) Removing the disjoint confirmation fails `gpu_timer_disjoint_after_a_read_invalidates_the_provisional_result` at both assertions. (2) Ignoring the validity state in the controller fails `bart_controller_falls_back_to_cpu_for_every_unusable_gpu_state` at each fallback assertion. Both reverted and re-verified |
+| Shader-validated | Not applicable | No shader changed in this packet |
+| CI-tested | Pending | Push and PR CI on this branch |
+| Device-tested | **No** | No Mali-G68 or other device has run this path |
+| Visually validated | **No** | Not applicable to timing |
+| Performance-measured | **No** | No GPU time has been measured. The overhead is a count of GL calls, not a time (below) |
+
+New host tests (25), by file:
+
+- `test_rhi.cpp`: timer core (16): unsupported without a backend; partial creation failure; valid only
+  after confirmation; no read before availability; zero and implausible durations; disjoint while pending;
+  disjoint after a read; ring exhaustion without blocking; nested begin; newest-frame-wins; disjoint before
+  the first frame; shutdown with an open frame; `markUnsupported` reason; exact extension token match;
+  GL probe over four precondition failures and success; optional table never changes the required result.
+- `test_bart.cpp`: controller (4): valid GPU sample is the input; every unusable state falls back to CPU;
+  the vsync interval is never a cost; telemetry defaults and state names.
+- `test_renderer.cpp`: real frame path (5): bracket order and a valid sample through BART; unsupported
+  issues no timer calls and reports why; disjoint marks the frame and recovers; staleness, with a bounded
+  ring when results stop; null backend reports no timer.
+
+Note on the list: the packet names 15 required cases, but the enumeration itself was not preserved in the
+session record. The 25 tests above cover the validity states and lifecycle cases that the packet names. Treat
+the list as the suite's own coverage map, not a verified transcription of the original 15.
+
+### Overhead (GL calls, not time)
+
+Per frame with timing on: one `BeginQueryEXT`/`EndQueryEXT` pair, one `GetIntegerv(GPU_DISJOINT_EXT)` per
+poll while any query is in flight, and one `GetQueryObjectivEXT` per in-flight query. A result read adds a
+`GetQueryObjectui64vEXT`. With timing off, the frame makes no timer calls. The cost in microseconds is
+unmeasured.
+
+### Limitations
+
+- The EXT path has not run on any real driver. Mali and Adreno behaviour is unverified.
+- The sample lags about two frames. It excludes the swap and presentation.
+- A valid sample ignores CPU time, so a CPU hitch does not change scale. This is intended, but it has not
+  been checked against a real CPU-bound scene.
+- Staleness (8 frames) and the EMA constants are reasoned defaults. They are not tuned.
+- Per-pass GPU timing, and any use of GPU time by the P2-BART-2.3 governor, are out of scope.
+
+### Device procedure (required before any performance claim)
+
+On Galaxy A17 5G (Mali-G68), with BART on:
+
+1. Confirm `stats["bart"]["gpuTimingState"]`. Expect `valid` within a few frames if the driver advertises
+   `GL_EXT_disjoint_timer_query`. If it reports `unsupported`, record the `gpuTimingReason` verbatim.
+2. Record the distribution of `gpuFrameMs` against `cpuMilliseconds` and present interval, over at least 600
+   frames of a fixed scene. Record `disjoint` and `invalid` counts.
+3. Confirm `frameTimeSource` switches to `cpu` when timing is unsupported, and that `valid` samples drive `gpu`.
+4. Measure the frame-time delta from timer overhead (timing on vs off) with the same scene.
+5. Only then cite a GPU timing or governor-stability number.
 
 ## Limitations and device-test requirements
 
 - No device has been used. Frame time, GPU time, thermal, visual quality, and memory or bandwidth
   behaviour are all unmeasured.
-- Required on Galaxy A17 5G (Mali-G68): BART on/off frame-time A/B; GPU timing once P2-BART-2.1 lands;
+- Required on Galaxy A17 5G (Mali-G68): BART on/off frame-time A/B; GPU timing (P2-BART-2.1 procedure above);
   HDR highlight capture before and after P2-BART-2.4; thermal behaviour over a sustained run.

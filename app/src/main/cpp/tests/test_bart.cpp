@@ -401,3 +401,88 @@ TEST(bart_mesh_lod_generates_real_reduced_geometry) {
     EXPECT_FALSE(tiny.generated);
     EXPECT_TRUE(unchanged.triangleCount() == tetra.triangleCount());
 }
+
+// ---------------------------------------------------------------------------------------------
+// GPU timing validity and the controller input (P2-BART-2.1)
+// ---------------------------------------------------------------------------------------------
+
+TEST(bart_controller_uses_a_valid_gpu_sample_instead_of_the_max_of_all_inputs) {
+    AdaptiveController controller;
+    AdaptiveSettings settings;
+    settings.targetFrameMs = 16.67f;
+    controller.configure(settings, TechniqueToggles{});
+
+    // The GPU is the bottleneck: 20 ms GPU, 5 ms CPU, and a 100 ms present interval must not be
+    // combined into a 100 ms input. The valid GPU sample is the only frame cost used.
+    FrameTelemetry gpuBound;
+    gpuBound.cpuFrameMs = 5.0;
+    gpuBound.gpuFrameMs = 20.0;
+    gpuBound.gpuState = GpuSampleState::Valid;
+    gpuBound.presentMs = 100.0;
+    const QualityDecision decision = controller.update(gpuBound, 16.67);
+    EXPECT_STREQ(std::string("gpu"), std::string(decision.frameTimeSource));
+    EXPECT_NEAR(20.0, controller.state().filteredFrameMs, 1e-9);
+
+    // A CPU-bound frame with valid GPU timing is not resolution-limited: CPU time is ignored, and
+    // the scale does not drop because of it.
+    AdaptiveController cpuBound;
+    cpuBound.configure(settings, TechniqueToggles{});
+    FrameTelemetry cpuHeavy;
+    cpuHeavy.cpuFrameMs = 40.0;
+    cpuHeavy.gpuFrameMs = 4.0;
+    cpuHeavy.gpuState = GpuSampleState::Valid;
+    const QualityDecision cpuDecision = cpuBound.update(cpuHeavy, 16.67);
+    EXPECT_STREQ(std::string("gpu"), std::string(cpuDecision.frameTimeSource));
+    EXPECT_NEAR(4.0, cpuBound.state().filteredFrameMs, 1e-9);
+    EXPECT_TRUE(cpuDecision.renderScale >= 1.0f);
+}
+
+TEST(bart_controller_falls_back_to_cpu_for_every_unusable_gpu_state) {
+    // The renderer sets gpuFrameMs only for Valid, but the controller also refuses the value on any
+    // other state, so a stray number cannot reach it. Each row must fall back to CPU time.
+    const GpuSampleState unusable[] = {GpuSampleState::Unsupported, GpuSampleState::Missing,
+                                       GpuSampleState::Disjoint, GpuSampleState::Invalid,
+                                       GpuSampleState::Stale};
+    for (GpuSampleState state : unusable) {
+        AdaptiveController controller;
+        AdaptiveSettings settings;
+        settings.targetFrameMs = 16.67f;
+        controller.configure(settings, TechniqueToggles{});
+        FrameTelemetry telemetry;
+        telemetry.cpuFrameMs = 7.0;
+        telemetry.gpuFrameMs = state == GpuSampleState::Unsupported ? -1.0 : 50.0;
+        telemetry.gpuState = state;
+        const QualityDecision decision = controller.update(telemetry, 16.67);
+        EXPECT_STREQ(std::string("cpu"), std::string(decision.frameTimeSource));
+        EXPECT_NEAR(7.0, controller.state().filteredFrameMs, 1e-9);
+        EXPECT_NEAR(0.0, controller.state().filteredGpuMs, 1e-9);
+    }
+}
+
+TEST(bart_controller_never_takes_the_vsync_interval_as_a_frame_cost) {
+    AdaptiveController controller;
+    AdaptiveSettings settings;
+    settings.targetFrameMs = 16.67f;
+    controller.configure(settings, TechniqueToggles{});
+    FrameTelemetry telemetry;
+    telemetry.cpuFrameMs = 5.0;
+    telemetry.presentMs = 100.0;  // a display interval, not a cost
+    const QualityDecision decision = controller.update(telemetry, 16.67);
+    EXPECT_STREQ(std::string("cpu"), std::string(decision.frameTimeSource));
+    EXPECT_NEAR(5.0, controller.state().filteredFrameMs, 1e-9);
+}
+
+TEST(bart_gpu_telemetry_defaults_to_unavailable_and_has_stable_names) {
+    FrameTelemetry telemetry;
+    EXPECT_TRUE(telemetry.gpuState == GpuSampleState::Unsupported);
+    EXPECT_NEAR(-1.0, telemetry.gpuFrameMs, 1e-12);
+    EXPECT_STREQ(std::string("unsupported"), std::string(gpuSampleStateName(GpuSampleState::Unsupported)));
+    EXPECT_STREQ(std::string("missing"), std::string(gpuSampleStateName(GpuSampleState::Missing)));
+    EXPECT_STREQ(std::string("valid"), std::string(gpuSampleStateName(GpuSampleState::Valid)));
+    EXPECT_STREQ(std::string("disjoint"), std::string(gpuSampleStateName(GpuSampleState::Disjoint)));
+    EXPECT_STREQ(std::string("invalid"), std::string(gpuSampleStateName(GpuSampleState::Invalid)));
+    EXPECT_STREQ(std::string("stale"), std::string(gpuSampleStateName(GpuSampleState::Stale)));
+    EXPECT_TRUE(kGpuSampleMaxAgeFrames == 8);
+    const QualityDecision decision;
+    EXPECT_STREQ(std::string("none"), std::string(decision.frameTimeSource));
+}

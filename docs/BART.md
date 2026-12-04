@@ -22,7 +22,7 @@ The Galaxy A17 5G is a compatibility/test target; nothing in BART is capped by i
 | Mesh LOD generation | Deterministic vertex-clustering decimation, degenerate removal, normal rebuild, honest "not generated" result | `rendering/bart_mesh.hpp`, `AssetDatabase::meshLod()` |
 | Hardware-aware optimisation | Capability-clamped MSAA, shadow resolution, reduced shadow/post decisions, texture mip bias, memory-aware tiering | `bart::QualityDecision`, `capability_tier.cpp` |
 | Renderer integration | Scaled HDR scene target, MSAA resolve, separate `bart.reconstruct` graph pass, native-resolution ping-pong history, post reads reconstructed image | `renderer.cpp` |
-| Telemetry | `RenderStats::bart*`, `stats["bart"]` JSON, engine thermal provider and GPU frame-time injection | `renderer.hpp`, `engine.cpp` |
+| Telemetry | `RenderStats::bart*`, `stats["bart"]` JSON, engine thermal provider. GPU frame time is measured by the renderer through `GL_EXT_disjoint_timer_query` with explicit validity states (P2-BART-2.1); `engine.setGpuFrameTime` is a deprecated no-op | `renderer.hpp`, `renderer.cpp`, `rhi/gpu_timing.hpp`, `rhi/gl_device.cpp` |
 
 ### What BART does not claim
 
@@ -64,8 +64,10 @@ Renderer: scene (scaled, optional MSAA) ─► resolve ─► bart.reconstruct �
 
 ## 3. Adaptive algorithm
 
-1. Measure CPU submission (`RenderStats::cpuMilliseconds`), optionally GPU time (platform timer
-   query), present interval (`FrameTimer::rawDeltaSeconds`) and injected thermal state.
+1. Measure the frame's cost. The controller input is a **valid GPU sample** when one exists
+   (`GL_EXT_disjoint_timer_query`, P2-BART-2.1). Otherwise it is CPU submission time
+   (`RenderStats::cpuMilliseconds`). The present interval (`FrameTimer::rawDeltaSeconds`) is
+   telemetry only and is never a cost. The thermal state is injected by the platform.
 2. Filter with an asymmetric EMA: fast attack on slow frames, slow release, so a single hitch cannot
    oscillate the resolution.
 3. If thermal state is `Throttling` or `Critical`, reduce scale by the thermal penalty immediately,
@@ -142,12 +144,12 @@ toggles.hardwareOptimization = true;
 toggles.aiReconstruction = false;        // no model/runtime ships
 
 engine.setThermalProvider(&platformThermal);  // optional
-engine.setGpuFrameTime(gpuMs);                // optional measured GPU time
+// GPU frame time is measured by the renderer (P2-BART-2.1); there is no injection call.
 ```
 
 `stats["bart"]` reports enablement, tier, render scale, scene/output extents, backend, reason,
-perceptual reductions, adaptations, thermal throttles, GPU/present timings and sRGB/linear/mipmap
-texture counts.
+perceptual reductions, adaptations, thermal throttles, GPU timing (`gpuFrameMs`, `gpuTimingState`,
+`gpuTimingReason`, `frameTimeSource`), present interval and sRGB/linear/mipmap texture counts.
 
 ## 6. P1.9 subphase record (dependency order)
 

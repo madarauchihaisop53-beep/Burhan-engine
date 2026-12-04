@@ -1,6 +1,8 @@
 #include "rhi/gl_device.hpp"
 
 #include <algorithm>
+#include <memory>
+#include <string_view>
 
 #include "core/log.hpp"
 #include "rhi/gl_cmd_list.hpp"
@@ -65,6 +67,8 @@ bool GlDevice::initialize(std::string* error) {
         }
     }
     queryCapabilities();
+    // Optional: a device without GPU timing still starts. initGpuTiming() records why it is off.
+    initGpuTiming();
     initialized_ = true;
     BURHAN_INFO(kTag, "device ready on " << capabilities_.renderer << " (max texture "
                                          << capabilities_.maxTextureSize << ")");
@@ -91,6 +95,86 @@ void GlDevice::queryCapabilities() {
     value = 0;
     gl_->GetIntegerv(gl::kMaxSamples, &value);
     capabilities_.maxSamples = value;
+}
+
+// Adapter from the backend-neutral timer port to the optional GL timer table. Every call goes
+// through GlApi; the only GL calls are the ones in the extension spec.
+class GlDevice::GlTimerBackend final : public rhi::GpuQueryBackend {
+public:
+    explicit GlTimerBackend(GlApi* gl) : gl_(gl) {}
+
+    bool createQuery(uint32_t* id) override {
+        gl::Uint name = 0;
+        gl_->timerQuery.GenQueries(1, &name);
+        *id = name;
+        return name != 0;
+    }
+    void destroyQuery(uint32_t id) override {
+        const gl::Uint name = id;
+        if (name != 0) {
+            gl_->timerQuery.DeleteQueries(1, &name);
+        }
+    }
+    void beginElapsed(uint32_t id) override { gl_->timerQuery.BeginQuery(gl::kTimeElapsedExt, id); }
+    void endElapsed() override { gl_->timerQuery.EndQuery(gl::kTimeElapsedExt); }
+    bool resultAvailable(uint32_t id) override {
+        gl::Int available = 0;
+        gl_->timerQuery.GetQueryObjectiv(id, gl::kQueryResultAvailableExt, &available);
+        return available != 0;
+    }
+    uint64_t result(uint32_t id) override {
+        uint64_t nanoseconds = 0;
+        gl_->timerQuery.GetQueryObjectui64v(id, gl::kQueryResultExt, &nanoseconds);
+        return nanoseconds;
+    }
+    // GPU_DISJOINT_EXT is read-and-clear through GetIntegerv (spec, section 5.3).
+    bool takeDisjoint() override {
+        gl::Int disjoint = 0;
+        gl_->GetIntegerv(gl::kGpuDisjointExt, &disjoint);
+        return disjoint != 0;
+    }
+
+private:
+    GlApi* gl_;
+};
+
+// Capability probe for GL_EXT_disjoint_timer_query. Each step can fail independently and leaves
+// timing off with the specific reason recorded in timer_.capability().reason:
+//   1. the extension token is advertised by GetString(GL_EXTENSIONS) (exact token match);
+//   2. every optional entry point resolved (BURHAN_GL_TIMER_QUERY_FUNCTION_LIST);
+//   3. TIME_ELAPSED reports a non-zero QUERY_COUNTER_BITS (zero means no usable timing);
+//   4. the ring's query objects can be created.
+// None of these steps touches the required table, so a failure never blocks startup.
+void GlDevice::initGpuTiming() {
+    const std::string extensions = toString(gl_->GetString(gl::kExtensions));
+    if (!rhi::hasExtensionToken(extensions, "GL_EXT_disjoint_timer_query")) {
+        timer_.markUnsupported("GL_EXT_disjoint_timer_query not advertised");
+        capabilities_.gpuTiming = false;
+        return;
+    }
+    if (!gl_->timerQuery.complete()) {
+        timer_.markUnsupported("GL_EXT_disjoint_timer_query entry points missing");
+        capabilities_.gpuTiming = false;
+        return;
+    }
+    gl::Int counterBits = 0;
+    gl_->timerQuery.GetQueryiv(gl::kTimeElapsedExt, gl::kQueryCounterBitsExt, &counterBits);
+    if (counterBits <= 0) {
+        timer_.markUnsupported("TIME_ELAPSED reports zero query counter bits");
+        capabilities_.gpuTiming = false;
+        return;
+    }
+    timerBackend_ = std::make_unique<GlTimerBackend>(gl_);
+    if (!timer_.initialize(timerBackend_.get(), rhi::kGpuTimerSlots, "EXT_disjoint_timer_query")) {
+        const std::string reason = timer_.capability().reason;
+        timerBackend_.reset();
+        timer_.markUnsupported(reason.empty() ? "query object creation failed" : reason.c_str());
+        capabilities_.gpuTiming = false;
+        return;
+    }
+    capabilities_.gpuTiming = true;
+    BURHAN_INFO(kTag, "GPU frame timing on (EXT_disjoint_timer_query, " << counterBits
+                                                                         << " counter bits)");
 }
 
 gl::Enum GlDevice::bufferTarget(BufferUsage usage) {
@@ -253,6 +337,8 @@ void GlDevice::releaseAll() {
     if (gl_ == nullptr) {
         return;
     }
+    // Before the textures and buffers: ends an open timer query and deletes the query objects.
+    timer_.shutdown();
     // Collect first: erase() mutates the table we would otherwise be walking.
     for (uint32_t id : textures_.liveIds()) {
         const TextureSlot* slot = textures_.find(id);

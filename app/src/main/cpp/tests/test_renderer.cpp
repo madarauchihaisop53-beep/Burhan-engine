@@ -1641,3 +1641,162 @@ TEST(renderer_ssao_disabled_falls_back_cleanly_without_depth_textures) {
     EXPECT_TRUE(!stats.ssaoApplied);
     renderer.shutdown();
 }
+
+// ---------------------------------------------------------------------------------------------
+// GPU timing through the real frame path (P2-BART-2.1)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// A GL renderer whose timer extension is advertised (or not) and whose timer table is installed (or
+// not). The mock is configured after installMockGl, which resets every mock counter.
+struct GlTimingRig {
+    GlApi gl;
+    Renderer renderer;
+    std::string error;
+    bool ready = false;
+    Camera camera;
+    PbrMaterial material;
+    DirectionalLight sun;
+
+    GlTimingRig(bool advertise, bool table) {
+        burhan_test::installMockGl(&gl);
+        if (table) {
+            burhan_test::installMockTimerQuery(&gl);
+        }
+        burhan_test::MockGl::instance().extensions =
+            advertise ? "GL_OES_texture_float GL_EXT_disjoint_timer_query" : "GL_OES_texture_float";
+        renderer.setViewport(320, 240);
+        ready = renderer.initialize(gl, sourceProviderFromDisk(), &error);
+        camera.setViewport(320, 240);
+        camera.setOrbit(glm::vec3(0.0f), 4.0f, 25.0f, 15.0f);
+        camera.focusOn(glm::vec3(0.0f), 2.0f);
+    }
+
+    RenderStats frame() {
+        renderer.beginFrame();
+        DrawItem item;
+        item.mesh = &renderer.cubeMesh();
+        item.material = &material;
+        renderer.submit(item);
+        return renderer.render(camera, sun, {}, nullptr);
+    }
+};
+
+}  // namespace
+
+TEST(renderer_gpu_timer_brackets_the_frame_and_reports_a_valid_sample) {
+    GlTimingRig rig(true, true);
+    EXPECT_TRUE(rig.ready);
+    RenderSettings settings = rig.renderer.settings();
+    settings.bartEnabled = true;
+    rig.renderer.setSettings(settings);
+
+    const auto& events = burhan_test::MockGl::instance().events;
+    RenderStats stats;
+    size_t lastFrameStart = 0;
+    for (int index = 0; index < 4; ++index) {
+        lastFrameStart = events.size();
+        stats = rig.frame();
+    }
+    EXPECT_EQ(4, burhan_test::MockGl::instance().timerBegins);
+    EXPECT_EQ(4, burhan_test::MockGl::instance().timerEnds);
+
+    // In the last frame the timer begins before the first draw and ends after the last one.
+    const std::vector<std::string> lastFrame(events.begin() + static_cast<std::ptrdiff_t>(lastFrameStart),
+                                             events.end());
+    const auto firstDraw = std::find(lastFrame.begin(), lastFrame.end(), "draw-triangles");
+    const auto begin = std::find(lastFrame.begin(), lastFrame.end(), "timer-begin");
+    const auto end = std::find(lastFrame.begin(), lastFrame.end(), "timer-end");
+    EXPECT_TRUE(firstDraw != lastFrame.end());
+    EXPECT_TRUE(begin < firstDraw);
+    EXPECT_TRUE(end > std::find(firstDraw, lastFrame.end(), "draw-triangles"));
+
+    // Valid after the second poll confirms the first frame's result.
+    EXPECT_STREQ(std::string("valid"), std::string(stats.gpuTimingState));
+    EXPECT_NEAR(1.5, stats.gpuFrameMs, 1e-9);
+    EXPECT_TRUE(rig.renderer.bartTelemetry().gpuState == bart::GpuSampleState::Valid);
+    // BART was given the GPU measurement, not a CPU or present stand-in.
+    EXPECT_STREQ(std::string("gpu"), std::string(rig.renderer.bartDecision().frameTimeSource));
+}
+
+TEST(renderer_gpu_timer_unsupported_issues_no_timer_calls_and_says_why) {
+    GlTimingRig rig(false, false);
+    EXPECT_TRUE(rig.ready);
+    for (int index = 0; index < 3; ++index) {
+        const RenderStats stats = rig.frame();
+        EXPECT_STREQ(std::string("unsupported"), std::string(stats.gpuTimingState));
+        EXPECT_STREQ(std::string("GL_EXT_disjoint_timer_query not advertised"),
+                     std::string(stats.gpuTimingReason));
+        EXPECT_NEAR(-1.0, stats.gpuFrameMs, 1e-12);
+    }
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerBegins);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerAvailabilityPolls);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerResultReads);
+    for (const std::string& event : burhan_test::MockGl::instance().events) {
+        EXPECT_FALSE(event.rfind("timer-", 0) == 0);
+    }
+}
+
+TEST(renderer_gpu_timer_disjoint_marks_the_frame_and_recovers_after_it) {
+    GlTimingRig rig(true, true);
+    EXPECT_TRUE(rig.ready);
+    for (int index = 0; index < 3; ++index) {
+        rig.frame();
+    }
+    // A disjoint event arrives while frame 3 is still in flight. Its sample is discarded unread.
+    burhan_test::MockGl::instance().timerDisjointPending = 1;
+    const RenderStats disjoint = rig.frame();
+    EXPECT_STREQ(std::string("disjoint"), std::string(disjoint.gpuTimingState));
+    EXPECT_NEAR(-1.0, disjoint.gpuFrameMs, 1e-12);
+    EXPECT_TRUE(rig.renderer.bartTelemetry().gpuState == bart::GpuSampleState::Disjoint);
+    EXPECT_EQ(1, static_cast<int>(rig.renderer.device().gpuFrameTimer()->stats().disjointEvents));
+
+    bool recovered = false;
+    for (int index = 0; index < 4 && !recovered; ++index) {
+        recovered = std::string(rig.frame().gpuTimingState) == "valid";
+    }
+    EXPECT_TRUE(recovered);
+}
+
+TEST(renderer_gpu_sample_goes_stale_and_the_ring_stays_bounded_when_results_stop) {
+    GlTimingRig rig(true, true);
+    EXPECT_TRUE(rig.ready);
+    for (int index = 0; index < 4; ++index) {
+        rig.frame();
+    }
+    EXPECT_TRUE(rig.renderer.bartTelemetry().gpuState == bart::GpuSampleState::Valid);
+
+    // The GPU stops reporting results. The ring fills, frames go untimed without waiting, and the
+    // last valid sample ages out instead of being trusted forever.
+    burhan_test::MockGl::instance().timerResultReady = false;
+    RenderStats stats;
+    for (int index = 0; index < 16; ++index) {
+        stats = rig.frame();
+    }
+    EXPECT_STREQ(std::string("stale"), std::string(stats.gpuTimingState));
+    EXPECT_NEAR(-1.0, stats.gpuFrameMs, 1e-12);
+    const rhi::GpuTimingStats timing = rig.renderer.device().gpuFrameTimer()->stats();
+    EXPECT_TRUE(timing.framesUntimed > 0);
+    EXPECT_TRUE(timing.inFlight <= rhi::kGpuTimerSlots);
+    EXPECT_TRUE(timing.maxInFlight <= rhi::kGpuTimerSlots);
+}
+
+TEST(renderer_null_backend_reports_no_gpu_timer_and_never_fakes_one) {
+    HeadlessRendererFixture fixture;
+    EXPECT_TRUE(fixture.ready);
+    Camera camera;
+    camera.setViewport(640, 360);
+    camera.setOrbit(glm::vec3(0.0f), 4.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    DirectionalLight sun;
+    DrawItem item;
+    item.mesh = &fixture.renderer.cubeMesh();
+    item.material = &material;
+    fixture.renderer.beginFrame();
+    fixture.renderer.submit(item);
+    const RenderStats stats = fixture.renderer.render(camera, sun, {}, nullptr);
+    EXPECT_STREQ(std::string("unsupported"), std::string(stats.gpuTimingState));
+    EXPECT_STREQ(std::string("backend has no GPU timer"), std::string(stats.gpuTimingReason));
+    EXPECT_NEAR(-1.0, stats.gpuFrameMs, 1e-12);
+}

@@ -77,10 +77,44 @@ enum class ThermalState : uint8_t {
 
 const char* thermalName(ThermalState state);
 
+// Validity of the GPU frame time BART is given (P2-BART-2.1). Only Valid feeds the controller; every
+// other state falls back to CPU submission time, and the state is reported so the fallback is visible.
+enum class GpuSampleState : uint8_t {
+    Unsupported,  // the platform cannot time GPU work (no EXT_disjoint_timer_query)
+    Missing,      // supported, but no sample has completed yet
+    Valid,        // completed, not disturbed by a disjoint event, and recent
+    Disjoint,     // a GPU disjoint event invalidated the sample; its value is discarded
+    Invalid,      // completed but implausible (zero or beyond the plausibility bound)
+    Stale,        // was valid, but is older than kGpuSampleMaxAgeFrames
+};
+
+inline const char* gpuSampleStateName(GpuSampleState state) {
+    switch (state) {
+        case GpuSampleState::Unsupported: return "unsupported";
+        case GpuSampleState::Missing: return "missing";
+        case GpuSampleState::Valid: return "valid";
+        case GpuSampleState::Disjoint: return "disjoint";
+        case GpuSampleState::Invalid: return "invalid";
+        case GpuSampleState::Stale: return "stale";
+    }
+    return "unsupported";
+}
+
+// A valid GPU sample older than this many frames is stale. The timer retires results about two
+// frames after they are issued, so 8 leaves room for a busy ring without trusting old data.
+inline constexpr uint64_t kGpuSampleMaxAgeFrames = 8;
+
 struct FrameTelemetry {
     double cpuFrameMs = 0.0;       // CPU submission time of the previous frame
-    double gpuFrameMs = -1.0;      // GPU time; negative = not available
-    double presentMs = -1.0;       // present/vsync interval; negative = not available
+    // GPU time of the latest sample, in ms. Set by the renderer only, and only when gpuState is Valid;
+    // otherwise negative. Nothing else may write this field, so an unverified value cannot reach
+    // the controller.
+    double gpuFrameMs = -1.0;
+    GpuSampleState gpuState = GpuSampleState::Unsupported;
+    uint64_t gpuSampleFrame = 0;   // frame index of the sample behind gpuState
+    // Present/vsync interval. Telemetry only: it is the display rate, not a cost, and the controller
+    // does not use it.
+    double presentMs = -1.0;       // negative = not available
     uint64_t frameIndex = 0;
     ThermalState thermal = ThermalState::Unknown;
 };
@@ -143,6 +177,8 @@ struct QualityDecision {
     // contact occlusion degrades gracefully rather than vanishing.
     bool reducedSsao = false;
     const char* reason = "steady";
+    // Which measurement drove this decision: "gpu" (a valid GPU sample), "cpu" (fallback) or "none".
+    const char* frameTimeSource = "none";
 };
 
 class AdaptiveController {
