@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -7,6 +8,7 @@
 #include "rendering/material.hpp"
 #include "rendering/procedural.hpp"
 #include "assets/asset_database.hpp"
+#include "platform/file_system.hpp"
 #include "test_framework.hpp"
 
 using namespace burhan;
@@ -238,6 +240,81 @@ TEST(bart_spatial_reconstruction_is_deterministic_and_measures_quality) {
     const ImageMetrics gradientMetrics = imageMetrics(gradient.data(), gradientUp.data(), 64, 64, 4);
     EXPECT_TRUE(gradientMetrics.mse <
                 imageMetrics(gradient.data(), nearest.data(), 64, 64, 4).mse);
+}
+
+// P2-BART-2.4: the linear-HDR reference must keep highlights above 1.0 (the shader no longer clamps
+// them) while staying bounded and deterministic.
+TEST(bart_spatial_reference_preserves_highlights_above_one) {
+    // A bright 8x8 patch (HDR value 4.0) on a mid-grey field, reconstructed from a 4x-smaller source.
+    const int sw = 8;
+    const int sh = 8;
+    std::vector<float> source(static_cast<size_t>(sw) * sh * 3u, 0.5f);
+    for (int y = 2; y < 6; ++y) {
+        for (int x = 2; x < 6; ++x) {
+            const size_t o = (static_cast<size_t>(y) * sw + x) * 3u;
+            source[o + 0] = source[o + 1] = source[o + 2] = 4.0f;
+        }
+    }
+    // Without sharpening, the filter must not overshoot the brightest source texel (4.0): the
+    // cross-neighbourhood clamp bounds it. The old [0,1] clamp would cap the peak at 1.0 instead.
+    const std::vector<float> plain = upscaleSpatialLinear(source.data(), sw, sh, 32, 32, 0.0f);
+    float plainPeak = 0.0f;
+    for (float v : plain) {
+        plainPeak = std::max(plainPeak, v);
+    }
+    EXPECT_TRUE(plainPeak > 1.0f);
+    EXPECT_TRUE(plainPeak <= 4.0f + 1.0e-3f);
+
+    // With sharpening, the only permitted overshoot is the sharpen term amount*(color - blur), and
+    // color - blur <= 4 for non-negative input, so the peak is bounded by 4 * (1 + 0.6 * sharpness).
+    const float sharpness = 0.25f;
+    const std::vector<float> out = upscaleSpatialLinear(source.data(), sw, sh, 32, 32, sharpness);
+    EXPECT_TRUE(out.size() == static_cast<size_t>(32) * 32 * 3u);
+    float peak = 0.0f;
+    float minimum = 1.0e9f;
+    for (float v : out) {
+        peak = std::max(peak, v);
+        minimum = std::min(minimum, v);
+    }
+    EXPECT_TRUE(peak > 1.0f);
+    EXPECT_TRUE(peak <= 4.0f * (1.0f + 0.6f * sharpness) + 1.0e-3f);
+    EXPECT_TRUE(minimum >= 0.0f);
+}
+
+TEST(bart_spatial_reference_is_identity_on_flat_fields_and_deterministic) {
+    // A flat field has no edges, so reconstruction must return it unchanged at any sharpness.
+    std::vector<float> flat(static_cast<size_t>(16) * 16 * 3u, 0.0f);
+    for (size_t i = 0; i < flat.size(); i += 3) {
+        flat[i + 0] = 0.25f;
+        flat[i + 1] = 2.5f;
+        flat[i + 2] = 0.75f;
+    }
+    const std::vector<float> a = upscaleSpatialLinear(flat.data(), 16, 16, 32, 32, 1.0f);
+    const std::vector<float> b = upscaleSpatialLinear(flat.data(), 16, 16, 32, 32, 1.0f);
+    EXPECT_TRUE(a == b);
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size(); i += 3) {
+        worst = std::max(worst, std::fabs(a[i + 0] - 0.25f));
+        worst = std::max(worst, std::fabs(a[i + 1] - 2.5f));
+        worst = std::max(worst, std::fabs(a[i + 2] - 0.75f));
+    }
+    EXPECT_TRUE(worst < 1.0e-4f);
+}
+
+TEST(bart_spatial_reference_rejects_invalid_arguments) {
+    const float pixel[3] = {1.0f, 1.0f, 1.0f};
+    EXPECT_TRUE(upscaleSpatialLinear(nullptr, 1, 1, 2, 2, 0.5f).empty());
+    EXPECT_TRUE(upscaleSpatialLinear(pixel, 0, 1, 2, 2, 0.5f).empty());
+    EXPECT_TRUE(upscaleSpatialLinear(pixel, 1, 1, 0, 2, 0.5f).empty());
+}
+
+TEST(bart_spatial_shader_keeps_linear_hdr_contract) {
+    DiskFileSystem fs(BURHAN_SHADER_DIR);
+    std::string spatial;
+    EXPECT_TRUE(fs.readText("bart_spatial.frag", &spatial));
+    // The old upper clamp clipped HDR before exposure and ACES in post.frag. It must not come back.
+    EXPECT_TRUE(spatial.find("clamp(sharpened, 0.0, 1.0)") == std::string::npos);
+    EXPECT_TRUE(spatial.find("max(sharpened, vec3(0.0))") != std::string::npos);
 }
 
 TEST(bart_benchmark_reports_measured_quality_and_modelled_work_separately) {

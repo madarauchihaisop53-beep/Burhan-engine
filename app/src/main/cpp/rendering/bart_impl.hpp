@@ -40,6 +40,31 @@ inline void catmullRomWeights(float t, float* w) {
     w[3] = 0.5f * t3 - 0.5f * t2;
 }
 
+// Bilinear fetch with clamp-to-edge addressing, matching GL LINEAR filtering on a clamped sampler.
+// `u`/`v` are normalised texture coordinates; texel centres sit at (i + 0.5) / size.
+inline float bilinearClampedFloat(const float* source, int width, int height, int channel, float u,
+                                  float v) {
+    u = std::clamp(u, 0.0f, 1.0f);
+    v = std::clamp(v, 0.0f, 1.0f);
+    const float px = u * static_cast<float>(width) - 0.5f;
+    const float py = v * static_cast<float>(height) - 0.5f;
+    const float floorX = std::floor(px);
+    const float floorY = std::floor(py);
+    const float tx = px - floorX;
+    const float ty = py - floorY;
+    const int x0 = std::clamp(static_cast<int>(floorX), 0, width - 1);
+    const int x1 = std::clamp(static_cast<int>(floorX) + 1, 0, width - 1);
+    const int y0 = std::clamp(static_cast<int>(floorY), 0, height - 1);
+    const int y1 = std::clamp(static_cast<int>(floorY) + 1, 0, height - 1);
+    const auto at = [&](int x, int y) {
+        return source[(static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3u +
+                      static_cast<size_t>(channel)];
+    };
+    const float top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+    const float bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+    return top + (bottom - top) * ty;
+}
+
 inline std::vector<uint8_t> downsampleArea(const uint8_t* source, int sourceWidth, int sourceHeight,
                                            int channels, int destinationWidth, int destinationHeight) {
     std::vector<uint8_t> output(static_cast<size_t>(destinationWidth) * destinationHeight * channels, 0);
@@ -501,6 +526,98 @@ inline std::vector<uint8_t> upscaleSpatial(const uint8_t* source, int sourceWidt
                         static_cast<uint8_t>(std::lround(std::clamp(sharpened, 0.0f, 255.0f)));
                 }
             }
+        }
+    }
+    return output;
+}
+
+inline std::vector<float> upscaleSpatialLinear(const float* source, int sourceWidth, int sourceHeight,
+                                              int destinationWidth, int destinationHeight,
+                                              float sharpness) {
+    if (source == nullptr || sourceWidth <= 0 || sourceHeight <= 0 || destinationWidth <= 0 ||
+        destinationHeight <= 0) {
+        return {};
+    }
+    const float sw = static_cast<float>(sourceWidth);
+    const float sh = static_cast<float>(sourceHeight);
+    const float srcTexelX = 1.0f / sw;
+    const float srcTexelY = 1.0f / sh;
+    const float outTexelX = 1.0f / static_cast<float>(destinationWidth);
+    const float outTexelY = 1.0f / static_cast<float>(destinationHeight);
+    const float amount = detail::clamp01(sharpness) * 0.6f;
+    const auto luma = [](const float* c) { return detail::luminance(c[0], c[1], c[2]); };
+
+    std::vector<float> output(static_cast<size_t>(destinationWidth) * destinationHeight * 3u, 0.0f);
+    for (int y = 0; y < destinationHeight; ++y) {
+        for (int x = 0; x < destinationWidth; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(destinationWidth);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(destinationHeight);
+
+            // Catmull-Rom reconstruction over the 4x4 texel-centre taps (shader lines 25-48).
+            const float px = u * sw - 0.5f;
+            const float py = v * sh - 0.5f;
+            const float baseX = std::floor(px);
+            const float baseY = std::floor(py);
+            float wx[4];
+            float wy[4];
+            detail::catmullRomWeights(px - baseX, wx);
+            detail::catmullRomWeights(py - baseY, wy);
+
+            float color[3] = {0.0f, 0.0f, 0.0f};
+            for (int c = 0; c < 3; ++c) {
+                float value = 0.0f;
+                for (int ty = 0; ty < 4; ++ty) {
+                    float row = 0.0f;
+                    for (int tx = 0; tx < 4; ++tx) {
+                        const float su = (baseX + static_cast<float>(tx - 1) + 0.5f) * srcTexelX;
+                        const float sv = (baseY + static_cast<float>(ty - 1) + 0.5f) * srcTexelY;
+                        row += wx[tx] * detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, su, sv);
+                    }
+                    value += wy[ty] * row;
+                }
+                color[c] = value;
+            }
+
+            // Cross-neighbourhood clamp (shader lines 50-65): bounds ringing in source space.
+            float minColor[3];
+            float maxColor[3];
+            for (int c = 0; c < 3; ++c) {
+                const float centre = detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u, v);
+                const float xp = detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u + srcTexelX, v);
+                const float xn = detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u - srcTexelX, v);
+                const float yp = detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u, v + srcTexelY);
+                const float yn = detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u, v - srcTexelY);
+                minColor[c] = std::min(std::min(centre, std::min(xp, xn)), std::min(yp, yn));
+                maxColor[c] = std::max(std::max(centre, std::max(xp, xn)), std::max(yp, yn));
+                color[c] = std::clamp(color[c], minColor[c], maxColor[c]);
+            }
+
+            // Restrained local contrast (shader lines 67-80). The floor replaces the old [0,1] clamp:
+            // linear HDR above 1.0 is kept for the tone map; only negative light is removed.
+            if (amount > 0.0f) {
+                float blur[3];
+                for (int c = 0; c < 3; ++c) {
+                    blur[c] = (detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u + outTexelX, v) +
+                               detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u - outTexelX, v) +
+                               detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u, v + outTexelY) +
+                               detail::bilinearClampedFloat(source, sourceWidth, sourceHeight, c, u, v - outTexelY)) *
+                              0.25f;
+                }
+                float sharpened[3];
+                for (int c = 0; c < 3; ++c) {
+                    sharpened[c] = color[c] + amount * (color[c] - blur[c]);
+                }
+                // Chroma preservation: apply only the luma change to every channel.
+                const float lumaDelta = luma(sharpened) - luma(color);
+                for (int c = 0; c < 3; ++c) {
+                    color[c] = std::max(color[c] + lumaDelta, 0.0f);
+                }
+            }
+
+            const size_t offset = (static_cast<size_t>(y) * destinationWidth + x) * 3u;
+            output[offset + 0] = color[0];
+            output[offset + 1] = color[1];
+            output[offset + 2] = color[2];
         }
     }
     return output;
