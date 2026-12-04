@@ -25,7 +25,7 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 | 4. Packet plan | P2-BART-2.4 executed first. P2-BART-2.1 planned next |
 | 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 not started |
 | 6. Validation | Host, native gate, proxy shader check done. Device and GPU validation not possible here |
-| 7. Delivery | Commit and PR in progress |
+| 7. Delivery | P2-BART-2.4 committed (`60953b7`) and open as PR #6, stacked on PR #4 (`arena/13766739-burhan-engine`). Not merged. CI pending |
 
 ## Host baseline
 
