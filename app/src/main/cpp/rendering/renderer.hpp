@@ -50,7 +50,7 @@ using TextureLookup = std::function<const GpuTexture*(AssetId, TextureRole)>;
 struct RenderSettings {
     bool shadowsEnabled = true;
     int shadowMapSize = 1024;
-    // Two cascades for now: near keeps contact detail, far keeps the horizon. Tier table (P1.4).
+    // 1/2/4 cascades: near keeps contact detail, far keeps the horizon. Clamped by capabilities.
     int shadowCascades = 2;
     float shadowCascadeSplit = 0.12f;  // near cascade fraction of the shadow distance
     bool frustumCulling = true;
@@ -135,6 +135,7 @@ struct RenderStats {
     // FXAA post-chain state: whether the LDR FXAA pass actually ran this frame.
     bool fxaaApplied = false;
     bool shadowPass = false;
+    int shadowCascades = 0;  // actually active cascade count this frame
     double cpuMilliseconds = 0.0;
 };
 
@@ -316,10 +317,11 @@ private:
     GpuTexture flatNormalTexture_;
     GpuTexture defaultMetalRoughTexture_;
 
-    static constexpr int kMaxShadowCascades = 2;
+    static constexpr int kMaxShadowCascades = 4;
     ShadowMap shadowMap_[kMaxShadowCascades];
-    glm::mat4 shadowCascadeMatrices_[kMaxShadowCascades]{glm::mat4(1.0f), glm::mat4(1.0f)};
-    float shadowCascadeSplits_[kMaxShadowCascades + 1]{0.0f, 0.0f, 0.0f};
+    glm::mat4 shadowCascadeMatrices_[kMaxShadowCascades]{glm::mat4(1.0f), glm::mat4(1.0f),
+                                                         glm::mat4(1.0f), glm::mat4(1.0f)};
+    float shadowCascadeSplits_[kMaxShadowCascades + 1]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     int shadowCascadeCount_ = 0;
 
     // HDR scene target + the post pass that resolves it to the window. The renderer falls back to

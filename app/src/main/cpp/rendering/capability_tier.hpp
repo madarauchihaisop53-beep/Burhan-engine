@@ -23,10 +23,12 @@ struct CapabilityClamp {
     int pointLightsTo = 0;
     int msaaSamplesFrom = 0;
     int msaaSamplesTo = 0;
+    int shadowCascadesFrom = 0;
+    int shadowCascadesTo = 0;
 
     bool any() const {
         return shadowsDisabled || shadowMapSizeFrom != 0 || pointLightsFrom != 0 ||
-               msaaSamplesFrom != 0;
+               msaaSamplesFrom != 0 || shadowCascadesFrom != 0;
     }
     std::string describe() const;
 };

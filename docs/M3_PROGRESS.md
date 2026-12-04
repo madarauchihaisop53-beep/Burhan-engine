@@ -387,7 +387,7 @@ Acceptance: 163 host cases, 0 failures; `pbr_shader_applies_a_spot_cone` and
 `renderer_stages_spot_direction_and_cone`; isolation gate green.
 Evidence: TSan/ASan (see integration log). No device test.
 
-P1.4 evidence, for reference: 161/161 host; TSan 161/161; ASan+UBSan+LSan 161/161. No device test.
+P1.4 evidence, for reference: 161/161 host at landing; 193/193 after the 2026-12-03 increment (see §4p). No device test.
 
 ## 4o. P1.7 — PBR shader variants (landed 2026-12-02)
 `pbr.frag` now uses `HAS_BASE_COLOR_TEX`, `HAS_NORMAL_TEX`, `HAS_METAL_ROUGH_TEX` and
@@ -426,3 +426,39 @@ matrices, light arrays, sampler units), which is intentional: those are the next
 
 Acceptance: 168 host cases, 0 failures; block tests in `test_rhi.cpp` and `test_renderer.cpp`;
 isolation gate green; TSan/ASan in verification log. No device test.
+
+## 4p. P1.4 — four cascades and texel snapping (landed 2026-12-03)
+`kMaxShadowCascades` is now 4. `RenderSettings::shadowCascades` (default 2) still requests 1–4; the
+capability tier clamps the request to the device sampler budget (material samplers 0–3 are fixed;
+units 4–7 are the shadow cascades) and records the clamp in `CapabilityClamp`
+(`shadowCascadesFrom`/`shadowCascadesTo`). Six texture units clamp a 4-cascade request to 2
+cascades (and the point-light budget to 0); sixteen units keep 4 cascades and 8 point lights. The
+active shadow samplers are also deducted from the point-light budget, so a 4-cascade request can
+never silently over-subscribe a small device.
+
+Split scheme: two cascades keep the original practical split
+(`near + range * shadowCascadeSplit`, the 2026-12-02 image is unchanged). Three and four cascades
+blend 75% logarithmic (`nearZ * (farZ / nearZ)^p`) with 25% uniform (`nearZ + range * p`) at each
+slice boundary — logarithmic keeps resolution near the camera where contact detail lives, the
+uniform term protects the far slices. `shadowCascadeSplit` is retained only for the 2-cascade path.
+
+`ShadowMap::lightMatrix` gained an optional `snapResolution`: the light-view translation is
+snapped to whole shadow-map texels before the matrix is returned, so the projected texel grid no
+longer drifts sub-texel as the camera translates (classic shadow crawl). The renderer requests
+snapping at `settings_.shadowMapSize`; `snapResolution = 0` keeps the unsnapped path. This snaps
+the view translation only — a slice sphere that grows continuously still rescales the grid, so the
+increment reduces translation-induced sub-texel drift; it does not re-quantise the projection scale.
+No device shimmer was measured.
+
+The opaque pass binds cascades on sampler units 4–7 (`uShadowTex` … `uShadowTex3`), uploads
+`uShadowCascadeCount`, `uShadowSplit`/`uShadowSplit1`/`uShadowSplit2`, the four light matrices
+(dummy-filled from cascade 0 when a cascade is absent) and reports `stats.shadowCascades`
+(0 when shadows are off). `pbr.frag` picks the cascade per fragment from view depth against the
+three split uniforms; single-cascade devices clamp to cascade 0 cleanly.
+
+Acceptance: 193 host cases, 0 failures (was 190); new tests cover the capability clamp (6 units →
+2 cascades / 0 point lights; 16 units → 4 cascades / 8 point lights), the four-cascade render path,
+and light-matrix texel-snap stability (x/y/w rows stable under camera translation; snapped vs
+unsnapped projections differ for an off-center box). GL isolation gate green. No device test;
+anocost/peter-panning still unverified. Sanitizer runs: see the verification log and integration
+log.

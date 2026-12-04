@@ -776,18 +776,112 @@ TEST(capability_tier_leaves_a_capable_device_untouched) {
 TEST(capability_tier_clamps_point_lights_to_the_sampler_budget) {
     RenderSettings settings;
     settings.maxPointLights = 8;
+    settings.shadowCascades = 2;
     std::string notes;
-    // Six texture units minus the four material samplers leaves room for two lights.
+    // Six texture units minus four material samplers minus two shadow cascades leaves no light.
     const CapabilityClamp clamp = applyCapabilityTier(tierCaps(2048, 6, true), &settings, &notes);
-    EXPECT_TRUE(settings.maxPointLights == 2);
-    EXPECT_TRUE(clamp.pointLightsFrom == 8 && clamp.pointLightsTo == 2);
-    EXPECT_TRUE(clamp.describe().find("point lights 8 -> 2") != std::string::npos);
-    // The material samplers are never sacrificed to make room for lights.
+    EXPECT_TRUE(settings.maxPointLights == 0);
+    EXPECT_TRUE(clamp.pointLightsFrom == 8 && clamp.pointLightsTo == 0);
+    EXPECT_TRUE(clamp.describe().find("point lights 8 -> 0") != std::string::npos);
+    // A device with room for lights gets them, and the material samplers are never sacrificed.
+    RenderSettings roomy;
+    roomy.maxPointLights = 8;
+    roomy.shadowCascades = 1;
+    notes.clear();
+    applyCapabilityTier(tierCaps(2048, 16, true), &roomy, &notes);
+    EXPECT_TRUE(roomy.maxPointLights == 8);
     RenderSettings starved;
     starved.maxPointLights = 8;
     notes.clear();
     applyCapabilityTier(tierCaps(2048, 3, true), &starved, &notes);
     EXPECT_TRUE(starved.maxPointLights == 0);
+}
+
+TEST(capability_tier_clamps_shadow_cascades_to_sampler_budget) {
+    RenderSettings settings;
+    settings.shadowCascades = 4;
+    std::string notes;
+    // 4 material samplers + 4 cascades needs 8 units; 6 units can only carry 2 cascades.
+    const CapabilityClamp clamp = applyCapabilityTier(tierCaps(2048, 6, true), &settings, &notes);
+    EXPECT_TRUE(settings.shadowCascades == 2);
+    EXPECT_TRUE(clamp.shadowCascadesFrom == 4 && clamp.shadowCascadesTo == 2);
+    EXPECT_TRUE(clamp.any());
+    EXPECT_TRUE(notes.find("shadow cascades 4 -> 2") != std::string::npos);
+
+    RenderSettings capable;
+    capable.shadowCascades = 4;
+    notes.clear();
+    const CapabilityClamp none = applyCapabilityTier(tierCaps(2048, 16, true), &capable, &notes);
+    EXPECT_TRUE(capable.shadowCascades == 4);
+    EXPECT_TRUE(none.shadowCascadesFrom == 0);
+}
+
+TEST(renderer_supports_four_shadow_cascades_with_stable_splits) {
+    rhi::NullDevice device;
+    Renderer renderer;
+    renderer.setViewport(320, 240);
+    RenderSettings settings;
+    settings.shadowCascades = 4;
+    renderer.setSettings(settings);
+    std::string error;
+    EXPECT_TRUE(renderer.initialize(device, sourceProviderFromDisk(), &error));
+    Camera camera;
+    camera.setViewport(320, 240);
+    camera.setPerspective(60.0f, 0.1f, 200.0f);
+    camera.setOrbit(glm::vec3(0.0f), 6.0f, 25.0f, 15.0f);
+    PbrMaterial material;
+    renderer.beginFrame();
+    DrawItem item;
+    item.mesh = &renderer.cubeMesh();
+    item.material = &material;
+    renderer.submit(item);
+    DirectionalLight sun;
+    const RenderStats stats = renderer.render(camera, sun, {}, nullptr);
+    EXPECT_TRUE(stats.shadowPass);
+    EXPECT_TRUE(stats.shadowCascades == 4);
+    auto* commands = dynamic_cast<rhi::NullCmdList*>(renderer.commandList());
+    EXPECT_TRUE(commands != nullptr);
+    // One depth clear per cascade.
+    EXPECT_TRUE(countEvents(commands->events(), "clear:2") == 4);
+    EXPECT_TRUE(countEvents(commands->events(), "draw-triangles:") >= 4);
+    renderer.shutdown();
+}
+
+TEST(shadow_light_matrix_texel_snap_is_stable) {
+    AABB box;
+    box.min = glm::vec3(-5.0f);
+    box.max = glm::vec3(5.0f);
+    box.valid = true;
+    const glm::vec3 lightDir = glm::normalize(glm::vec3(-0.4f, -0.8f, -0.3f));
+    const glm::mat4 a = ShadowMap::lightMatrix(box, lightDir, 1024);
+    // A sub-texel camera shift must leave the shadow sampling grid identical in x/y. Light-space
+    // depth (row 2, including the w translation) legitimately changes as the box moves.
+    AABB shifted = box;
+    shifted.min += glm::vec3(0.0001f);
+    shifted.max += glm::vec3(0.0001f);
+    const glm::mat4 b = ShadowMap::lightMatrix(shifted, lightDir, 1024);
+    bool gridStable = true;
+    for (int c = 0; c < 4; ++c) {
+        for (int r : {0, 1, 3}) {
+            if (std::abs(a[c][r] - b[c][r]) > 1e-7f) gridStable = false;
+        }
+    }
+    EXPECT_TRUE(gridStable);
+    // Unsnapped keeps the old behavior. An off-center box produces a different light-space origin,
+    // so the snapped projection must differ from the free one.
+    AABB offCenter;
+    offCenter.min = glm::vec3(-5.0f, -5.0f, -5.0f);
+    offCenter.max = glm::vec3(5.0f, 10.0f, 5.0f);
+    offCenter.valid = true;
+    const glm::mat4 snappedOff = ShadowMap::lightMatrix(offCenter, lightDir, 1024);
+    const glm::mat4 unsnappedOff = ShadowMap::lightMatrix(offCenter, lightDir, 0);
+    bool anyDifference = false;
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            if (std::abs(snappedOff[c][r] - unsnappedOff[c][r]) > 1e-7f) anyDifference = true;
+        }
+    }
+    EXPECT_TRUE(anyDifference);
 }
 
 TEST(renderer_hdr_target_uses_rgba16f_and_post_resolves_it) {
@@ -970,7 +1064,12 @@ TEST(pbr_shader_selects_near_or_far_cascade) {
     std::string source;
     EXPECT_TRUE(fs.readText("pbr.frag", &source));
     EXPECT_TRUE(source.find("uShadowTexFar") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowTex2") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowTex3") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowCascadeCount") != std::string::npos);
     EXPECT_TRUE(source.find("uShadowSplit") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowSplit1") != std::string::npos);
+    EXPECT_TRUE(source.find("uShadowSplit2") != std::string::npos);
     EXPECT_TRUE(source.find("viewDepth < uShadowSplit") != std::string::npos);
 }
 

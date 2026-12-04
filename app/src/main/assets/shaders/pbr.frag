@@ -54,13 +54,22 @@ uniform int uHasNormalTex;
 uniform int uHasMetalRoughTex;
 uniform int uHasEmissiveTex;
 
+// Up to four cascades. uShadowTex/uShadowTexFar are kept as the first two cascades for
+// compatibility with the original 2-cascade path; the full arrays drive 3/4-cascade modes.
 uniform sampler2DShadow uShadowTex;
 uniform sampler2DShadow uShadowTexFar;
+uniform sampler2DShadow uShadowTex2;
+uniform sampler2DShadow uShadowTex3;
 uniform mat4 uShadowMatrix;
 uniform mat4 uShadowMatrixFar;
+uniform mat4 uShadowMatrix2;
+uniform mat4 uShadowMatrix3;
 uniform int uShadowEnabled;
+uniform int uShadowCascadeCount;
 uniform float uShadowTexelSize;
-uniform float uShadowSplit;  // view-space depth where the far cascade takes over
+uniform float uShadowSplit;   // near cascade end / cascade 1 start
+uniform float uShadowSplit1;  // cascade 1 end / cascade 2 start
+uniform float uShadowSplit2;  // cascade 2 end / cascade 3 start
 
 uniform int uPointLightCount;
 uniform vec4 uPointLightPos[8];        // xyz = position, w = range
@@ -124,11 +133,25 @@ float shadowVisibility(vec3 normal, vec3 lightDir, float viewDepth) {
     if (uShadowEnabled == 0) {
         return 1.0;
     }
-    // The near cascade carries contact detail; the far cascade covers the rest of the frustum.
+    // Each cascade owns a view-depth interval [split[i], split[i+1]). The near cascade carries
+    // contact detail; the last cascade is the safety net for the horizon. The 2-cascade path keeps
+    // the original single-split comparison so its image is unchanged.
+    if (uShadowCascadeCount <= 1) {
+        return shadowTap(uShadowTex, uShadowMatrix, normal, lightDir, vWorldPos);
+    }
     if (viewDepth < uShadowSplit) {
         return shadowTap(uShadowTex, uShadowMatrix, normal, lightDir, vWorldPos);
     }
-    return shadowTap(uShadowTexFar, uShadowMatrixFar, normal, lightDir, vWorldPos);
+    if (uShadowCascadeCount == 2) {
+        return shadowTap(uShadowTexFar, uShadowMatrixFar, normal, lightDir, vWorldPos);
+    }
+    if (viewDepth < uShadowSplit1) {
+        return shadowTap(uShadowTexFar, uShadowMatrixFar, normal, lightDir, vWorldPos);
+    }
+    if (uShadowCascadeCount == 3 || viewDepth < uShadowSplit2) {
+        return shadowTap(uShadowTex2, uShadowMatrix2, normal, lightDir, vWorldPos);
+    }
+    return shadowTap(uShadowTex3, uShadowMatrix3, normal, lightDir, vWorldPos);
 }
 
 // Analytic approximation of the split-sum environment BRDF (Karis, "Physically Based Shading

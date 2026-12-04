@@ -1082,18 +1082,37 @@ const bart::PerceptualDecision& Renderer::perceptualFor(size_t index) const {
 
 void Renderer::computeShadowCascades(const Camera& camera, const glm::vec3& lightDirection,
                                      const AABB& sceneBounds) {
-    // Practical split: a near slice of the view frustum plus the rest. The near cascade gets the
-    // contact detail; the far cascade covers the horizon.
-    const float nearZ = camera.nearZ();
-    const float farZ = camera.farZ();
-    const float split = nearZ + (farZ - nearZ) * std::clamp(settings_.shadowCascadeSplit, 0.01f, 0.5f);
+    // Practical split scheme (Zhang et al.): blend a logarithmic split (good near the camera) and
+    // a uniform split (good for the horizon). `shadowCascadeSplit` is retained as the near-cascade
+    // control so the original 2-cascade image is preserved: for 2 cascades this produces exactly
+    // the previous linear split.
+    const float nearZ = std::max(0.01f, camera.nearZ());
+    const float farZ = std::max(nearZ + 0.01f, camera.farZ());
+    const float range = farZ - nearZ;
+    const float ratio = farZ / nearZ;
+    const int count = std::clamp(shadowCascadeCount_, 1, kMaxShadowCascades);
     shadowCascadeSplits_[0] = nearZ;
-    shadowCascadeSplits_[1] = shadowCascadeCount_ > 1 ? split : farZ;
-    shadowCascadeSplits_[2] = farZ;
+    shadowCascadeSplits_[count] = farZ;
+    if (count == 1) {
+        shadowCascadeSplits_[1] = farZ;
+    } else if (count == 2) {
+        const float split = nearZ + range * std::clamp(settings_.shadowCascadeSplit, 0.01f, 0.5f);
+        shadowCascadeSplits_[1] = std::clamp(split, nearZ + 0.01f, farZ - 0.01f);
+        shadowCascadeSplits_[2] = farZ;
+    } else {
+        for (int cascade = 1; cascade < count; ++cascade) {
+            const float p = static_cast<float>(cascade) / static_cast<float>(count);
+            const float logSplit = nearZ * std::pow(ratio, p);
+            const float uniformSplit = nearZ + range * p;
+            // Bias toward the log split: near-camera contact shadows are what users notice.
+            shadowCascadeSplits_[cascade] =
+                std::clamp(0.75f * logSplit + 0.25f * uniformSplit, nearZ + 0.01f, farZ - 0.01f);
+        }
+    }
 
     const glm::vec3 dir = glm::length(lightDirection) > 1e-5f ? glm::normalize(lightDirection)
                                                               : glm::vec3(0.0f, -1.0f, 0.0f);
-    for (int cascade = 0; cascade < shadowCascadeCount_; ++cascade) {
+    for (int cascade = 0; cascade < count; ++cascade) {
         // A sphere around the cascade's depth slice is rotation-invariant, so the light box does
         // not swim as the camera turns. It is a little conservative, and it is stable.
         const float sliceNear = shadowCascadeSplits_[cascade];
@@ -1105,11 +1124,12 @@ void Renderer::computeShadowCascades(const Camera& camera, const glm::vec3& ligh
         box.max = center + glm::vec3(radius);
         box.valid = true;
         // The far cascade is the safety net for occluders outside the view slices.
-        if (cascade == shadowCascadeCount_ - 1 && sceneBounds.valid) {
+        if (cascade == count - 1 && sceneBounds.valid) {
             box.grow(sceneBounds.min);
             box.grow(sceneBounds.max);
         }
-        shadowCascadeMatrices_[cascade] = ShadowMap::lightMatrix(box, dir);
+        shadowCascadeMatrices_[cascade] =
+            ShadowMap::lightMatrix(box, dir, settings_.shadowMapSize);
     }
     // Keep the single-matrix API meaningful for tests and debug views.
     frameLightMatrix_ = shadowCascadeMatrices_[0];
@@ -1212,10 +1232,9 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         spotAngles[i] = glm::vec4(-1.0f, -1.0f, 0.0f, 0.0f);
     }
     if (settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid()) {
-        // Shadow samplers live on units 4-5; material samplers use 0-3.
-        cmdList_->bindTexture(4, shadowMap_[0].depth());
-        if (shadowCascadeCount_ > 1) {
-            cmdList_->bindTexture(5, shadowMap_[1].depth());
+        // Shadow samplers live on units 4-7; material samplers use 0-3.
+        for (int cascade = 0; cascade < shadowCascadeCount_ && cascade < kMaxShadowCascades; ++cascade) {
+            cmdList_->bindTexture(4 + cascade, shadowMap_[cascade].depth());
         }
     }
 
@@ -1240,12 +1259,20 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
 
     auto applyFrame = [&](Shader& target) {
         target.setMat4(*device_, "uViewProj", camera.viewProjectionMatrix());
-        target.setMat4(*device_, "uShadowMatrix", lightMatrix);
+        target.setMat4(*device_, "uShadowMatrix", shadowCascadeMatrices_[0]);
         target.setInt(*device_, "uShadowEnabled", settings_.shadowsEnabled && sun.castShadow ? 1 : 0);
+        target.setInt(*device_, "uShadowCascadeCount", shadowCascadeCount_);
         target.setFloat(*device_, "uShadowTexelSize",
                         1.0f / static_cast<float>(std::max(1, shadowMap_[0].size())));
         target.setFloat(*device_, "uShadowSplit", shadowCascadeSplits_[1]);
-        target.setMat4(*device_, "uShadowMatrixFar", shadowCascadeMatrices_[1]);
+        target.setFloat(*device_, "uShadowSplit1", shadowCascadeSplits_[2]);
+        target.setFloat(*device_, "uShadowSplit2", shadowCascadeSplits_[3]);
+        target.setMat4(*device_, "uShadowMatrixFar",
+                       shadowCascadeCount_ > 1 ? shadowCascadeMatrices_[1] : shadowCascadeMatrices_[0]);
+        target.setMat4(*device_, "uShadowMatrix2",
+                       shadowCascadeCount_ > 2 ? shadowCascadeMatrices_[2] : shadowCascadeMatrices_[0]);
+        target.setMat4(*device_, "uShadowMatrix3",
+                       shadowCascadeCount_ > 3 ? shadowCascadeMatrices_[3] : shadowCascadeMatrices_[0]);
         target.setInt(*device_, "uPointLightCount", lightCount);
         if (lightCount > 0) {
             target.setVec4Array(*device_, "uPointLightPos[0]", positions, lightCount);
@@ -1259,6 +1286,8 @@ void Renderer::drawOpaquePass(const Camera& camera, const DirectionalLight& sun,
         target.setInt(*device_, "uEmissiveTex", 3);
         target.setInt(*device_, "uShadowTex", 4);
         target.setInt(*device_, "uShadowTexFar", 5);
+        target.setInt(*device_, "uShadowTex2", 6);
+        target.setInt(*device_, "uShadowTex3", 7);
     };
 
     for (size_t index = 0; index < drawList_.size(); ++index) {
@@ -1519,6 +1548,7 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     frameUseShadows_ = settings_.shadowsEnabled && sun.castShadow && shadowMap_[0].valid();
     frameStats_ = &stats;
     stats.shadowPass = frameUseShadows_;
+    stats.shadowCascades = frameUseShadows_ ? shadowCascadeCount_ : 0;
 
     bartUseHistory_ = bartBackend_ == bart::ReconstructionBackend::Temporal &&
                       bartHistoryReady_ && bartHistoryValid_;

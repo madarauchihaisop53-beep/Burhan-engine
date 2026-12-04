@@ -78,7 +78,7 @@
         "measured shadow-zone numbers"
       ],
       "risks": [
-        "a wrongly fitted light frustum silently drops shadows \u2014 needs a conservative bounds check",
+        "a wrongly fitted light frustum silently drops shadows — needs a conservative bounds check",
         "no device in this session: host-verified only"
       ],
       "verified_at": "2026-12-01",
@@ -190,7 +190,7 @@
         "local script with the same flags"
       ],
       "risks": [
-        "doubles CI minutes; a flaky sanitizer job would be worse than none \u2014 the suite must be deterministic first (it is: 3 stable runs)"
+        "doubles CI minutes; a flaky sanitizer job would be worse than none — the suite must be deterministic first (it is: 3 stable runs)"
       ]
     },
     {
@@ -288,7 +288,7 @@
         "ADR 0002 accepted with a progress table"
       ],
       "risks": [
-        "the GlApi struct changed (one new entry point), so every TU must be rebuilt \u2014 the clean rebuild in the gate covers it"
+        "the GlApi struct changed (one new entry point), so every TU must be rebuilt — the clean rebuild in the gate covers it"
       ],
       "verified_at": "2026-12-01",
       "verification": "host x86-64 clean rebuild: 121/121 cases (114+7 RHI) with -Wall -Wextra -Wpedantic; TSan 0 warnings 121/121; ASan+UBSan 0 reports 121/121; CI run 46624981248 green on 72edaa1 (arm64 + APK). Protected paths touched under owner approval from the P0-P8 directive: CMakeLists (3 sources + test), docs/adr/0002 status."
@@ -725,18 +725,25 @@
     {
       "id": "p1-cascaded-shadows",
       "area": "rendering",
-      "title": "P1.4: two cascaded directional shadow maps",
-      "objective": "Split the view depth into near and far cascades, render one shadow map per cascade, and select the cascade per fragment. Keeps contact detail near the camera without losing the horizon.",
+      "title": "P1.4: cascaded directional shadow maps (1–4)",
+      "objective": "Split the view depth into cascades (1–4), render one shadow map per cascade, and select the cascade per fragment. Keeps contact detail near the camera without losing the horizon. Two cascades keep the original practical linear split; 3–4 cascades use a 75% log / 25% uniform blend.",
       "status": "done",
       "approval": "none",
       "blocked_reason": "",
       "owned_paths": [
         "app/src/main/cpp/rendering/renderer.cpp",
         "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/rendering/capability_tier.cpp",
+        "app/src/main/cpp/rendering/capability_tier.hpp",
+        "app/src/main/cpp/rendering/shadow_map.cpp",
+        "app/src/main/cpp/rendering/shadow_map.hpp",
         "app/src/main/assets/shaders/pbr.frag",
         "app/src/main/cpp/tests/test_renderer.cpp",
         "docs/M3_PROGRESS.md",
-        "docs/M3_MASTER_CHECKLIST.md"
+        "docs/M3_MASTER_CHECKLIST.md",
+        "docs/M3_ROADMAP.md",
+        "docs/agents/backlog.json",
+        "docs/agents/INTEGRATION_LOG.md"
       ],
       "depends_on": [
         "p1-render-graph"
@@ -747,12 +754,16 @@
           "command": "./scripts/build-host-tests.sh --run"
         },
         {
-          "what": "two shadow maps",
+          "what": "cascade storage (up to 4)",
           "command": "grep -q 'shadowMap_\\[kMaxShadowCascades\\]' app/src/main/cpp/rendering/renderer.hpp"
         },
         {
           "what": "cascade selection in shader",
           "command": "grep -q 'uShadowSplit' app/src/main/assets/shaders/pbr.frag"
+        },
+        {
+          "what": "cascade count uniform in shader",
+          "command": "grep -q 'uShadowCascadeCount' app/src/main/assets/shaders/pbr.frag"
         },
         {
           "what": "GL isolation gate",
@@ -764,16 +775,19 @@
         }
       ],
       "deliverables": [
-        "Renderer: per-cascade shadow maps, practical split, per-cascade draw",
-        "pbr.frag: near/far cascade selection by view depth",
-        "Tests: two cascades render, single-cascade limit, shader selection"
+        "Renderer: 1–4 cascades; practical 75% log / 25% uniform split for 3–4 cascades (2-cascade linear split preserved); per-cascade draw; texel-snapped light matrices",
+        "pbr.frag: 1/2/3/4-cascade selection by view depth, count-aware fallback",
+        "Capability tier: cascade count clamped to the sampler budget (6 units → 2, 16 → 4); active shadow samplers deducted from the point-light budget",
+        "Tests: capability clamp, four-cascade render path, texel-snap stability, shader selection"
       ],
       "risks": [
-        "Cascade count must respect maxTextureSize and the tier table; currently hard-capped at 2."
+        "Cascade count is clamped by the sampler budget; small-unit devices get fewer cascades (and a smaller point-light budget)",
+        "Texel snapping quantises the view translation only; projection-scale drift on growing slice spheres is unaddressed — device shimmer unverified",
+        "Far cascade grows over scene bounds; peter-panning unverified on device"
       ],
-      "notes": "Approved 2026-12-02 under the continuous-execution protocol.",
-      "verified_at": "2026-12-02",
-      "verification": "Host x86-64 clean rebuild 161/161; TSan 161/161; ASan+UBSan+LSan 161/161; two-cascade and single-cascade renderer tests; GL isolation gate green. No device test."
+      "notes": "Approved 2026-12-02 under the continuous-execution protocol. Extended 2026-12-03: 1–4 cascades, practical log/uniform splits, texel-snapped light matrices, capability-tier clamp.",
+      "verified_at": "2026-12-03",
+      "verification": "Host x86-64 clean rebuild 193/193 (was 190/190). TSan: 193/193, 0 warnings. ASan+UBSan with detect_leaks=1: 193/193, 0 reports. Capability-clamp (6 texture units → 2 cascades / 0 point lights; 16 units → 4 cascades / 8 point lights), four-cascade render path and texel-snap stability tests pass. GL isolation gate green; policy gate green. No device test."
     },
     {
       "id": "p1-spot-lights",
@@ -1015,7 +1029,7 @@
     {
       "id": "p1-bart",
       "area": "rendering",
-      "title": "P1.9: BART \u2014 BURHAN ADAPTIVE REALITY TECHNOLOGY",
+      "title": "P1.9: BART — BURHAN ADAPTIVE REALITY TECHNOLOGY",
       "objective": "Ship a dedicated adaptive graphics milestone that maximises practical perceived visual quality across hardware by adapting rendering resolution, geometry detail, reconstruction and resource cost to measured GPU capability, memory, frame time and thermal state. Not Bloom and not BART-99. Preserve P1.1-P1.8 behaviour and the MSAA/sRGB subphase.",
       "status": "done",
       "approval": "none",

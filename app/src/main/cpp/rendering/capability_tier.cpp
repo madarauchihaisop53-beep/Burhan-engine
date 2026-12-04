@@ -47,6 +47,13 @@ std::string CapabilityClamp::describe() const {
         text += "MSAA " + std::to_string(msaaSamplesFrom) + "x -> " +
                 std::to_string(msaaSamplesTo) + "x";
     }
+    if (shadowCascadesFrom != 0) {
+        if (!text.empty()) {
+            text += "; ";
+        }
+        text += "shadow cascades " + std::to_string(shadowCascadesFrom) + " -> " +
+                std::to_string(shadowCascadesTo);
+    }
     return text;
 }
 
@@ -94,7 +101,33 @@ CapabilityClamp applyCapabilityTier(const rhi::Capabilities& capabilities, Rende
         }
     }
 
-    const int lightBudget = std::max(0, capabilities.maxTextureUnits - kMaterialTextureUnits);
+    // Shadow cascades live on sampler units 4-7, so the device must have material samplers plus
+    // one unit per cascade. Never raise the requested count; clamp down to the supported set.
+    if (capabilities.maxTextureUnits > 0 && settings->shadowCascades > 1) {
+        const int cascadeBudget = std::max(1, capabilities.maxTextureUnits - kMaterialTextureUnits);
+        int allowed = 1;
+        for (int candidate : {4, 2, 1}) {
+            if (candidate <= cascadeBudget && candidate <= settings->shadowCascades) {
+                allowed = candidate;
+                break;
+            }
+        }
+        if (allowed != settings->shadowCascades) {
+            const int requested = settings->shadowCascades;
+            settings->shadowCascades = allowed;
+            clamp.shadowCascadesFrom = requested;
+            clamp.shadowCascadesTo = allowed;
+            appendLine(notes, "capability tier: shadow cascades " + std::to_string(requested) +
+                                  " -> " + std::to_string(allowed) + " (texture units)");
+        }
+    }
+
+    // Lights share sampler units with the active shadow cascades (units 4-7). Account for both so
+    // a 4-cascade request on a small device cannot silently over-subscribe the sampler budget.
+    const int shadowSamplers =
+        settings->shadowsEnabled ? std::max(1, settings->shadowCascades) : 0;
+    const int lightBudget =
+        std::max(0, capabilities.maxTextureUnits - kMaterialTextureUnits - shadowSamplers);
     if (capabilities.maxTextureUnits > 0 && settings->maxPointLights > lightBudget) {
         const int requested = settings->maxPointLights;
         settings->maxPointLights = lightBudget;
