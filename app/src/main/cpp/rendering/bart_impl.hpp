@@ -244,6 +244,8 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
     decision.reducedShadows = toggles_.hardwareOptimization && (thermalThrottle || scale < 0.75f);
     decision.reducedPost = toggles_.hardwareOptimization &&
                            (thermal == ThermalState::Critical || scale < 0.65f);
+    decision.reducedSsao = toggles_.hardwareOptimization &&
+                           (thermal == ThermalState::Critical || scale < 0.65f);
     decision.temporalHistoryValid = toggles_.temporalReconstruction &&
                                     (telemetry.frameIndex == lastFrameIndex_ + 1 || lastFrameIndex_ == 0) &&
                                     !thermalThrottle;

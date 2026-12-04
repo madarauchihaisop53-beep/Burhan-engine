@@ -49,6 +49,10 @@ uniform sampler2D uBaseColorTex;
 uniform sampler2D uNormalTex;
 uniform sampler2D uMetalRoughTex;
 uniform sampler2D uEmissiveTex;
+// SSAO (P1.10): full-scene-resolution filtered AO in r. Bound on unit 8 when the AO pass ran this
+// frame; uAoEnabled is 0 otherwise, in which case the multiply is skipped entirely.
+uniform sampler2D uAoTex;
+uniform int uAoEnabled;
 uniform int uHasBaseColorTex;
 uniform int uHasNormalTex;
 uniform int uHasMetalRoughTex;
@@ -252,6 +256,10 @@ void main() {
     vec3 ambientDiffuse = envRadiance * albedo * (1.0 - metallic);
     vec3 ambientSpecular = envRadiance * (f0 * envBrdf.x + envBrdf.y);
     vec3 ambient = ambientDiffuse + ambientSpecular;
+    if (uAoEnabled == 1) {
+        // Occlusion modulates ambient only: direct and emissive light are unaffected.
+        ambient *= texture(uAoTex, vUv).r;
+    }
     vec3 emissive = uEmissiveFactor.rgb;
 #if HAS_EMISSIVE_TEX
     emissive *= texture(uEmissiveTex, vUv).rgb;

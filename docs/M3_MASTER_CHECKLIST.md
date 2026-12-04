@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-03 (P1.9 BART adaptive graphics landed with MSAA/sRGB subphase; P0 complete except owner-gated reflection/binary format).
+Last update: 2026-12-02 (P1.10 SSAO implementation landed, host-verified; P1.9 BART adaptive graphics landed with MSAA/sRGB subphase; P0 complete except owner-gated reflection/binary format — P0.3/P0.4 remain unfinished).
 
 ## 1. Reading this correctly
 
@@ -71,6 +71,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | P1.7 | Shader variants (≤6 for PBR) | ✅ 2026-12-02 | 16-entry lazy PBR variant cache keyed by texture-presence mask; per-variant frame uniforms; 164/164 host | variant keyed by features; compile count asserted | P1.1 |
 | P1.8 | Uniform blocks (frame/view/material/object) | ✅ 2026-12-03 | std140 frame (112 B), material (48 B), object (128 B) blocks; one frame upload + one material + one object upload per draw; 168/168 host | GL maps to UBO entry points, null backend enforces ranges; block upload counts asserted | P0.2 |
 | P1.9 | BART — adaptive reality technology | ◐ | adaptive frame-time/thermal controller, capability tiers, real perceptual LOD generation, spatial reconstruction + experimental temporal path, role-aware sRGB/linear uploads, native reconstruction pass, MSAA resolve, engine telemetry; 188/188 host, TSan/ASan clean | physical-device frame-time/thermal/visual A/B evidence on Galaxy A17 5G and at least one higher-tier device; measured GPU/bandwidth where available | P1.2, P1.8 |
+| P1.10 (directive) | SSAO — depth-only pass, tier toggle, measured cost | ◐ | implementation + tier toggle + BART reduction landed and host-verified (205/205, TSan/ASan clean); no measured GPU cost, no device visual evidence | depth-only pass (done), tier toggle (done), measured cost (pending device runs, see [SSAO.md](SSAO.md) §7 checklist) | P1.1 |
 | P1.10 | IBL / environment map | ✲ | flat sky colour | one HDR env map, roughness-based mip selection | P1.2 |
 
 ## 6. P2 — Scalable world and scene technology
@@ -91,7 +92,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P3.1 | SSAO | ✲ | — | depth-only pass, tier toggle, measured cost | P1.1 |
+| P3.1 | SSAO | ◐ | delivered as directive P1.10 — see above; remaining: measured cost on device | depth-only pass (done), tier toggle (done), measured cost (pending) | P1.1 |
 | P3.2 | TAA (or FXAA fallback) | ✲ | — | stable image on camera motion (capture evidence) | P1.2 |
 | P3.3 | SSR / planar reflections | ✲ | — | tier toggle; no NaN/black-frame regression | P1.1 |
 | P3.4 | Volumetric lighting / god rays | ✲ | — | budgeted at Tier 2+, skipped at Tier 0 | P1.2 |
@@ -211,6 +212,7 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 
 | Date | Slice | Result |
 | --- | --- | --- |
+| 2026-12-02 | P1.10 SSAO (directive numbering) | depth-only prepass + half-res view-space AO (cosine kernel, depth-derived normals, hash rotation) + full-res bilateral upsample; ambient-only compositing in pbr.frag; Low/Medium/High (8/16/32 taps), BART one-tier reduction, 9-sampler/depth-texture capability gate; toggle + telemetry; 205/205 host, TSan 205/205, ASan+UBSan 205/205; isolation gate green; no device test, no measured GPU cost, no visual sign-off |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
 | 2026-12-04 | P1.4 cascaded shadows (increment) | 1–4 cascades (75/25 log/uniform splits for 3–4; 2-cascade practical split preserved), texel-snapped light matrices, capability-tier cascade clamp, point-light budget net of shadow samplers; 193/193 host, TSan 193/193, ASan+UBSan 193/193; device evidence still missing |

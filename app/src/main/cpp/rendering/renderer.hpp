@@ -3,6 +3,8 @@
 // Frame structure:
 //   1. sky gradient (fullscreen triangle, depth-off)
 //   2. directional shadow pass into a depth map
+//   2b. SSAO depth prepass (depth-only) + AO generation and bilateral upsample — only when SSAO is
+//       enabled and the HDR target exists; the opaque pass then scales its ambient term by AO
 //   3. opaque PBR pass (metallic/roughness, normal mapping, point lights, PCF shadows)
 //   4. editor grid + world axes
 //   5. selection bounds + transform gizmo overlay
@@ -26,6 +28,7 @@
 #include "rhi/render_graph.hpp"
 #include "rhi/rhi.hpp"
 #include "rendering/bart.hpp"
+#include "rendering/ssao.hpp"
 #include "rendering/material.hpp"
 #include "rendering/mesh.hpp"
 #include "rendering/shader.hpp"
@@ -66,6 +69,16 @@ struct RenderSettings {
     float fxaaSubpixel = 0.75f;
     float fxaaEdgeThreshold = 0.166f;
     float fxaaEdgeThresholdMin = 0.0833f;
+    // P1.10 SSAO: screen-space ambient occlusion. `ssaoEnabled` is the master toggle; quality 0 =
+    // auto (the capability tier picks Low/Medium/High from the sampler budget and records it),
+    // 1 = Low (8 taps), 2 = Medium (16 taps), 3 = High (32 taps). AO is multiplied into the
+    // ambient term only, and the pass pair degrades gracefully: a device without a depth texture
+    // (or below nine sampler units) disables SSAO entirely rather than failing the frame.
+    bool ssaoEnabled = true;
+    int ssaoQuality = 0;
+    float ssaoRadius = 0.5f;
+    float ssaoStrength = 0.6f;
+    float ssaoBias = 0.025f;
     float exposure = 1.0f;
     float ambientIntensity = 0.35f;
     // MSAA on the HDR scene target. 1 = off; 2/4 = multisample renderbuffers resolved before post.
@@ -134,6 +147,13 @@ struct RenderStats {
     int bartPerceptualShadowsCulled = 0;
     // FXAA post-chain state: whether the LDR FXAA pass actually ran this frame.
     bool fxaaApplied = false;
+    // SSAO (P1.10): whether the AO passes ran, which quality tier they used this frame (0 when
+    // disabled/unavailable, 1/2/3 Low/Medium/High after capability + BART adjustment) and AO work
+    // measured on the CPU (AO passes are cheap ALU; this is controller input, not a GPU timer).
+    bool ssaoApplied = false;
+    int ssaoQuality = 0;
+    int ssaoQualityRequested = 0;
+    bool ssaoReducedByBart = false;
     bool shadowPass = false;
     int shadowCascades = 0;  // actually active cascade count this frame
     double cpuMilliseconds = 0.0;
@@ -225,6 +245,21 @@ private:
     void drawFxaaPass();
     bool createLdrTarget(std::string* error);
     void destroyLdrTarget();
+    // SSAO passes (P1.10): depth prepass into a depth-only framebuffer over sceneDepth_, AO
+    // generation from that depth (half resolution), then a depth-aware bilateral upsample at full
+    // scene resolution. All three are no-ops when SSAO is disabled or HDR/depth is unavailable;
+    // they are then absent from the compiled graph, so the previous frame order is unchanged.
+    void drawSsaoPrepassPass(const Camera& camera);
+    void drawSsaoPass(const Camera& camera);
+    void drawSsaoBlurPass(const Camera& camera);
+    // True when the AO passes can actually run this frame (enabled + HDR + targets + shaders).
+    bool ssaoFrameActive() const;
+    bool createSsaoTargets(std::string* error);
+    void destroySsaoTargets();
+    // The quality tier used this frame (1/2/3) after capability resolution and BART reduction.
+    int resolveSsaoQuality() const;
+    // The tier before BART's one-step reduction (used to report whether BART actually lowered it).
+    int frameSsaoBase() const;
     // BART spatial reconstruction from the scaled scene target to native resolution. It is a
     // separate pass with its own shader, so a backend can replace it without touching post.
     void drawBartReconstructionPass();
@@ -332,6 +367,8 @@ private:
     Shader bartSpatialShader_;
     Shader bartTemporalShader_;
     Shader fxaaShader_;
+    Shader ssaoShader_;
+    Shader ssaoBlurShader_;
     rhi::TextureHandle sceneColor_{};
     rhi::TextureHandle sceneDepth_{};
     rhi::FramebufferHandle sceneFramebuffer_{};
@@ -340,6 +377,28 @@ private:
     rhi::TextureHandle ldrColor_{};
     rhi::FramebufferHandle ldrFramebuffer_{};
     bool fxaaTargetReady_ = false;
+    // SSAO intermediate targets: the raw AO field rendered from scene depth and the bilaterally
+    // filtered result consumed by the PBR lighting pass. Rgba16f keeps `AO` colour channels
+    // plus a blur radius, so the blur can use the raw AO alpha as a distance weight.
+    rhi::TextureHandle ssaoRaw_{};
+    rhi::FramebufferHandle ssaoRawFramebuffer_{};
+    rhi::TextureHandle ssaoFiltered_{};
+    rhi::FramebufferHandle ssaoFilteredFramebuffer_{};
+    // Depth-only framebuffer over sceneDepth_ for the SSAO prepass. It writes the depth texture the
+    // AO generator samples, without touching scene colour; the opaque pass re-tests against it.
+    rhi::FramebufferHandle ssaoDepthFramebuffer_{};
+    int ssaoWidth_ = 0;
+    int ssaoHeight_ = 0;
+    bool ssaoTargetReady_ = false;
+    bool ssaoWarned_ = false;
+    // Quality the capability tier auto-resolves to on this device (0 = unavailable). Used only when
+    // the requested setting is "auto"; explicit Low/Medium/High are honoured as asked.
+    int capabilitySsaoQuality_ = ssao::kMedium;
+    int frameSsaoQuality_ = ssao::kMedium;
+    // Deterministic hemisphere kernel; generated once at construction (fixed seed).
+    ssao::KernelTable ssaoKernel_ = ssao::kernelSamples();
+    // Sampler unit the PBR variants bind the AO texture on (unit 8, above cascades/materials).
+    static constexpr int kSsaoTextureUnit = 8;
     // Multisample companion of the scene target; resolved into sceneColor_/sceneDepth_ before post.
     rhi::FramebufferHandle msaaFramebuffer_{};
     int activeMsaaSamples_ = 1;

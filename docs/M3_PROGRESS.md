@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-12-02. P0-a (runtime foundation) and all of P0-b (RHI resources, command lists, resource migration, shader programs/pipelines) plus P0.5/P0.6/P0.7 are landed. P0.3 (reflection) is the next eligible packet.
+Last updated: 2026-12-02. P0-a (runtime foundation) and all of P0-b (RHI resources, command lists, resource migration, shader programs/pipelines) plus P0.5/P0.6/P0.7 are landed, P1.1–P1.9 (HDR, post chain, CSM, variants, uniform blocks, BART) and P1.10 (SSAO, directive numbering) are landed host-verified. P0.3 (reflection) and P0.4 (binary serialization) remain unfinished.
 
 ## 1. What is in the engine now
 
@@ -462,3 +462,40 @@ and light-matrix texel-snap stability (x/y/w rows stable under camera translatio
 unsnapped projections differ for an off-center box). GL isolation gate green. No device test;
 anocost/peter-panning still unverified. Sanitizer runs: see the verification log and integration
 log.
+
+## 4q. P1.10 — screen-space ambient occlusion (landed 2026-12-02)
+
+A real SSAO subsystem, not a placeholder: a depth-only prepass re-submits the visible/LOD-filtered
+opaque set into a depth-only framebuffer over the scene depth texture (no colour attachment exists,
+so no colour can be written); `ssao.frag` reconstructs view-space positions from the resolved depth
+(`uInvProjection`), derives view-space normals from screen-space derivatives, and evaluates a
+cosine-weighted hemisphere kernel (deterministic, fixed-seed, z ≥ 0, progressive spacing) with one
+hashed in-plane rotation per AO texel and a range-weighted depth compare; the AO field is rendered
+at half scene resolution (`Rgba16f`, `Rgba8Unorm` fallback) and bilaterally upsampled to full scene
+resolution by `ssao_blur.frag` (5×5 Gaussian × view-space depth weight). `pbr.frag` multiplies the
+filtered AO into the ambient term only (diffuse + specular IBL approximation) on sampler unit 8;
+direct sun, point lights and emissive are never occluded.
+
+Scalable by construction: `ssaoQuality` 0 = auto (resolved at draw time from the sampler budget —
+9–11 units → Low, 12–15 → Medium, 16+ → High; unreported units → High), 1 = Low (8 taps), 2 = Medium
+(16), 3 = High (32). Quality is a draw-time uniform; changing it never rebuilds targets or programs.
+BART's adaptive core can reduce SSAO by exactly one tier under pressure (thermal Critical or scale
+< 0.65, `reducedSsao`), never below Low, never above the request; `stats.ssaoReducedByBart` reports
+when it engaged. Capability gate: no depth textures or ≤ 8 sampler units ⇒ SSAO disabled with a tier
+note and the AO unit deducted from the point-light budget; no HDR target ⇒ passes absent from the
+graph and the frame renders exactly as before P1.10.
+
+Acceptance: 205 host cases, 0 failures (was 193; +4 renderer-integration incl. toggle/order/quality
+fallback tests, +8 SSAO unit cases); TSan 205/205; ASan+UBSan 205/205; GL isolation gate green; the
+stable GL call sequence is deliberately extended with the three AO passes and restored to the
+pre-P1.10 order when SSAO is disabled (test-asserted); frame graph introspection is test-asserted at
+10 passes (SSAO on) and 7 (off); kernel table determinism, hemispheric distribution, progressive
+spacing and quadrant coverage are test-asserted; shaders are packaged in the APK (16 files incl.
+`ssao.frag`, `ssao_blur.frag`).
+
+Honesty box: no GPU cost measured, no device run, no visual sign-off. The pass list (one depth-only
+geometry re-submit, one half-res full-screen pass of 8/16/32 taps, one full-res 5×5 blur) is the
+cost model, not a measurement. A17 device checklist lives in [SSAO.md](SSAO.md) §7. The directive's
+P1.10 is SSAO; the roadmap's own P1.10 (IBL) remains ✲ unstarted, and the checklist's P3.1 moves to
+◐ (implementation + tier toggle done; measured cost pending device runs). MSAA+SSAO double geometry
+submission and derivative-normal faceting are documented in [SSAO.md](SSAO.md) §6.

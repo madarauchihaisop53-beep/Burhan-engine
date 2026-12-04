@@ -594,6 +594,15 @@ Json Engine::statsJson() const {
     stats["culled"] = lastStats_.culled;
     stats["shadowPass"] = lastStats_.shadowPass;
     stats["cpuMs"] = lastStats_.cpuMilliseconds;
+    stats["ssao"] = Json{
+        {"enabled", renderer_.settings().ssaoEnabled},
+        {"applied", lastStats_.ssaoApplied},
+        {"quality", lastStats_.ssaoQuality},
+        {"qualityRequested", lastStats_.ssaoQualityRequested},
+        {"reducedByBart", lastStats_.ssaoReducedByBart},
+        {"radius", renderer_.settings().ssaoRadius},
+        {"strength", renderer_.settings().ssaoStrength},
+    };
     stats["bart"] = Json{
         {"enabled", renderer_.settings().bartEnabled},
         {"tier", bart::tierName(capabilityTier_)},
