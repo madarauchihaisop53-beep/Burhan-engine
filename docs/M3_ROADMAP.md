@@ -145,12 +145,13 @@ the CI keeps call-order tests. Stated in the phase report either way.
 | P1.1 render graph | ✅ | stable topology, transient pool, 40-event parity |
 | P1.2 HDR + tone mapping | ✅ | RGBA16F target, ACES + piecewise sRGB EOTF⁻¹, LDR fallback |
 | P1.3 post chain | ✅ | bloom + exposure + FXAA; TAA-lite remains a separate optional item |
-| P1.4 cascades | ◐ | 2 cascades host-verified; Tier-2 four cascades + device evidence remain |
+| P1.4 cascades | ◐ | 1–4 cascades + texel-snap host-verified (Tier-2 four-cascade path landed); device evidence remains |
 | P1.5 shadow culling | ✅ | light-frustum caster culling measured on host |
 | P1.6 spot lights | ✅ | cone + attenuation, shader/staging tests |
 | P1.7 shader variants | ✅ | 16-entry lazy PBR cache, ≤6-class variant strategy preserved |
 | P1.8 uniform blocks | ✅ | frame/material/object std140 blocks, RHI bindings |
 | **P1.9 BART** | ◐ | adaptive/perceptual/reconstruction/asset/hardware systems implemented and host-verified; device A/B evidence remains |
+| **P1.10 SSAO** (directive numbering) | ◐ | directive P1.10 = screen-space AO: depth prepass, half-res view-space AO, bilateral upsample, ambient-only compositing, BART one-tier reduction; host-verified; device cost + visual sign-off remain ([SSAO.md](SSAO.md)) |
 | P1.10 IBL | ✲ | not started |
 
 **P1.9 BART** is a dedicated adaptive-graphics milestone, not a rename of bloom and not BART-99.
@@ -160,6 +161,11 @@ enhancement → renderer integration → automated tests → performance/visual 
 the former P1.9 MSAA/sRGB work as a completed subphase (multisample targets, explicit resolve,
 capability clamp, correct colour/depth resolve filtering, and role-aware texture transfer). Full
 technical details, controls, fallback rules and measured results are in [BART.md](BART.md).
+
+**Naming note.** The execution directive's P1.10 is screen-space ambient occlusion, landed as
+described above under the directive's number; the roadmap's own P1.10 slot (IBL) remains ✲ and the
+checklist's P3.1 SSAO row is partially satisfied (implementation and tier toggle done; measured
+cost pending device runs). Full details are in [SSAO.md](SSAO.md).
 
 ### P2 — World scale
 

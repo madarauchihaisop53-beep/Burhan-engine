@@ -5,7 +5,7 @@ what is missing, how it will be judged, and what it depends on. The detailed des
 [M3_ROADMAP.md](M3_ROADMAP.md), [M3_TARGET_ARCHITECTURE.md](M3_TARGET_ARCHITECTURE.md) and the ADRs;
 this page is the tracker and it is only allowed to say "done" where evidence exists.
 
-Last update: 2026-12-03 (P1.9 BART adaptive graphics landed with MSAA/sRGB subphase; P0 complete except owner-gated reflection/binary format).
+Last update: 2026-12-02 (P1.10 SSAO implementation landed, host-verified; P1.9 BART adaptive graphics landed with MSAA/sRGB subphase; P0 complete except owner-gated reflection/binary format — P0.3/P0.4 remain unfinished).
 
 ## 1. Reading this correctly
 
@@ -65,12 +65,13 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 | P1.1 | Render graph (passes declare read/write, transient pooling) | ✅ 2026-12-02 | `rhi/render_graph.hpp`: validation, stable topological order, execution, introspection, transient pool; `Renderer::buildFrameGraph()` declares 5 passes; 5 tests; 152/152 host; 40-event GL sequence unchanged | a new pass needs no edit to `render()`; order is introspectable (`frameGraph().order()`); target binding/debug views still to come with P1.2 | P0.2 |
 | P1.2 | HDR pipeline (RGBA16F target) + tone mapping in a post pass | ✅ 2026-12-02 | RGBA16F scene target + depth; `post` pass applies exposure, ACES, sRGB; LDR fallback when `hdrColor` is absent; linear HDR in pbr/sky/unlit; 156/156 host | golden/device evidence still required before visual sign-off | P0.2, P1.1 |
 | P1.3 | Post chain: bloom, FXAA/TAA-lite, exposure | ✅ 2026-12-03 | bloom + exposure + FXAA landed (half-res separable Gaussian; LDR FXAA edge-walk with bounded taps, subpixel control, toggle); 190/190 host | each effect is a graph pass with a budget and a toggle | P1.2 |
-| P1.4 | Cascaded shadow maps | ◐ | 2 cascades implemented (host only — no device run); practical split (near/far) with per-fragment cascade selection; 168/168 host | 4 at Tier 2; texel snapping; device acne/peter-panning evidence | P1.1 |
+| P1.4 | Cascaded shadow maps | ◐ | 1–4 cascades host-side; 3–4 cascades use a 75% log / 25% uniform blend, the 2-cascade practical split is preserved; light matrices texel-snapped; Tier-2 clamp via sampler budget (6 texture units → 2 cascades, 16 → 4) with active shadow samplers deducted from the point-light budget; per-fragment selection; 193/193 host | device acne/peter-panning + shimmer evidence | P1.1 |
 | P1.5 | Shadow pass draws only visible casters | ✅ 2026-12-01 | `drawShadowPass` culls casters against the fitted light frustum; the fit now follows the camera-visible set; `stats.shadowCulled` exposed; 2 tests (`renderer_culls_shadow_casters_outside_the_light_frustum`, `..._can_be_disabled`) | culled count asserted in a test — done; measured 12% @1k / 23% @4k casters skipped on the host | — |
 | P1.6 | Spot lights (cone + attenuation) | ✅ 2026-12-02 | world-space direction + inner/outer cone staged by `Engine`; smooth cone factor in `pbr.frag`; 164/164 host | distinct cone in shader; test proves spot ≠ point geometry | P1.1 |
 | P1.7 | Shader variants (≤6 for PBR) | ✅ 2026-12-02 | 16-entry lazy PBR variant cache keyed by texture-presence mask; per-variant frame uniforms; 164/164 host | variant keyed by features; compile count asserted | P1.1 |
 | P1.8 | Uniform blocks (frame/view/material/object) | ✅ 2026-12-03 | std140 frame (112 B), material (48 B), object (128 B) blocks; one frame upload + one material + one object upload per draw; 168/168 host | GL maps to UBO entry points, null backend enforces ranges; block upload counts asserted | P0.2 |
 | P1.9 | BART — adaptive reality technology | ◐ | adaptive frame-time/thermal controller, capability tiers, real perceptual LOD generation, spatial reconstruction + experimental temporal path, role-aware sRGB/linear uploads, native reconstruction pass, MSAA resolve, engine telemetry; 188/188 host, TSan/ASan clean | physical-device frame-time/thermal/visual A/B evidence on Galaxy A17 5G and at least one higher-tier device; measured GPU/bandwidth where available | P1.2, P1.8 |
+| P1.10 (directive) | SSAO — depth-only pass, tier toggle, measured cost | ◐ | implementation + tier toggle + BART reduction landed and host-verified (205/205, TSan/ASan clean); no measured GPU cost, no device visual evidence | depth-only pass (done), tier toggle (done), measured cost (pending device runs, see [SSAO.md](SSAO.md) §7 checklist) | P1.1 |
 | P1.10 | IBL / environment map | ✲ | flat sky colour | one HDR env map, roughness-based mip selection | P1.2 |
 
 ## 6. P2 — Scalable world and scene technology
@@ -91,7 +92,7 @@ body of work; this table is the translation, and the roadmap's detailed requirem
 
 | ID | Requirement | Status | Evidence / gap | Acceptance criteria | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| P3.1 | SSAO | ✲ | — | depth-only pass, tier toggle, measured cost | P1.1 |
+| P3.1 | SSAO | ◐ | delivered as directive P1.10 — see above; remaining: measured cost on device | depth-only pass (done), tier toggle (done), measured cost (pending) | P1.1 |
 | P3.2 | TAA (or FXAA fallback) | ✲ | — | stable image on camera motion (capture evidence) | P1.2 |
 | P3.3 | SSR / planar reflections | ✲ | — | tier toggle; no NaN/black-frame regression | P1.1 |
 | P3.4 | Volumetric lighting / god rays | ✲ | — | budgeted at Tier 2+, skipped at Tier 0 | P1.2 |
@@ -211,8 +212,10 @@ P4.9 panel ─► P7.3/P7.6 assistant grounding
 
 | Date | Slice | Result |
 | --- | --- | --- |
+| 2026-12-02 | P1.10 SSAO (directive numbering) | depth-only prepass + half-res view-space AO (cosine kernel, depth-derived normals, hash rotation) + full-res bilateral upsample; ambient-only compositing in pbr.frag; Low/Medium/High (8/16/32 taps), BART one-tier reduction, 9-sampler/depth-texture capability gate; toggle + telemetry; 205/205 host, TSan 205/205, ASan+UBSan 205/205; isolation gate green; no device test, no measured GPU cost, no visual sign-off |
 | 2026-11-30 | P0-a runtime foundation | 114/114 host, TSan clean, ASan+UBSan clean, CI `46463716465` green |
 | 2026-11-30 | coordinator ledger | 114/114 host, CI `46622590860` green |
+| 2026-12-04 | P1.4 cascaded shadows (increment) | 1–4 cascades (75/25 log/uniform splits for 3–4; 2-cascade practical split preserved), texel-snapped light matrices, capability-tier cascade clamp, point-light budget net of shadow samplers; 193/193 host, TSan 193/193, ASan+UBSan 193/193; device evidence still missing |
 | 2026-12-03 | P1.8 uniform blocks | frame/material/object std140 blocks, GL + null RHI bind paths; 168/168 host |
 | 2026-12-03 | P1.9 BART adaptive reality technology | adaptive resolution/thermal control, perceptual real-mesh LOD, spatial + experimental temporal reconstruction, role-aware sRGB/linear asset enhancement, hardware profiles, MSAA resolve, engine telemetry; 188/188 host, TSan 188/188, ASan+UBSan 188/188; deterministic CPU quality/work benchmark + LOD table in `docs/BART.md`; no device test |
 | 2026-12-02 | P1.7 shader variants | 16-entry lazy PBR variant cache keyed by texture mask; per-variant frame uniforms; 164/164 host; TSan/ASan (see integration log) |

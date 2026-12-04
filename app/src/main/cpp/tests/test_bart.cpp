@@ -123,6 +123,7 @@ TEST(bart_thermal_pressure_forces_adaptation_even_inside_the_deadband) {
     const QualityDecision critical = controller.update(frame, 16.67);
     EXPECT_TRUE(critical.renderScale < decision.renderScale);
     EXPECT_TRUE(critical.reducedPost);
+    EXPECT_TRUE(critical.reducedSsao);
 }
 
 TEST(bart_technique_toggles_are_independent_and_never_simulate_ai) {

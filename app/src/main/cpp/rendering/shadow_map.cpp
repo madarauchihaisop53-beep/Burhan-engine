@@ -58,7 +58,8 @@ void ShadowMap::beginPass(rhi::CmdList& commands) const {
 
 void ShadowMap::endPass(rhi::CmdList& commands) const { commands.bindFramebuffer(rhi::FramebufferHandle{}); }
 
-glm::mat4 ShadowMap::lightMatrix(const AABB& bounds, const glm::vec3& lightDirection) {
+glm::mat4 ShadowMap::lightMatrix(const AABB& bounds, const glm::vec3& lightDirection,
+                                 int snapResolution) {
     AABB box = bounds;
     if (!box.valid) {
         box.min = glm::vec3(-10.0f);
@@ -69,13 +70,27 @@ glm::mat4 ShadowMap::lightMatrix(const AABB& bounds, const glm::vec3& lightDirec
     const float radius = std::max(box.radius(), 1.0f);
     const glm::vec3 dir = glm::length(lightDirection) > 1e-5f ? glm::normalize(lightDirection)
                                                               : glm::vec3(0.0f, -1.0f, 0.0f);
-    const glm::vec3 eye = center - dir * (radius * 2.0f);
+    glm::vec3 target = center;
+    glm::vec3 eye = target - dir * (radius * 2.0f);
     const glm::vec3 up = std::fabs(glm::dot(dir, glm::vec3(0.0f, 1.0f, 0.0f))) > 0.99f
                              ? glm::vec3(0.0f, 0.0f, 1.0f)
                              : glm::vec3(0.0f, 1.0f, 0.0f);
-    const glm::mat4 view = glm::lookAt(eye, center, up);
-    // Snap the texel grid slightly to reduce shimmer when the camera moves.
-    const glm::mat4 proj = glm::ortho(-radius, radius, -radius, radius, 0.05f, radius * 4.5f);
+    glm::mat4 view = glm::lookAt(eye, target, up);
+    glm::mat4 proj = glm::ortho(-radius, radius, -radius, radius, 0.05f, radius * 4.5f);
+    if (snapResolution > 0) {
+        // Snap the light-space origin to whole shadow texels. Without this, a moving camera makes
+        // the sampled shadow edge crawl sub-texel by sub-texel; with it, the projection moves in
+        // discrete texel steps and the edge stays stable until it actually crosses a texel.
+        const float texelWorld = (radius * 2.0f) / static_cast<float>(snapResolution);
+        const glm::vec4 origin = view * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        const glm::vec2 snapped(
+            std::round(origin.x / texelWorld) * texelWorld,
+            std::round(origin.y / texelWorld) * texelWorld);
+        // Translate the light view so the world origin lands on the snapped texel. This shifts all
+        // shadow receivers together, which is exactly what removes sub-texel crawl.
+        view[3][0] += snapped.x - origin.x;
+        view[3][1] += snapped.y - origin.y;
+    }
     return proj * view;
 }
 

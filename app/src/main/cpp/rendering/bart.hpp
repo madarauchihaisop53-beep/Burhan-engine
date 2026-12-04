@@ -139,6 +139,9 @@ struct QualityDecision {
     bool temporalHistoryValid = false;
     bool reducedShadows = false;
     bool reducedPost = false;
+    // Under severe pressure BART lowers SSAO quality by one tier instead of dropping it outright:
+    // contact occlusion degrades gracefully rather than vanishing.
+    bool reducedSsao = false;
     const char* reason = "steady";
 };
 

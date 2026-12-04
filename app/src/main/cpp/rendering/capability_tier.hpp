@@ -23,10 +23,13 @@ struct CapabilityClamp {
     int pointLightsTo = 0;
     int msaaSamplesFrom = 0;
     int msaaSamplesTo = 0;
+    int shadowCascadesFrom = 0;
+    int shadowCascadesTo = 0;
+    bool ssaoDisabled = false;      // no depth textures or not enough sampler units for AO (unit 8)
 
     bool any() const {
         return shadowsDisabled || shadowMapSizeFrom != 0 || pointLightsFrom != 0 ||
-               msaaSamplesFrom != 0;
+               msaaSamplesFrom != 0 || shadowCascadesFrom != 0 || ssaoDisabled;
     }
     std::string describe() const;
 };
