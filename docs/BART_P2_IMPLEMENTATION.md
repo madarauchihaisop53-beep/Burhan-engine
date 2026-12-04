@@ -9,6 +9,7 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 
 ## Branch and PR topology
 
+- P2-BART-2.1 PR: #8 (`arena/7d296173-burhan-engine` → `main`), open for review. Not merged.
 - Working branch: `arena/7d296173-burhan-engine`, branched from `03eca489` (PR #4 head, branch
   `arena/13766739-burhan-engine`). PR #4 itself is not merged, closed, or modified.
 - Stacking: this branch's PR targets `arena/13766739-burhan-engine`, so the diff shows only the BART
