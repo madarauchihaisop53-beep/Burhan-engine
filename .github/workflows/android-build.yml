@@ -27,9 +27,10 @@ on:
     # requirement. Documentation changes still trigger the build.
 
 concurrency:
-  # Queue runs for the same ref instead of cancelling: a cancelled run would leave its commit
-  # without an APK, which the per-commit requirement forbids.
-  group: android-build-${{ github.ref }}
+  # One group per commit: every push runs to completion even if the branch moves on, so no
+  # commit is ever starved of its APK. Rolling tags (debug-<branch>-latest, debug-pr-<n>-latest)
+  # resolve last-write-wins under concurrent runs; immutable per-commit tags never race.
+  group: android-build-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -85,12 +86,15 @@ jobs:
 
       - name: Native tests (host, no device needed)
         run: |
-          cmake -S app/src/main/cpp -B build-host -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBURHAN_BUILD_TESTS=ON \
-            -DBURHAN_ANDROID_COMPILE_CHECK=ON
-          cmake --build build-host -j"$(nproc)"
-          ./build-host/tests/burhan_tests
+          set -o pipefail
+          {
+            cmake -S app/src/main/cpp -B build-host -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBURHAN_BUILD_TESTS=ON \
+              -DBURHAN_ANDROID_COMPILE_CHECK=ON
+            cmake --build build-host -j"$(nproc)"
+            ./build-host/tests/burhan_tests
+          } 2>&1 | tee host-tests.log
 
       - name: Build APK and run JVM unit tests
         run: |
@@ -280,6 +284,18 @@ jobs:
             if [ -f "$LOG" ]; then tail -n 150 "$LOG"; else echo "(no gradle log captured)"; fi
             echo '```'
           } > /tmp/report.md
+          if [ -f host-tests.log ]; then
+            {
+              echo "#### host native test output (tail)"
+              echo '```'
+              tail -n 80 host-tests.log
+              echo '```'
+              echo "#### host failures (if any)"
+              echo '```'
+              grep -iE "fail|error" host-tests.log | tail -n 20 || echo "(no failure lines found)"
+              echo '```'
+            } >> /tmp/report.md
+          fi
           if [ -n "$PR_FROM_EVENT" ] && [ "$PR_FROM_EVENT" != "null" ]; then
             PR="$PR_FROM_EVENT"
           elif [ -n "$HEAD_REF" ]; then
@@ -300,6 +316,10 @@ jobs:
           } >> /tmp/report.md
           if [ -f "$LOG" ]; then
             grep -E "^e: |What went wrong|Could not |FAILURE:" "$LOG" | head -n 6 | cut -c1-900 | \
+              sed 's/^/::error::/'
+          fi
+          if [ -f host-tests.log ]; then
+            grep -iE "FAILED|failed|error" host-tests.log | tail -n 5 | cut -c1-900 | \
               sed 's/^/::error::/'
           fi
           gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md || true

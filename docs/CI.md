@@ -70,9 +70,10 @@ of Gradle output and every failing test assertion, and the check run carries err
 
 The workflow declares `contents: write` (to publish the releases) and `pull-requests: write`
 (to post the build report). The `GITHUB_TOKEN` is scoped to the repository; no personal token
-is used. Releases are skipped for fork builds, whose token is read-only. The workflow queues
-runs per ref (`concurrency` with `cancel-in-progress: false`) so a newer push can never cancel
-an older commit's build — every commit keeps its own APK.
+is used. Releases are skipped for fork builds, whose token is read-only. The workflow uses one
+concurrency group per commit (`cancel-in-progress: false`), so a newer push can never starve or
+cancel an older commit's build — every commit keeps its own APK. The rolling branch/PR tags are
+last-write-wins when two builds of the same branch land close together.
 
 ## Sanitizer gate (`sanitizers.yml`)
 
