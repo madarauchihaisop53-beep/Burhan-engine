@@ -1210,6 +1210,77 @@
       ],
       "verified_at": "2026-12-02",
       "verification": "Host x86-64, clean builds via scripts/build-host-tests.sh: 205/205 cases, 0 failures (193 baseline + 12 new). TSan: 205/205, 0 warnings. ASan+UBSan with detect_leaks=1: 205/205, 0 reports. check-gl-isolation.py green, verify-agent-policy.py green, verify-skills.py 36/36. Stable GL call sequence deliberately extended (test-pinned, commented). Frame graph introspection test-pinned at 10 passes (SSAO on) / 7 (off). Kernel table determinism, hemispheric distribution, progressive spacing and quadrant coverage test-pinned. No physical-device test, no measured GPU time, bandwidth, thermals or visual sign-off. Naming note: the directive's P1.10 is SSAO; the roadmap's P1.10 slot remains IBL; P3.1 SSAO in the checklist moves to partial with measured cost pending device runs. Note: app/src/main/cpp/tests/CMakeLists.txt (a protected path) was touched exactly like bb7816d -- one line linking test_ssao.cpp so CI's CMake build and the local glob build agree on 205 cases; done here to keep suites in parity, not expanding the packet's leash."
+    },
+    {
+      "id": "p2-bart-2-4-hdr-spatial",
+      "area": "rendering",
+      "title": "P2-BART-2.4: HDR-correct spatial reconstruction (closes report defect D2)",
+      "objective": "Stop BART's spatial reconstruction from clipping linear HDR before the tone map. bart_spatial.frag clamps its sharpened output to [0,1] (D2 in docs/BART_P2_RESEARCH.md); post.frag applies exposure and ACES only after reconstruction, so every highlight above 1.0 is destroyed on BART frames while native frames keep it. Remove the upper clamp, keep a non-negative floor, and give the host a float CPU reference that mirrors the shader's algorithm so the behaviour is testable without a GPU. Numbering: P2 is the BART programme per the owner's BART P2 directive; the older world-scale P2 is not renumbered here (owner decision, report section 1.5). Out of scope and deferred: native-resolution overlay compositing (N1), pre-exposure (N2), EASU/RCAS upgrades, and any device capture.",
+      "status": "done",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/assets/shaders/bart_spatial.frag",
+        "app/src/main/cpp/rendering/bart.hpp",
+        "app/src/main/cpp/rendering/bart_impl.hpp",
+        "app/src/main/cpp/tests/test_bart.cpp",
+        "docs/BART.md",
+        "docs/BART_P2_IMPLEMENTATION.md",
+        "docs/M3_ROADMAP.md",
+        "tools/shader-proxy/**"
+      ],
+      "depends_on": [
+        "p1-ssao"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "upper clamp removed from spatial reconstruction",
+          "command": "! grep -q 'clamp(sharpened, 0.0, 1.0)' app/src/main/assets/shaders/bart_spatial.frag"
+        },
+        {
+          "what": "non-negative floor instead of [0,1] clamp",
+          "command": "grep -q 'max(sharpened, vec3(0.0))' app/src/main/assets/shaders/bart_spatial.frag"
+        },
+        {
+          "what": "float CPU reference exists",
+          "command": "grep -q 'upscaleSpatialLinear' app/src/main/cpp/rendering/bart_impl.hpp"
+        },
+        {
+          "what": "HDR regression tests exist",
+          "command": "grep -q 'bart_spatial_reference_preserves_highlights_above_one' app/src/main/cpp/tests/test_bart.cpp"
+        },
+        {
+          "what": "GL isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "agent policy gate",
+          "command": "python3 scripts/verify-agent-policy.py"
+        },
+        {
+          "what": "ledger consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        }
+      ],
+      "deliverables": [
+        "reconstructed linear HDR is no longer clamped to [0,1] before post",
+        "non-negative floor replaces the upper clamp",
+        "float CPU reference of the shader algorithm, deterministic and HDR-capable",
+        "host tests for highlight preservation, overshoot bounds, identity and determinism",
+        "docs/BART.md and the P2 implementation record updated with what is and is not verified"
+      ],
+      "risks": [
+        "the GPU shader is validated by a proxy compile (glslang via SPIR-V with mechanical ES 3.10 adaptation), not a GLES 3.00 driver compile",
+        "no device capture: visual and GPU cost effects of removing the clamp are unmeasured",
+        "bloom and FXAA interaction with restored highlights is unmeasured on device"
+      ],
+      "started_at": "2026-12-04T14:56:12Z",
+      "verified_at": "2026-12-04",
+      "verification": "host: build-host-tests.sh --run 209/209 (baseline 205 at 03eca48), g++ 12.2 on sandbox; verify-native.sh (cmake 4.5.1 via venv) configure+build+209/209, exit 0, shader step skipped (no glslangValidator); proxy shader check 16/16 OK incl. negative control (@webgpu/glslang 0.0.15, mechanical ES3.10 adapter, NOT a GLES driver compile); check-gl-isolation ok; verify-agent-policy ok; ledger ok. NOT run: device, visual, performance, CI workflow (pending PR)."
     }
   ]
 }

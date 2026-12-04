@@ -2,6 +2,10 @@
 // BART conventional spatial reconstruction.
 // Edge-aware bicubic upsampling plus a restrained local-contrast restore. This is the always
 // available non-AI path; it has no model, no inference dependency and no backend-specific state.
+// Linear HDR contract (P2-BART-2.4): the input is linear Rgba16F scene colour and the output stays
+// linear HDR. Values above 1.0 are preserved for the tone map in post.frag; only a non-negative
+// floor is applied, because negative linear light is never meaningful. Upper clamping here would
+// clip every highlight before exposure and ACES.
 precision highp float;
 
 in vec2 vUv;
@@ -76,7 +80,7 @@ void main() {
             float lumaDelta = luma(sharpened) - luma(color);
             sharpened = color + vec3(lumaDelta);
         }
-        color = clamp(sharpened, 0.0, 1.0);
+        color = max(sharpened, vec3(0.0));  // HDR-safe: no upper clamp (see contract above)
     }
     fragColor = vec4(color, 1.0);
 }
