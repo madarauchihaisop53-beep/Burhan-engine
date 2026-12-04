@@ -39,6 +39,13 @@ void Shader::destroy() {
 
 void Shader::bind(rhi::Device& device) const { device.bindShaderProgram(handle_); }
 
+bool Shader::bindUniformBlock(rhi::Device& device, const char* blockName, uint32_t binding) const {
+    if (!handle_) {
+        return false;
+    }
+    return device.bindUniformBlock(handle_, blockName, binding);
+}
+
 void Shader::setInt(rhi::Device& device, const char* name, int value) const {
     rhi::UniformValue uniform;
     uniform.type = rhi::UniformType::Int;

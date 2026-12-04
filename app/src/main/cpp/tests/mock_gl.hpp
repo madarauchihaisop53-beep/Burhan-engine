@@ -30,6 +30,9 @@ struct MockGl {
     int blendEnables = 0;
     int depthTestDisables = 0;
     int framebufferBindings = 0;
+    int renderbufferStorageMultisampleCalls = 0;
+    int blitFramebufferCalls = 0;
+    int lastSampleCount = 0;
     int textureCreations = 0;
     int bufferCreations = 0;
     int shaderCompiles = 0;
@@ -44,6 +47,11 @@ struct MockGl {
     int lastTexImageInternalFormat = 0;
     int texParameteriCalls = 0;
     int textureDeletions = 0;
+    int uniformBlockBindings = 0;
+    int bufferBaseBindings = 0;
+    int blendFuncCalls = 0;
+    int lastBlendSrc = 0;
+    int lastBlendDst = 0;
     int bufferDataCalls = 0;
     int bufferSubDataCalls = 0;
     int bufferDeletions = 0;
@@ -78,7 +86,11 @@ inline void DepthFunc(burhan::gl::Enum func) {
 inline void DepthMask(burhan::gl::Boolean flag) {
     m().events.push_back(std::string("depthmask:") + (flag != 0 ? "1" : "0"));
 }
-inline void BlendFunc(burhan::gl::Enum, burhan::gl::Enum) {}
+inline void BlendFunc(burhan::gl::Enum src, burhan::gl::Enum dst) {
+    ++m().blendFuncCalls;
+    m().lastBlendSrc = static_cast<int>(src);
+    m().lastBlendDst = static_cast<int>(dst);
+}
 inline void CullFace(burhan::gl::Enum mode) {
     m().events.push_back("cull:" + std::to_string(mode));
 }
@@ -104,6 +116,8 @@ inline void GetIntegerv(burhan::gl::Enum name, int* value) {
             *value = 4096;
         } else if (name == burhan::gl::kMaxTextureImageUnits) {
             *value = 16;
+        } else if (name == burhan::gl::kMaxSamples) {
+            *value = 4;
         } else {
             *value = 0;
         }
@@ -196,6 +210,12 @@ inline void GenTextures(int count, uint32_t* ids) {
         ++m().textureCreations;
     }
 }
+inline burhan::gl::Uint GetUniformBlockIndex(uint32_t, const char*) { return 0; }
+inline void UniformBlockBinding(uint32_t, uint32_t, uint32_t) { ++m().uniformBlockBindings; }
+inline void BindBufferBase(burhan::gl::Enum, uint32_t, uint32_t) { ++m().bufferBaseBindings; }
+inline void BindBufferRange(burhan::gl::Enum, uint32_t, uint32_t, intptr_t, uintptr_t) {
+    ++m().bufferBaseBindings;
+}
 inline void BindTexture(burhan::gl::Enum, uint32_t) {}
 inline void DeleteTextures(int, const uint32_t*) {
     m().deleted = true;
@@ -225,8 +245,15 @@ inline void GenRenderbuffers(int count, uint32_t* ids) {
 inline void BindRenderbuffer(burhan::gl::Enum, uint32_t) {}
 inline void DeleteRenderbuffers(int, const uint32_t*) {}
 inline void RenderbufferStorage(burhan::gl::Enum, burhan::gl::Enum, int, int) {}
+inline void RenderbufferStorageMultisample(burhan::gl::Enum, int samples, burhan::gl::Enum, int, int) {
+    ++m().renderbufferStorageMultisampleCalls;
+    m().lastSampleCount = samples;
+}
 inline void FramebufferRenderbuffer(burhan::gl::Enum, burhan::gl::Enum, burhan::gl::Enum, uint32_t) {}
 inline burhan::gl::Enum CheckFramebufferStatus(burhan::gl::Enum) { return burhan::gl::kFramebufferComplete; }
+inline void BlitFramebuffer(int, int, int, int, int, int, int, int, burhan::gl::Bitfield, burhan::gl::Enum) {
+    ++m().blitFramebufferCalls;
+}
 inline void DrawBuffers(int, const burhan::gl::Enum*) {}
 inline void ReadPixels(int, int, int, int, burhan::gl::Enum, burhan::gl::Enum, void*) {}
 
@@ -317,6 +344,10 @@ inline void installMockGl(burhan::GlApi* api) {
     api->Uniform4fv = mock::Uniform4fv;
     api->UniformMatrix3fv = mock::UniformMatrix3fv;
     api->UniformMatrix4fv = mock::UniformMatrix4fv;
+    api->GetUniformBlockIndex = mock::GetUniformBlockIndex;
+    api->UniformBlockBinding = mock::UniformBlockBinding;
+    api->BindBufferBase = mock::BindBufferBase;
+    api->BindBufferRange = mock::BindBufferRange;
     api->GenTextures = mock::GenTextures;
     api->BindTexture = mock::BindTexture;
     api->DeleteTextures = mock::DeleteTextures;
@@ -332,8 +363,10 @@ inline void installMockGl(burhan::GlApi* api) {
     api->BindRenderbuffer = mock::BindRenderbuffer;
     api->DeleteRenderbuffers = mock::DeleteRenderbuffers;
     api->RenderbufferStorage = mock::RenderbufferStorage;
+    api->RenderbufferStorageMultisample = mock::RenderbufferStorageMultisample;
     api->FramebufferRenderbuffer = mock::FramebufferRenderbuffer;
     api->CheckFramebufferStatus = mock::CheckFramebufferStatus;
+    api->BlitFramebuffer = mock::BlitFramebuffer;
     api->DrawBuffers = mock::DrawBuffers;
     api->ReadPixels = mock::ReadPixels;
 }

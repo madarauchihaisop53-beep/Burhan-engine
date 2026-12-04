@@ -34,9 +34,10 @@ OWNERSHIP = [
 ALLOWED_PREFIXES = ("rhi/", "tests/")
 ALLOWED_FILES = {"rendering/gl_api.hpp", "rendering/gl_types.hpp", "rendering/gl_api.cpp"}
 PINNED = {
-    # The renderer still binds shaders and sets uniforms; its resource and state paths go through rhi.
-    "rendering/renderer.cpp": 44,
-    "rendering/renderer.hpp": 4,
+    # The renderer now records every pass through rhi::CmdList; the only GL left in it is the
+    # compatibility overload that builds a GlDevice (P0.7), plus comments naming the old layer.
+    "rendering/renderer.cpp": 2,
+    "rendering/renderer.hpp": 3,
     # These forward a GlApi reference to the renderer/shader layer; they own no GL object.
     "assets/asset_database.cpp": 1,
     "assets/asset_database.hpp": 1,
@@ -84,6 +85,13 @@ def main() -> int:
     unexpected = [rel for rel in counts if rel not in PINNED]
     for rel in unexpected:
         failures.append(f"{rel}: new file uses gl::/GlApi — route it through rhi:: instead")
+
+    # The inventory may only shrink. A pinned file that grows is a regression even though the file
+    # itself is already known: that is how a "temporary" direct call comes back.
+    for rel, count in sorted(counts.items()):
+        limit = PINNED.get(rel)
+        if limit is not None and count > limit:
+            failures.append(f"{rel}: gl::/GlApi references grew from {limit} to {count} — route them through rhi::")
 
     if failures:
         print(f"\n{len(failures)} isolation failure(s):", file=sys.stderr)

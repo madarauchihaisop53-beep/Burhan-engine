@@ -16,6 +16,8 @@ Capabilities NullDevice::defaultCapabilities() {
     caps.maxTextureUnits = 16;
     caps.depthTextures = true;
     caps.instancing = true;
+    caps.hdrColor = true;
+    caps.maxSamples = 4;
     return caps;
 }
 
@@ -119,8 +121,16 @@ FramebufferHandle NullDevice::createFramebuffer(const FramebufferDesc& desc, std
         calls_.push_back("createFramebuffer rejected");
         return FramebufferHandle{0};
     }
-    const TextureSlot* depth = textures_.find(desc.depth.id);
-    if (depth == nullptr) {
+    const TextureSlot* color = desc.color ? textures_.find(desc.color.id) : nullptr;
+    if (desc.color && color == nullptr) {
+        if (error != nullptr) {
+            *error = "framebuffer color texture is stale";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    const TextureSlot* depth = desc.depth ? textures_.find(desc.depth.id) : nullptr;
+    if (desc.depth && depth == nullptr) {
         if (error != nullptr) {
             *error = "framebuffer depth texture is stale";
         }
@@ -128,9 +138,16 @@ FramebufferHandle NullDevice::createFramebuffer(const FramebufferDesc& desc, std
         return FramebufferHandle{0};
     }
     // Same rejection as the GL backend: a colour texture is not a depth attachment.
-    if (!formatInfo(depth->desc.format).depth) {
+    if (depth != nullptr && !formatInfo(depth->desc.format).depth) {
         if (error != nullptr) {
             *error = "framebuffer depth attachment must be a depth format";
+        }
+        calls_.push_back("createFramebuffer rejected");
+        return FramebufferHandle{0};
+    }
+    if (color != nullptr && formatInfo(color->desc.format).depth) {
+        if (error != nullptr) {
+            *error = "framebuffer color attachment must be a color format";
         }
         calls_.push_back("createFramebuffer rejected");
         return FramebufferHandle{0};
@@ -200,7 +217,11 @@ bool NullDevice::destroyVertexArray(VertexArrayHandle handle) {
     return true;
 }
 
-std::unique_ptr<CmdList> NullDevice::createCmdList() { return std::make_unique<NullCmdList>(); }
+std::unique_ptr<CmdList> NullDevice::createCmdList() {
+    auto commands = std::make_unique<NullCmdList>();
+    lastCmdList_ = commands.get();
+    return commands;
+}
 
 
 ShaderHandle NullDevice::createShaderProgram(const ShaderProgramDesc& desc, std::string* error) {
@@ -243,6 +264,25 @@ bool NullDevice::destroyShaderProgram(ShaderHandle handle) {
 void NullDevice::bindShaderProgram(ShaderHandle handle) {
     calls_.push_back(shaders_.find(handle.id) == nullptr ? "bindShaderProgram stale"
                                                          : "bindShaderProgram");
+}
+
+bool NullDevice::bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) {
+    const BufferSlot* slot = buffers_.find(buffer.id);
+    if (slot == nullptr || offset + bytes > slot->desc.bytes) {
+        calls_.push_back("bindUniformBuffer rejected");
+        return false;
+    }
+    calls_.push_back("bindUniformBuffer " + std::to_string(binding));
+    return true;
+}
+
+bool NullDevice::bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) {
+    if (shaders_.find(shader.id) == nullptr || blockName == nullptr) {
+        calls_.push_back("bindUniformBlock rejected");
+        return false;
+    }
+    calls_.push_back("bindUniformBlock " + std::string(blockName) + " -> " + std::to_string(binding));
+    return true;
 }
 
 bool NullDevice::setUniform(ShaderHandle handle, const char* name, const UniformValue& value) {
@@ -292,6 +332,19 @@ bool NullDevice::destroyPipeline(PipelineHandle handle) {
 void NullDevice::bindPipeline(PipelineHandle handle) {
     const PipelineSlot* slot = pipelines_.find(handle.id);
     calls_.push_back(slot == nullptr ? "bindPipeline stale" : "bindPipeline");
+}
+
+
+bool NullDevice::resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) {
+    const FramebufferSlot* src = framebuffers_.find(source.id);
+    const FramebufferSlot* dst = framebuffers_.find(destination.id);
+    if (src == nullptr || dst == nullptr || src->desc.samples <= 1) {
+        calls_.push_back("resolveFramebuffer rejected");
+        return false;
+    }
+    ++stats_.resolves;
+    calls_.push_back("resolveFramebuffer");
+    return true;
 }
 
 }  // namespace rhi

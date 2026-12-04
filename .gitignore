@@ -29,3 +29,6 @@ Thumbs.db
 secrets.properties
 ai-credentials*
 __pycache__/
+
+# ARM64 verification artefacts
+build-arm64/

@@ -73,6 +73,10 @@ namespace burhan {
     X(Uniform4fv)                  \
     X(UniformMatrix3fv)            \
     X(UniformMatrix4fv)            \
+    X(GetUniformBlockIndex)        \
+    X(UniformBlockBinding)         \
+    X(BindBufferBase)              \
+    X(BindBufferRange)             \
     X(GenTextures)                 \
     X(BindTexture)                 \
     X(DeleteTextures)              \
@@ -88,8 +92,10 @@ namespace burhan {
     X(BindRenderbuffer)            \
     X(DeleteRenderbuffers)         \
     X(RenderbufferStorage)        \
+    X(RenderbufferStorageMultisample) \
     X(FramebufferRenderbuffer)     \
     X(CheckFramebufferStatus)      \
+    X(BlitFramebuffer)             \
     X(DrawBuffers)                 \
     X(ReadPixels)
 
@@ -157,6 +163,11 @@ struct GlApi {
     void (*Uniform4fv)(gl::Int, gl::Sizei, const gl::Float*) = nullptr;
     void (*UniformMatrix3fv)(gl::Int, gl::Sizei, gl::Boolean, const gl::Float*) = nullptr;
     void (*UniformMatrix4fv)(gl::Int, gl::Sizei, gl::Boolean, const gl::Float*) = nullptr;
+    // Uniform buffer objects (P1.8): one block bind replaces a run of per-uniform uploads.
+    gl::Uint (*GetUniformBlockIndex)(gl::Uint, const gl::Char*) = nullptr;
+    void (*UniformBlockBinding)(gl::Uint, gl::Uint, gl::Uint) = nullptr;
+    void (*BindBufferBase)(gl::Enum, gl::Uint, gl::Uint) = nullptr;
+    void (*BindBufferRange)(gl::Enum, gl::Uint, gl::Uint, intptr_t, gl::Uintptr) = nullptr;
 
     // textures
     void (*GenTextures)(gl::Sizei, gl::Uint*) = nullptr;
@@ -177,8 +188,11 @@ struct GlApi {
     void (*BindRenderbuffer)(gl::Enum, gl::Uint) = nullptr;
     void (*DeleteRenderbuffers)(gl::Sizei, const gl::Uint*) = nullptr;
     void (*RenderbufferStorage)(gl::Enum, gl::Enum, gl::Sizei, gl::Sizei) = nullptr;
+    void (*RenderbufferStorageMultisample)(gl::Enum, gl::Sizei, gl::Enum, gl::Sizei, gl::Sizei) = nullptr;
     void (*FramebufferRenderbuffer)(gl::Enum, gl::Enum, gl::Enum, gl::Uint) = nullptr;
     gl::Enum (*CheckFramebufferStatus)(gl::Enum) = nullptr;
+    void (*BlitFramebuffer)(gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int, gl::Int,
+                            gl::Bitfield, gl::Enum) = nullptr;
     void (*DrawBuffers)(gl::Sizei, const gl::Enum*) = nullptr;
     void (*ReadPixels)(gl::Int, gl::Int, gl::Sizei, gl::Sizei, gl::Enum, gl::Enum, void*) = nullptr;
 

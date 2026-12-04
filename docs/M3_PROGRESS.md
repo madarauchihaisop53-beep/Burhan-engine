@@ -4,7 +4,7 @@ Living record of what M3 has actually shipped, with the numbers that were measur
 that are *not* done. The plan lives in [M3_ROADMAP.md](M3_ROADMAP.md); the reasoning behind this
 slice is [ADR 0005](adr/0005-core-runtime-foundation.md).
 
-Last updated: 2026-12-01. P0-a (runtime foundation), P0.2a (RHI resources), P0.2b (command lists) and P0.2c (resource migration) are landed. P0.3 (reflection) is next and needs owner approval.
+Last updated: 2026-12-02. P0-a (runtime foundation) and all of P0-b (RHI resources, command lists, resource migration, shader programs/pipelines) plus P0.5/P0.6/P0.7 are landed. P0.3 (reflection) is the next eligible packet.
 
 ## 1. What is in the engine now
 
@@ -238,3 +238,191 @@ Gate: `shader.cpp` and `shader.hpp` have left the permitted direct-GL inventory 
 Evidence: 140/140 host, TSan 140/140 with 0 warnings, ASan+UBSan 140/140 with 0 reports and
 `detect_leaks=1`, isolation gate green; CI `46912705890` (arm64 + APK) and `46912705683`
 (sanitizers) success on `cd7b75b`.
+
+## 4i. P0.7 — renderer tests on the null RHI backend (landed 2026-12-02)
+
+`Renderer` no longer calls GL at all. Every pass — sky, shadow, opaque, grid, overlay, frame
+prologue/epilogue — records through `rhi::CmdList`; the 35 direct `gl::` call sites measured on
+2026-12-01 are gone from `renderer.cpp`, and the isolation gate's pin for that file fell from 44 to
+the 2 references of the `GlApi` compatibility overload, and `renderer.hpp`'s pin fell from 4 to 3. The gate itself gained the check its
+docstring already promised: a pinned file that *grows* its GL references now fails (verified by
+planting one).
+
+The only new RHI concepts the migration needed were the ones the work list predicted: blend factors
+(so the overlay passes' `SrcAlpha`/`OneMinusSrcAlpha` is expressible) and granular state setters on
+`CmdList` (`setClearColor`, `setDepthTest`, `setDepthWrite`, `setDepthCompare`, `setBlendEnabled`,
+`setBlendFactors`, `setCullEnabled`, `setCullMode`, `setPolygonOffset`, `setFrontFace`, `setScissor`,
+`bindVertexArray`). `setPipeline` remains the complete-state path a P1.1 pipeline object will own;
+the granular setters exist so the migration could be proven call-for-call, and the 40-event
+`renderer_gl_call_sequence_is_stable` test passes **unchanged** through it — the parity proof that
+the renderer change is a refactor, not a rendering change.
+
+`Renderer::initialize(rhi::Device&, …)` is the backend-independent entry point; the existing
+`initialize(const GlApi&, …)` builds and owns a `GlDevice` and delegates. Entry-point completeness
+moved from `Renderer::initialize` into `GlDevice::initialize`, which is where a GL-only concept
+belongs (test: `gl_device_rejects_an_incomplete_entry_point_table`). `deviceInfo()` is filled from
+`rhi::Capabilities`.
+
+Four headless renderer tests run whole frames over `rhi::NullDevice` with no function table at all:
+`renderer_runs_a_full_frame_on_the_null_backend` (pass order, framebuffer/clear/viewport counts,
+draw counts, sampler units, blend factors), `renderer_null_backend_culls_and_counts_draws_without_a_context`,
+`renderer_null_backend_honours_disabling_shadows`, and
+`renderer_null_backend_applies_the_capability_clamp`. Two more pin the new RHI surface
+(`cmd_list_gl_granular_state_matches_the_calls_it_replaces`,
+`cmd_list_pipeline_state_comparison_covers_blend_factors`).
+
+**A real latent bug the migration exposed:** the shadow map was bound with `glActiveTexture(GL_TEXTURE0 + 4)`
+followed by `CmdList::bindTexture(3, …)`, which itself activates its unit — so the depth texture was
+bound on **unit 3**, the slot `uMetalRoughTex` samples, while `uShadowTex` was set to 4. The direct
+`gl::` call had become dead weight that made the bug invisible. It is now `bindTexture(4, …)` on both
+backends; the headless test asserts unit 4 is the last texture unit bound. **This changes rendering
+on device** (shadows were previously sampled from whatever was on unit 4, i.e. nothing), so visual
+shadow correctness is unverified here — no device in this session.
+
+Evidence: 147/147 host after a clean rebuild; TSan 147/147 with 0 warnings; ASan+UBSan 147/147 with
+0 reports and `detect_leaks=1`; `check-gl-isolation.py` green and proven to fail on a planted
+regression; 40-event parity test unchanged. Device-unverified: no phone/GPU in this session.
+
+## 4j. P1.1 — render graph (landed 2026-12-02)
+
+`rhi/render_graph.hpp` (header-only, so the protected Android source list is untouched): passes
+declare `read`/`write` on named resources; `compile()` validates names, rejects duplicate resources,
+duplicate passes and cycles, and produces a stable topological order; `execute()` runs it. The
+transient pool returns the same texture handle for a repeated (format, extent), so a graph rebuilt
+every frame does not churn GPU allocations.
+
+Ordering semantics are data-flow, not declaration order: a read resolves to the nearest preceding
+writer, and a read declared *before* its writer still resolves to that writer (this frame's value).
+A resource with no writer is imported/constant and adds no edge. Write-after-write keeps declaration
+order. Ties break by declaration index, so the order is deterministic — which is what makes a frame
+testable at all.
+
+`Renderer::render()` no longer hard-codes pass order: `buildFrameGraph()` declares
+`sky → shadow.directional → opaque → grid → overlay` and their resource dependencies once, and
+`render()` updates per-frame inputs (camera, sun, light matrix, visible set, stats) and executes.
+The frame prologue (default framebuffer, clear, front face, cull) stays outside the graph until the
+HDR target (P1.2) turns it into a final blit.
+
+**The 40-event `renderer_gl_call_sequence_is_stable` test passes unchanged**: the compiled graph
+reproduces the historical frame order exactly, so this is a structural refactor, not a rendering
+change. Introspection: `renderer.frameGraph().order()`.
+
+Honest scope, also in the header: the graph orders and executes, but passes still bind their own
+targets (automatic target binding arrives with P1.2's HDR target), there is no pass culling (every
+declared pass has a side effect the frame needs), and there are no barriers because GL ES 3.0 has
+nothing to express there — that part belongs to `rhi/vk` in P6.
+
+Tests: `render_graph_orders_passes_by_declared_dependencies`,
+`render_graph_rejects_cycles_unknown_resources_and_duplicate_names`,
+`render_graph_transient_pool_reuses_matching_targets`,
+`render_graph_preserves_declaration_order_for_independent_passes`,
+`renderer_declares_its_frame_as_a_render_graph`.
+
+Evidence: 152/152 host after a clean rebuild; TSan and ASan/UBSan runs recorded in the integration
+log; isolation gate green; 40-event test unchanged.
+
+## 4k. P1.2 — HDR scene target + ACES post pass (landed 2026-12-02)
+The frame no longer renders directly into the swapchain. `Renderer` creates an `Rgba16f` colour
+target plus a `Depth24` target and a framebuffer, the scene passes render linear HDR into it, and a
+new `post` pass samples it and performs the display transform (exposure, ACES filmic fit, sRGB
+encode). `pbr.frag`, `sky.frag` and `unlit.frag` now write linear values; the old per-shader tone
+map/encode is kept only for the LDR fallback path.
+
+RHI changes are capability-gated and backward compatible:
+- `Format::Rgba16f` is available; `Capabilities::hdrColor` lets a device refuse it.
+- `FramebufferDesc` accepts color and/or depth; wrong attachment types are rejected by both backends.
+- `Renderer` falls back to the previous direct-to-screen pipeline if the HDR target cannot be
+  created, so the renderer still works on devices without renderable half-float colour.
+
+Acceptance: 156 host cases, 0 failures; post-pass content test; HDR and LDR-fallback renderer tests;
+color/depth framebuffer test; the GL sequence test gains exactly the six post-pass events; isolation
+gate green.
+Evidence: TSan 156/156 on rerun (one timing-test flake under concurrent build load, no TSan
+warning), ASan+UBSan+LSan 156/156. No device test.
+
+P1.1 evidence, for reference: 152/152 host after a clean rebuild; TSan and ASan/UBSan runs recorded
+in the integration log; isolation gate green; 40-event test unchanged.
+
+## 4l. P1.3 — post chain: bloom + exposure (landed 2026-12-02)
+Bloom is a graph pass in the HDR chain. `bloom.frag` runs a bright-pass extraction (soft-knee
+threshold in luminance) and a separable 9-tap Gaussian at half resolution, ping-ponging between two
+RGBA16F targets. `post.frag` adds the bloom before exposure and the ACES fit. `RenderSettings` has
+`bloomEnabled`, `bloomThreshold` and `bloomStrength`; the pass stays declared in the graph and does
+no work when disabled, so toggling an effect does not recompile the frame graph.
+
+Acceptance: 158 host cases, 0 failures; the bloom toggle changes the draw count by exactly the
+extract + two blur taps; graph order is sky → shadow → opaque → grid → overlay → bloom → post;
+isolation gate green.
+Evidence: TSan and ASan/UBSan (see integration log). No device test.
+
+P1.2 evidence, for reference: 156/156 host; TSan 156/156 on rerun (timing flake under concurrent
+load, no TSan warning); ASan+UBSan+LSan 156/156. No device test.
+
+## 4m. P1.4 — cascaded shadow maps (landed 2026-12-02)
+`ShadowMap shadowMap_[2]` replaces the single map. A practical split divides view depth into a
+near slice and the remainder; each cascade gets a rotation-stable bounding sphere in light space
+(far cascade also grows over the visible scene bounds as a safety net). The PBR shader picks the
+near or far cascade per fragment from `dot(worldPos - cameraPos, cameraForward)` against
+`uShadowSplit`, so cascade selection is view-depth based rather than radial.
+
+`RenderSettings::shadowCascades` (default 2) clamps to `kMaxShadowCascades`; setting 1 restores a
+single-map frame. Missing shadow maps are created lazily, so a settings change does not require
+reinitialization.
+
+Acceptance: 161 host cases, 0 failures; two-cascade and one-cascade renderer tests; near/far
+selection shader test; GL parity sequence updated with the second cascade's shadow pass.
+Evidence: TSan/ASan (see integration log). No device test.
+
+P1.3 evidence, for reference: 158/158 host; TSan 158/158 on rerun (timing flake under concurrent
+load, no TSan warning); ASan+UBSan+LSan 158/158. No device test.
+
+## 4n. P1.6 — spot lights (landed 2026-12-02)
+`LightType::Spot` no longer renders as a point light. `PointLight` carries a direction and
+inner/outer cone angles; `Engine` stages the world-space direction from the entity transform and
+derives a 20-degree soft core from the serialized outer angle. `pbr.frag` applies a smooth cone
+factor on top of the existing windowed inverse-square range attenuation. A point light is the
+same code path with cos(outer) = -1, so the cone is 1 everywhere and behaviour is unchanged.
+
+Acceptance: 163 host cases, 0 failures; `pbr_shader_applies_a_spot_cone` and
+`renderer_stages_spot_direction_and_cone`; isolation gate green.
+Evidence: TSan/ASan (see integration log). No device test.
+
+P1.4 evidence, for reference: 161/161 host; TSan 161/161; ASan+UBSan+LSan 161/161. No device test.
+
+## 4o. P1.7 — PBR shader variants (landed 2026-12-02)
+`pbr.frag` now uses `HAS_BASE_COLOR_TEX`, `HAS_NORMAL_TEX`, `HAS_METAL_ROUGH_TEX` and
+`HAS_EMISSIVE_TEX` compile-time masks. `Renderer` keeps a 16-entry variant cache keyed by the
+material's texture-presence mask, compiles a program lazily the first time a combination is drawn,
+and reuses it on later frames. The opaque pass applies frame uniforms to the active variant, so
+the variant switch is correct without duplicating frame state across a base program.
+
+`RenderStats::shaderVariants` reports how many variants are live, which is what the test asserts:
+two materials with different texture masks produce two variants, and a second frame does not
+compile more.
+
+Acceptance: 164 host cases, 0 failures; `renderer_compiles_one_pbr_variant_per_texture_combination`;
+isolation gate green.
+Evidence: TSan/ASan (see integration log). No device test.
+
+P1.6 evidence, for reference: 163/163 host; TSan/ASan (see integration log). No device test.
+
+## P1.8 uniform blocks
+
+`FrameBlock` (camera position/forward, sun direction/colour/intensity, sky/ground/ambient/exposure)
+is 112 bytes and uploaded once per frame. `MaterialBlock` (base colour, emissive, metallic,
+roughness, opacity) is 48 bytes per draw, and `ObjectBlock` (model plus a padded normal matrix) is
+128 bytes per draw. All three are std140, binding points 0/1/2, and the shader declares them as
+`layout(std140) uniform` blocks so the CPU arrays and the GPU layout cannot drift.
+
+The RHI gained `bindUniformBuffer` and `bindUniformBlock` on both device and command list. The GL
+backend maps them to `glBindBufferBase`/`glBindBufferRange`/`glGetUniformBlockIndex`/
+`glUniformBlockBinding`; the null backend validates buffer ranges and reports the block bindings.
+`Renderer` creates the three buffers at init, binds block indices once per program (including lazy
+PBR variants), updates frame state once, and updates material/object blocks per draw.
+
+Stats: `uniformBlockUploads == 1` per frame, `materialBlockUploads` and `objectBlockUploads` count
+per-draw updates. The GL uniform table is still used for everything outside the blocks (shadow
+matrices, light arrays, sampler units), which is intentional: those are the next candidates.
+
+Acceptance: 168 host cases, 0 failures; block tests in `test_rhi.cpp` and `test_renderer.cpp`;
+isolation gate green; TSan/ASan in verification log. No device test.
