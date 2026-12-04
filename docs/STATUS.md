@@ -38,9 +38,9 @@ These are no longer claims — they ran:
 - **Kotlin unit tests passed.** `testDebugUnitTest` (project management, AI provider defaults).
 - **Native engine compiled for arm64-v8a with the real NDK 27** and was packaged as
   `lib/arm64-v8a/libburhan_engine.so` by the CMake external build.
-- **Native host suite passed on the runner**: 74/74 at that time (102/102 as of `11576df`, **114/114**
-  after the M3 P0-a slice — also clean under TSan and ASan/UBSan on the host), including the Android
-  translation-unit type-check.
+- **Native host suite passed on the runner**: 74/74 at that time (102/102 as of `11576df`, 114/114
+  after P0-a, **168/168** after P0.7 — also clean under TSan and ASan/UBSan on the host, with leak
+  detection on), including the Android translation-unit type-check.
 - **The package is well formed**: aapt2 read the manifest, the ABI directory exists, shaders are
   packaged under `assets/shaders/`.
 - **The Gradle wrapper bootstrap works**: `./gradlew --version` succeeded on the runner with the

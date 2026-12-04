@@ -104,3 +104,26 @@ TEST(bridge_returns_log_entries_since_a_sequence) {
     const Json none = bridge.logs(last, 50);
     EXPECT_EQ(static_cast<size_t>(0), none["entries"].size());
 }
+
+TEST(bridge_exposes_bart_statistics_and_hardware_profile) {
+    DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+    DiskFileSystem projectFs{burhan_test::freshDir("/tmp/burhan_bart_stats")};
+    projectFs.createDirectories(".");
+    Engine engine;
+    EngineConfig config;
+    config.assetFiles = &assetFs;
+    config.projectFiles = &projectFs;
+    config.shaderDirectory = "shaders";
+    EXPECT_TRUE(engine.initialize(config).ok);
+    engine.setBartEnabled(true);
+    engine.setBartTargetFrameMs(8.0f);
+    engine.setGpuFrameTime(12.5);
+    EXPECT_TRUE(engine.hardwareProfile().maxTextureSize > 0 ||
+                engine.capabilityTier() == bart::CapabilityTier::Unknown);
+    const Json stats = engine.statsJson();
+    EXPECT_TRUE(stats.find("bart") != stats.end());
+    EXPECT_TRUE(stats["bart"]["enabled"] == true);
+    EXPECT_TRUE(stats["bart"]["tier"].is_string());
+    EXPECT_TRUE(stats["bart"].find("adaptations") != stats["bart"].end());
+    engine.shutdown();
+}

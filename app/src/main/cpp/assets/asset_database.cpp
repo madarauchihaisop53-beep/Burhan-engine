@@ -542,7 +542,7 @@ const GpuMesh* AssetDatabase::mesh(rhi::Device& device, AssetId id, std::string*
     if (gpuIt != gpuMeshes_.end()) {
         return gpuIt->second.get();
     }
-    if (failedUploads_.count(id) > 0) {
+    if (failedMeshUploads_.count(id) > 0) {
         return nullptr;
     }
     const auto dataIt = meshData_.find(id);
@@ -558,7 +558,7 @@ const GpuMesh* AssetDatabase::mesh(rhi::Device& device, AssetId id, std::string*
         if (error != nullptr) {
             *error = uploadError;
         }
-        failedUploads_[id] = true;
+        failedMeshUploads_[id] = true;
         return nullptr;
     }
     const GpuMesh* raw = gpuMesh.get();
@@ -567,14 +567,23 @@ const GpuMesh* AssetDatabase::mesh(rhi::Device& device, AssetId id, std::string*
 }
 
 const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::string* error) {
+    // No role information means a colour map: preserve the pre-BART behaviour for callers that do
+    // not know the material slot (editor previews, tooling).
+    return texture(device, id, TextureRole::BaseColor, error);
+}
+
+const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, TextureRole role,
+                                         std::string* error) {
     if (id == 0) {
         return nullptr;
     }
-    const auto gpuIt = gpuTextures_.find(id);
+    // The same asset can be sampled as colour and as data; those are different GPU resources.
+    const uint64_t key = (static_cast<uint64_t>(id) << 8) | static_cast<uint8_t>(role);
+    const auto gpuIt = gpuTextures_.find(static_cast<AssetId>(key));
     if (gpuIt != gpuTextures_.end()) {
         return gpuIt->second.get();
     }
-    if (failedUploads_.count(id) > 0) {
+    if (failedUploads_.count(static_cast<AssetId>(key)) > 0) {
         return nullptr;
     }
     ImageData image;
@@ -588,7 +597,7 @@ const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::s
         }
         std::vector<uint8_t> bytes;
         if (!fs_->readBinary(record->relativePath, &bytes)) {
-            failedUploads_[id] = true;
+            failedUploads_[static_cast<AssetId>(key)] = true;
             return nullptr;
         }
         auto decoded = TextureLoader::decodeFromMemory(bytes);
@@ -596,7 +605,7 @@ const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::s
             if (error != nullptr) {
                 *error = decoded.error();
             }
-            failedUploads_[id] = true;
+            failedUploads_[static_cast<AssetId>(key)] = true;
             return nullptr;
         }
         image = decoded.value();
@@ -604,26 +613,109 @@ const GpuTexture* AssetDatabase::texture(rhi::Device& device, AssetId id, std::s
     }
     auto texture = std::make_unique<GpuTexture>();
     TextureSampler sampler;
+    // Mipmaps preserve minification quality on all maps; the RHI still creates exactly what the
+    // device supports (and the null backend records it).
+    sampler.mipmaps = true;
+    const bool srgb = textureRoleIsSrgb(role);
     std::string uploadError;
-    if (!texture->create2D(device, image, sampler, true, &uploadError)) {
+    if (!texture->create2D(device, image, sampler, srgb, &uploadError)) {
         if (error != nullptr) {
             *error = uploadError;
         }
-        failedUploads_[id] = true;
+        failedUploads_[static_cast<AssetId>(key)] = true;
         return nullptr;
     }
     const GpuTexture* raw = texture.get();
-    gpuTextures_[id] = std::move(texture);
+    gpuTextures_[static_cast<AssetId>(key)] = std::move(texture);
+    textureRoles_[key] = role;
+    if (srgb) {
+        ++srgbTextureCount_;
+    } else {
+        ++linearTextureCount_;
+    }
+    ++mipmappedTextureCount_;
     return raw;
 }
 
-void AssetDatabase::releaseGpuResources(const GlApi& gl) {
+const GpuMesh* AssetDatabase::meshLod(rhi::Device& device, AssetId id, int lod,
+                                      bart::LodStats* stats, std::string* error) {
+    if (lod <= 0) {
+        return mesh(device, id, error);
+    }
+    const uint64_t key = (static_cast<uint64_t>(id) << 8) | static_cast<uint8_t>(std::clamp(lod, 1, 255));
+    const auto cached = gpuMeshLods_.find(key);
+    if (cached != gpuMeshLods_.end()) {
+        if (stats != nullptr) {
+            const auto found = lodStats_.find(key);
+            *stats = found != lodStats_.end() ? found->second : bart::LodStats{};
+        }
+        return cached->second.get();
+    }
+    const auto source = meshData_.find(id);
+    if (source == meshData_.end()) {
+        if (error != nullptr) {
+            *error = "mesh data not loaded for asset";
+        }
+        return nullptr;
+    }
+    bart::LodStats generatedStats;
+    MeshData lodData =
+        bart::generateLod(source->second, lod, bart::lodTargetRatio(lod), &generatedStats);
+    auto gpuMesh = std::make_unique<GpuMesh>();
+    std::string uploadError;
+    if (!gpuMesh->upload(device, lodData, &uploadError)) {
+        if (error != nullptr) {
+            *error = uploadError;
+        }
+        return nullptr;
+    }
+    const GpuMesh* raw = gpuMesh.get();
+    gpuMeshLods_[key] = std::move(gpuMesh);
+    lodStats_[key] = generatedStats;
+    if (stats != nullptr) {
+        *stats = generatedStats;
+    }
+    return raw;
+}
+
+void AssetDatabase::clearLods() {
+    for (auto& entry : gpuMeshLods_) {
+        if (entry.second) {
+            entry.second->destroy();
+        }
+    }
+    gpuMeshLods_.clear();
+    lodStats_.clear();
+}
+
+AssetDatabase::MaterialTextures AssetDatabase::materialTextures(rhi::Device& device,
+                                                               const PbrMaterial& material,
+                                                               std::string* error) {
+    MaterialTextures textures;
+    textures.baseColor = material.baseColorTexture != 0
+                             ? texture(device, material.baseColorTexture, TextureRole::BaseColor, error)
+                             : nullptr;
+    textures.normal = material.normalTexture != 0
+                          ? texture(device, material.normalTexture, TextureRole::Normal, error)
+                          : nullptr;
+    textures.metallicRoughness =
+        material.metallicRoughnessTexture != 0
+            ? texture(device, material.metallicRoughnessTexture, TextureRole::MetallicRoughness, error)
+            : nullptr;
+    textures.emissive = material.emissiveTexture != 0
+                            ? texture(device, material.emissiveTexture, TextureRole::Emissive, error)
+                            : nullptr;
+    return textures;
+}
+
+void AssetDatabase::releaseGpuResources(const GlApi& /*gl*/) {
     for (auto& entry : gpuMeshes_) {
         if (entry.second) {
             entry.second->destroy();
         }
     }
     gpuMeshes_.clear();
+    clearLods();
     for (auto& entry : gpuTextures_) {
         if (entry.second) {
             entry.second->destroy();
@@ -631,6 +723,11 @@ void AssetDatabase::releaseGpuResources(const GlApi& gl) {
     }
     gpuTextures_.clear();
     failedUploads_.clear();
+    failedMeshUploads_.clear();
+    textureRoles_.clear();
+    srgbTextureCount_ = 0;
+    linearTextureCount_ = 0;
+    mipmappedTextureCount_ = 0;
 }
 
 size_t AssetDatabase::cpuMemoryBytes() const {

@@ -1,10 +1,24 @@
 #version 300 es
 // BURHAN ENGINE - metallic/roughness PBR fragment stage.
 // Cook-Torrance GGX specular + Lambert diffuse, hemisphere ambient, one directional
-// light with PCF shadowing and up to 8 point lights. Tonemapped with ACES fit and
-// encoded to sRGB manually (the default framebuffer is not sRGB capable on ES 3.0).
+// light with PCF shadowing and up to 8 point lights. Writes linear HDR; the post pass
+// owns exposure, the ACES fit and the sRGB encode.
 precision highp float;
 precision highp sampler2DShadow;
+
+// Compile-time feature masks (one program per combination the material set uses).
+#ifndef HAS_BASE_COLOR_TEX
+#define HAS_BASE_COLOR_TEX 0
+#endif
+#ifndef HAS_NORMAL_TEX
+#define HAS_NORMAL_TEX 0
+#endif
+#ifndef HAS_METAL_ROUGH_TEX
+#define HAS_METAL_ROUGH_TEX 0
+#endif
+#ifndef HAS_EMISSIVE_TEX
+#define HAS_EMISSIVE_TEX 0
+#endif
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -13,12 +27,23 @@ in vec3 vTangent;
 
 out vec4 fragColor;
 
-uniform vec3 uCameraPos;
-uniform vec3 uBaseColorFactor;
-uniform float uMetallic;
-uniform float uRoughness;
-uniform vec3 uEmissiveFactor;
-uniform float uOpacity;
+// Frame constants in one std140 block: 7 vec4 = 112 bytes, one update per frame instead of
+// ~28 individual uploads. vec4 packing keeps the CPU and GPU layouts identical.
+layout(std140) uniform FrameBlock {
+    vec4 uCameraPos;        // xyz
+    vec4 uCameraForward;    // xyz
+    vec4 uLightDir;         // xyz
+    vec4 uLightColor;       // rgb = colour, a = intensity
+    vec4 uSkyColor;         // rgb
+    vec4 uGroundColor;      // rgb
+    vec4 uAmbientExposure;  // x = ambient, y = exposure, z = hdr flag
+};
+// Per-material constants. One 48-byte block per draw replaces five scalar/vector uploads.
+layout(std140) uniform MaterialBlock {
+    vec4 uBaseColorFactor;   // rgb
+    vec4 uEmissiveFactor;    // rgb
+    vec4 uMaterialParams;    // x = metallic, y = roughness, z = opacity
+};
 
 uniform sampler2D uBaseColorTex;
 uniform sampler2D uNormalTex;
@@ -29,22 +54,19 @@ uniform int uHasNormalTex;
 uniform int uHasMetalRoughTex;
 uniform int uHasEmissiveTex;
 
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
-uniform float uLightIntensity;
-uniform vec3 uSkyColor;
-uniform vec3 uGroundColor;
-uniform float uAmbientIntensity;
-uniform float uExposure;
-
 uniform sampler2DShadow uShadowTex;
+uniform sampler2DShadow uShadowTexFar;
 uniform mat4 uShadowMatrix;
+uniform mat4 uShadowMatrixFar;
 uniform int uShadowEnabled;
 uniform float uShadowTexelSize;
+uniform float uShadowSplit;  // view-space depth where the far cascade takes over
 
 uniform int uPointLightCount;
-uniform vec4 uPointLightPos[8];    // xyz = position, w = range
-uniform vec4 uPointLightColor[8];  // rgb = colour, a = intensity
+uniform vec4 uPointLightPos[8];        // xyz = position, w = range
+uniform vec4 uPointLightColor[8];      // rgb = colour, a = intensity
+uniform vec4 uPointLightSpotDir[8];    // xyz = spot direction
+uniform vec4 uPointLightSpotAngle[8];  // x = cos(inner/2), y = cos(outer/2)
 
 const float PI = 3.14159265359;
 
@@ -72,7 +94,6 @@ vec3 fresnelSchlick(float cosTheta, vec3 f0) {
 }
 
 vec3 acesFilm(vec3 x) {
-    // Narkowicz ACES approximation - cheap enough for mobile GPUs.
     const float a = 2.51;
     const float b = 0.03;
     const float c = 2.43;
@@ -81,11 +102,8 @@ vec3 acesFilm(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-float shadowVisibility(vec3 normal, vec3 lightDir) {
-    if (uShadowEnabled == 0) {
-        return 1.0;
-    }
-    vec4 lightSpace = uShadowMatrix * vec4(vWorldPos + normal * 0.015, 1.0);
+float shadowTap(sampler2DShadow shadowMap, mat4 lightMatrix, vec3 normal, vec3 lightDir, vec3 worldPos) {
+    vec4 lightSpace = lightMatrix * vec4(worldPos + normal * 0.015, 1.0);
     vec3 proj = lightSpace.xyz / lightSpace.w;
     proj = proj * 0.5 + 0.5;
     if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
@@ -96,10 +114,21 @@ float shadowVisibility(vec3 normal, vec3 lightDir) {
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             vec2 offset = vec2(float(x), float(y)) * uShadowTexelSize;
-            sum += texture(uShadowTex, vec3(proj.xy + offset, proj.z - bias));
+            sum += texture(shadowMap, vec3(proj.xy + offset, proj.z - bias));
         }
     }
     return sum / 9.0;
+}
+
+float shadowVisibility(vec3 normal, vec3 lightDir, float viewDepth) {
+    if (uShadowEnabled == 0) {
+        return 1.0;
+    }
+    // The near cascade carries contact detail; the far cascade covers the rest of the frustum.
+    if (viewDepth < uShadowSplit) {
+        return shadowTap(uShadowTex, uShadowMatrix, normal, lightDir, vWorldPos);
+    }
+    return shadowTap(uShadowTexFar, uShadowMatrixFar, normal, lightDir, vWorldPos);
 }
 
 // Analytic approximation of the split-sum environment BRDF (Karis, "Physically Based Shading
@@ -132,37 +161,40 @@ vec3 shade(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, float metallic, f
 }
 
 void main() {
-    vec3 albedo = uBaseColorFactor;
-    if (uHasBaseColorTex == 1) {
-        albedo *= texture(uBaseColorTex, vUv).rgb;
-    }
+    vec3 albedo = uBaseColorFactor.rgb;
+#if HAS_BASE_COLOR_TEX
+    albedo *= texture(uBaseColorTex, vUv).rgb;
+#endif
 
-    float metallic = uMetallic;
-    float roughness = uRoughness;
-    if (uHasMetalRoughTex == 1) {
-        vec4 mr = texture(uMetalRoughTex, vUv);
-        roughness *= mr.g;
-        metallic *= mr.b;
-    }
+    float metallic = clamp(uMaterialParams.x, 0.0, 1.0);
+    float roughness = clamp(uMaterialParams.y, 0.04, 1.0);
+#if HAS_METAL_ROUGH_TEX
+    vec4 mr = texture(uMetalRoughTex, vUv);
+    roughness *= mr.g;
+    metallic *= mr.b;
+    roughness = clamp(roughness, 0.04, 1.0);
+    metallic = clamp(metallic, 0.0, 1.0);
+#endif
     roughness = clamp(roughness, 0.045, 1.0);
     metallic = clamp(metallic, 0.0, 1.0);
 
     vec3 n = normalize(vNormal);
-    if (uHasNormalTex == 1) {
+#if HAS_NORMAL_TEX
         vec3 tangentNormal = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;
         vec3 t = normalize(vTangent - n * dot(n, vTangent));
         vec3 b = cross(n, t);
         n = normalize(mat3(t, b, n) * tangentNormal);
-    }
+#endif
 
-    vec3 v = normalize(uCameraPos - vWorldPos);
+    vec3 v = normalize(uCameraPos.xyz - vWorldPos);
+    float viewDepth = dot(vWorldPos - uCameraPos.xyz, uCameraForward.xyz);
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 outgoing = vec3(0.0);
 
     // Directional light
-    vec3 l = normalize(-uLightDir);
-    float visibility = shadowVisibility(n, l);
-    outgoing += shade(n, v, l, uLightColor * uLightIntensity * visibility, albedo, metallic, roughness, f0);
+    vec3 l = normalize(-uLightDir.xyz);
+    float visibility = shadowVisibility(n, l, viewDepth);
+    outgoing += shade(n, v, l, uLightColor.rgb * uLightColor.a * visibility, albedo, metallic, roughness, f0);
 
     // Point lights
     for (int i = 0; i < 8; ++i) {
@@ -179,26 +211,35 @@ void main() {
         // Smooth windowed inverse-square falloff: keeps light radius predictable.
         float window = clamp(1.0 - pow(dist / max(lightPos.w, 0.001), 4.0), 0.0, 1.0);
         float attenuation = window * window / (1.0 + dist * dist);
+        // Spot cone: 1 inside the inner cone, smooth to 0 at the outer cone. A point light
+        // has cos(outer) = -1, so the cone factor is 1 everywhere.
+        vec2 cone = uPointLightSpotAngle[i].xy;
+        float coneDot = dot(-plDir, normalize(uPointLightSpotDir[i].xyz));
+        float coneFactor = clamp((coneDot - cone.y) / max(cone.x - cone.y, 1e-4), 0.0, 1.0);
+        attenuation *= coneFactor * coneFactor;
         vec3 radiance = uPointLightColor[i].rgb * uPointLightColor[i].a * attenuation;
         outgoing += shade(n, v, plDir, radiance, albedo, metallic, roughness, f0);
     }
 
     // Hemispherical ambient approximation of image based lighting: diffuse from the surface
     // facing the sky, specular from the split-sum approximation above.
-    vec3 envRadiance = mix(uGroundColor, uSkyColor, 0.5 + 0.5 * n.y) * uAmbientIntensity;
+    vec3 envRadiance = mix(uGroundColor.rgb, uSkyColor.rgb, 0.5 + 0.5 * n.y) * uAmbientExposure.x;
     float nDotV = max(dot(n, v), 0.0);
     vec2 envBrdf = envBRDFApprox(roughness, nDotV);
     vec3 ambientDiffuse = envRadiance * albedo * (1.0 - metallic);
     vec3 ambientSpecular = envRadiance * (f0 * envBrdf.x + envBrdf.y);
     vec3 ambient = ambientDiffuse + ambientSpecular;
-    vec3 emissive = uEmissiveFactor;
-    if (uHasEmissiveTex == 1) {
-        emissive *= texture(uEmissiveTex, vUv).rgb;
-    }
+    vec3 emissive = uEmissiveFactor.rgb;
+#if HAS_EMISSIVE_TEX
+    emissive *= texture(uEmissiveTex, vUv).rgb;
+#endif
 
     vec3 color = ambient + outgoing + emissive;
-    color *= uExposure;
-    color = acesFilm(color);
-    color = pow(color, vec3(1.0 / 2.2));
-    fragColor = vec4(color, uOpacity);
+    if (uAmbientExposure.z < 0.5) {
+        color *= uAmbientExposure.y;
+        color = acesFilm(color);
+        color = pow(color, vec3(1.0 / 2.2));
+    }
+    // HDR: linear output; post owns exposure, tone map and the display encode.
+    fragColor = vec4(color, uMaterialParams.z);
 }

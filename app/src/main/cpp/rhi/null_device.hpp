@@ -14,6 +14,8 @@
 namespace burhan {
 namespace rhi {
 
+class NullCmdList;
+
 class NullDevice final : public Device {
 public:
     explicit NullDevice(Capabilities caps = defaultCapabilities());
@@ -32,6 +34,7 @@ public:
 
     FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) override;
     bool destroyFramebuffer(FramebufferHandle handle) override;
+    bool resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) override;
 
     VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) override;
     bool destroyVertexArray(VertexArrayHandle handle) override;
@@ -42,6 +45,8 @@ public:
     bool destroyShaderProgram(ShaderHandle handle) override;
     void bindShaderProgram(ShaderHandle handle) override;
     bool setUniform(ShaderHandle handle, const char* name, const UniformValue& value) override;
+    bool bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) override;
+    bool bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) override;
 
     PipelineHandle createPipeline(const PipelineDesc& desc, std::string* error) override;
     bool destroyPipeline(PipelineHandle handle) override;
@@ -54,6 +59,9 @@ public:
     const std::vector<std::string>& calls() const { return calls_; }
     void clearCalls() { calls_.clear(); }
     int idleCalls() const { return idleCalls_; }
+    // The most recently created command list, for tests that want to inspect a frame after the
+    // renderer has recorded it. Not owned here (the caller holds the unique_ptr); null until created.
+    NullCmdList* lastCmdList() const { return lastCmdList_; }
     const TextureDesc* textureDesc(TextureHandle handle) const;
 
 private:
@@ -89,6 +97,7 @@ private:
     DeviceStats stats_{};
     std::vector<std::string> calls_;
     int idleCalls_ = 0;
+    NullCmdList* lastCmdList_ = nullptr;
 };
 
 }  // namespace rhi

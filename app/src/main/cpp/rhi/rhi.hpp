@@ -33,7 +33,7 @@ enum class Format : uint8_t {
     Depth16,
     Depth24,
     Depth32f,
-    Rgba16f,  // reserved for the P1 HDR target; unavailable until the constant lands
+    Rgba16f,  // linear half-float HDR scene target
     Count
 };
 
@@ -103,11 +103,15 @@ struct BufferDesc {
     bool dynamic = false;
 };
 
-// A depth attachment alone is what the shadow pass needs; colour attachments arrive with the deferred
-// graph in P1.3.
+// A framebuffer with an optional colour target and an optional depth target. The shadow map uses
+// depth only; the HDR scene target uses both. At least one attachment is required.
 struct FramebufferDesc {
+    TextureHandle color;
     TextureHandle depth;
     Extent extent{};
+    // 0 or 1 = regular single-sample target. 2/4/... requests multisample renderbuffer storage;
+    // the backend resolves into color/depth with resolveFramebuffer().
+    int samples = 1;
 };
 
 // Declarative vertex input. GL needs a VAO to bind attributes; the null backend needs nothing. Stating
@@ -132,12 +136,20 @@ enum class CompareOp : std::uint8_t { Never, Less, Equal, Lequal, Greater, Noteq
 
 enum class CullMode : std::uint8_t { None, Front, Back };
 
+// The four blend factors the engine's GL ES 3.0 table can express. A wider set belongs with the
+// backend that can actually honour it; listing factors with no constant would be a false capability.
+enum class BlendFactor : std::uint8_t { Zero, One, SrcAlpha, OneMinusSrcAlpha };
+
+enum class FrontFace : std::uint8_t { CounterClockwise, Clockwise };
+
 // Plain data: comparison is the API, so a backend can skip redundant work when it is allowed to.
 struct PipelineState {
     bool depthTest = true;
     bool depthWrite = true;
     CompareOp depthCompare = CompareOp::Less;
     bool blend = false;
+    BlendFactor blendSrc = BlendFactor::SrcAlpha;
+    BlendFactor blendDst = BlendFactor::OneMinusSrcAlpha;
     CullMode cull = CullMode::Back;
     bool polygonOffset = false;
     float polygonOffsetFactor = 0.0f;
@@ -177,6 +189,11 @@ struct Capabilities {
     int maxTextureUnits = 0;
     bool depthTextures = false;
     bool instancing = false;
+    // Rgba16f render targets. GL ES 3.0 does not guarantee float colour attachments on every
+    // device, so the renderer tries and falls back to LDR rather than assuming.
+    bool hdrColor = false;
+    // Maximum MSAA sample count (0 = unsupported). Capability tiers pick 4x only when allowed.
+    int maxSamples = 0;
 };
 
 struct DeviceStats {
@@ -192,6 +209,8 @@ struct DeviceStats {
     int vertexArrays = 0;
     int shaderPrograms = 0;
     int pipelines = 0;
+    // Multisample resolve blits; one per frame when MSAA is active.
+    int resolves = 0;
 };
 
 // Identical rejection on every backend.
@@ -220,6 +239,9 @@ public:
     // Depth-only framebuffer. Creation performs the backend completeness check and reports it.
     virtual FramebufferHandle createFramebuffer(const FramebufferDesc& desc, std::string* error) = 0;
     virtual bool destroyFramebuffer(FramebufferHandle handle) = 0;
+    // Resolves a multisample framebuffer into a single-sample one (colour + depth).
+    // Returns false if either handle is stale or the source is not multisampled.
+    virtual bool resolveFramebuffer(FramebufferHandle source, FramebufferHandle destination) = 0;
 
     // Vertex input state bound to two buffers created by this device.
     virtual VertexArrayHandle createVertexArray(const VertexArrayDesc& desc, std::string* error) = 0;
@@ -239,6 +261,13 @@ public:
     virtual void bindPipeline(PipelineHandle handle) = 0;
 
     // Command lists are created by the device because they need its resource names.
+    // Binds a byte range of a uniform buffer to a block binding point. Returns false when the
+    // backend cannot do it (missing GL entry points, stale buffer), never crashes.
+    virtual bool bindUniformBuffer(uint32_t binding, BufferHandle buffer, size_t offset, size_t bytes) = 0;
+    // Binds a named uniform block in a shader to a binding point. Returns false if the block is
+    // absent (the driver may have optimised it away).
+    virtual bool bindUniformBlock(ShaderHandle shader, const char* blockName, uint32_t binding) = 0;
+
     virtual std::unique_ptr<class CmdList> createCmdList() = 0;
 
     virtual DeviceStats stats() const = 0;

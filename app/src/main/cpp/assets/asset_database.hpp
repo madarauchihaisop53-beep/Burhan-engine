@@ -20,6 +20,7 @@
 #include "platform/file_system.hpp"
 #include "rendering/gl_api.hpp"
 #include "rendering/mesh.hpp"
+#include "rendering/bart_mesh.hpp"
 #include "rendering/texture.hpp"
 #include "scene/scene.hpp"
 
@@ -38,6 +39,7 @@ enum class AssetType : int {
 
 const char* assetTypeName(AssetType type);
 AssetType assetTypeFromExtension(const std::string& extension);
+
 
 struct AssetRecord {
     AssetId id = 0;
@@ -107,10 +109,37 @@ public:
 
     // --- GPU resources --------------------------------------------------------
     const GpuMesh* mesh(rhi::Device& device, AssetId id, std::string* error = nullptr);
+    // BART perceptual geometry: a real reduced-triangle mesh. `lod == 0` is the authored mesh;
+    // higher levels are generated once and cached. Returns the authored mesh (never a fake) when
+    // simplification is not possible, with `stats` describing what actually happened.
+    const GpuMesh* meshLod(rhi::Device& device, AssetId id, int lod,
+                           bart::LodStats* stats = nullptr, std::string* error = nullptr);
+    // Drops generated LODs and their stats (called with the GPU resources on shutdown).
+    void clearLods();
+    // Legacy/default path: a texture with no role is treated as base colour, preserving the
+    // historical behaviour for callers that do not know the material slot.
     const GpuTexture* texture(rhi::Device& device, AssetId id, std::string* error = nullptr);
+    // BART asset enhancement: role-aware upload. The same asset can legally be used by different
+    // slots (e.g. packed data reused as a mask), so cache entries are keyed by (id, role).
+    const GpuTexture* texture(rhi::Device& device, AssetId id, TextureRole role,
+                              std::string* error = nullptr);
+    // Convenience for the renderer: resolves the four PBR slots with their correct transfer
+    // functions. Any role-less fallback keeps the caller's policy explicit.
+    struct MaterialTextures {
+        const GpuTexture* baseColor = nullptr;
+        const GpuTexture* normal = nullptr;
+        const GpuTexture* metallicRoughness = nullptr;
+        const GpuTexture* emissive = nullptr;
+    };
+    MaterialTextures materialTextures(rhi::Device& device, const PbrMaterial& material,
+                                      std::string* error = nullptr);
     void releaseGpuResources(const GlApi& gl);
     size_t gpuMeshCount() const { return gpuMeshes_.size(); }
     size_t gpuTextureCount() const { return gpuTextures_.size(); }
+    // Real BART asset-enhancement counters: which transfer function and mip policy were applied.
+    uint64_t srgbTextureCount() const { return srgbTextureCount_; }
+    uint64_t linearTextureCount() const { return linearTextureCount_; }
+    uint64_t mipmappedTextureCount() const { return mipmappedTextureCount_; }
     size_t cpuMemoryBytes() const;
 
 private:
@@ -129,8 +158,15 @@ private:
     std::unordered_map<AssetId, std::string> builtinMeshes_;
     std::unordered_map<AssetId, ImageData> imageData_;
     mutable std::unordered_map<AssetId, std::unique_ptr<GpuMesh>> gpuMeshes_;
-    mutable std::unordered_map<AssetId, std::unique_ptr<GpuTexture>> gpuTextures_;
-    mutable std::unordered_map<AssetId, bool> failedUploads_;
+    mutable std::unordered_map<uint64_t, std::unique_ptr<GpuMesh>> gpuMeshLods_;
+    mutable std::unordered_map<uint64_t, bart::LodStats> lodStats_;
+    mutable std::unordered_map<uint64_t, std::unique_ptr<GpuTexture>> gpuTextures_;
+    mutable std::unordered_map<uint64_t, bool> failedUploads_;
+    mutable std::unordered_map<AssetId, bool> failedMeshUploads_;
+    mutable std::unordered_map<uint64_t, TextureRole> textureRoles_;
+    mutable uint64_t srgbTextureCount_ = 0;
+    mutable uint64_t linearTextureCount_ = 0;
+    mutable uint64_t mipmappedTextureCount_ = 0;
 };
 
 }  // namespace burhan

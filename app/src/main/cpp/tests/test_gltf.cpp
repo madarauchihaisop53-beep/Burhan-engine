@@ -1,4 +1,5 @@
 #include "rhi/null_device.hpp"
+#include "rhi/gl_device.hpp"
 #include <cstring>
 
 #include "assets/asset_database.hpp"
@@ -568,4 +569,97 @@ TEST(samples_m2_import_cleanly) {
         EXPECT_TRUE(bounds.valid);
         EXPECT_NEAR(0.005, bounds.max.x, 1e-3);
     }
+}
+
+
+TEST(asset_database_uploads_material_roles_with_correct_transfer_functions) {
+    DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+    DiskFileSystem projectFs{burhan_test::freshDir("/tmp/burhan_texture_roles")};
+    projectFs.createDirectories("imports");
+    std::vector<uint8_t> bytes;
+    EXPECT_TRUE(assetFs.readBinary("samples/m2/mr-textured.glb", &bytes));
+    EXPECT_TRUE(projectFs.writeBinary("imports/mr-textured.glb", bytes));
+
+    AssetDatabase assets;
+    assets.setFileSystem(&projectFs);
+    Scene scene("roles");
+    auto imported = assets.importFile("imports/mr-textured.glb", &scene, kInvalidEntity);
+    EXPECT_TRUE(imported.ok());
+    if (!imported.ok()) {
+        return;
+    }
+
+    AssetId baseColorId = 0;
+    AssetId dataId = 0;
+    for (const AssetRecord& record : assets.records()) {
+        if (record.type != AssetType::Material) {
+            continue;
+        }
+        const PbrMaterial material = PbrMaterial::fromJson(record.metadata);
+        if (material.baseColorTexture != 0) {
+            baseColorId = material.baseColorTexture;
+        }
+        if (material.metallicRoughnessTexture != 0) {
+            dataId = material.metallicRoughnessTexture;
+        }
+    }
+    EXPECT_TRUE(baseColorId != 0);
+    EXPECT_TRUE(dataId != 0);
+    EXPECT_TRUE(baseColorId != dataId);
+
+    // Null backend: the descriptors are the contract and must differ by role.
+    rhi::NullDevice nullDevice;
+    const GpuTexture* base = assets.texture(nullDevice, baseColorId, TextureRole::BaseColor, nullptr);
+    const GpuTexture* data =
+        assets.texture(nullDevice, dataId, TextureRole::MetallicRoughness, nullptr);
+    EXPECT_TRUE(base != nullptr);
+    EXPECT_TRUE(data != nullptr);
+    EXPECT_TRUE(base != data);
+    const rhi::TextureDesc* baseDesc = nullDevice.textureDesc(base->handle());
+    const rhi::TextureDesc* dataDesc = nullDevice.textureDesc(data->handle());
+    EXPECT_TRUE(baseDesc != nullptr);
+    EXPECT_TRUE(dataDesc != nullptr);
+    EXPECT_TRUE(baseDesc->format == rhi::Format::Rgba8Srgb);
+    EXPECT_TRUE(dataDesc->format == rhi::Format::Rgba8Unorm);
+    EXPECT_TRUE(baseDesc->mipmaps);
+    EXPECT_TRUE(dataDesc->mipmaps);
+    // The same asset requested in the other role is a distinct, correctly typed resource.
+    const GpuTexture* dataAsColor =
+        assets.texture(nullDevice, dataId, TextureRole::BaseColor, nullptr);
+    EXPECT_TRUE(dataAsColor != nullptr);
+    EXPECT_TRUE(dataAsColor != data);
+    EXPECT_TRUE(assets.srgbTextureCount() == 2);
+    EXPECT_TRUE(assets.linearTextureCount() == 1);
+    EXPECT_TRUE(assets.mipmappedTextureCount() == 3);
+
+    // GL backend: the exact internal formats are what the driver receives.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    rhi::GlDevice glDevice(&gl);
+    std::string error;
+    EXPECT_TRUE(glDevice.initialize(&error));
+    AssetDatabase glAssets;
+    glAssets.setFileSystem(&projectFs);
+    auto glImported = glAssets.importFile("imports/mr-textured.glb", &scene, kInvalidEntity);
+    EXPECT_TRUE(glImported.ok());
+    AssetId glBaseId = 0;
+    AssetId glDataId = 0;
+    for (const AssetRecord& record : glAssets.records()) {
+        if (record.type != AssetType::Material) {
+            continue;
+        }
+        const PbrMaterial material = PbrMaterial::fromJson(record.metadata);
+        if (material.baseColorTexture != 0) glBaseId = material.baseColorTexture;
+        if (material.metallicRoughnessTexture != 0) glDataId = material.metallicRoughnessTexture;
+    }
+    const GpuTexture* glBase = glAssets.texture(glDevice, glBaseId, TextureRole::BaseColor, &error);
+    EXPECT_TRUE(glBase != nullptr);
+    EXPECT_EQ(static_cast<int>(gl::kSrgb8Alpha8),
+              burhan_test::MockGl::instance().lastTexImageInternalFormat);
+    const GpuTexture* glData =
+        glAssets.texture(glDevice, glDataId, TextureRole::MetallicRoughness, &error);
+    EXPECT_TRUE(glData != nullptr);
+    EXPECT_EQ(static_cast<int>(gl::kRgba8), burhan_test::MockGl::instance().lastTexImageInternalFormat);
+    EXPECT_TRUE(glAssets.linearTextureCount() == 1);
+    EXPECT_TRUE(glAssets.srgbTextureCount() == 1);
 }
