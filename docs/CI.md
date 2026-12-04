@@ -8,13 +8,27 @@ Runs: [Actions → android-build](https://github.com/madarauchihaisop53-beep/Bur
 
 ## Download the built APK
 
-Every successful build refreshes one rolling release:
+Every commit and every pull request gets its own downloadable debug APK (the standing rule since
+2026-12-02):
 
-**https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk**
+| Tag | Meaning |
+| --- | --- |
+| `debug-<short-sha>` | Immutable build of that exact commit (a prerelease, created on push) |
+| `debug-latest` | Rolling latest build of `main` |
+| `debug-<branch-slug>-latest` | Rolling latest build of a non-main branch (e.g. `debug-arena-13766739-burhan-engine-latest`) |
+| `debug-pr-<n>-latest` | Rolling latest build of pull request `n` (created/updated on PR open, reopen and every push to the branch) |
 
-The same file is attached to the run as the artifact `burhan-engine-debug-apk`. The pull
-request receives a comment with its size, SHA-256, `aapt2 dump badging` output and the list of
-packaged native libraries, so a build can be audited without downloading anything.
+Download URLs follow the pattern
+`https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/<tag>/app-debug.apk`.
+The same file is attached to the run as the artifact `burhan-engine-debug-apk-<full-sha>`. The
+pull request receives a comment with the per-commit and per-PR links, plus the size, SHA-256,
+`aapt2 dump badging` output and the list of packaged native libraries, so a build can be audited
+without downloading anything.
+
+The workflow triggers on every push to `main` and `arena/**` (documentation-only commits
+included) and on `opened`/`reopened` pull-request events — deliberately not on `synchronize`,
+because the push to the PR branch already builds that commit. Releases are published only for
+same-repository events; fork builds still produce the artifact but no releases.
 
 ## What the job does
 
@@ -23,10 +37,10 @@ packaged native libraries, so a build can be audited without downloading anythin
 | Checkout, JDK 17 | Ubuntu 24.04 image, Temurin 17 |
 | Install pinned Android SDK packages | `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.0.12077973`, `cmake;3.22.1` — installed explicitly with `sdkmanager --sdk_root`, with a fallback download of the official command-line tools |
 | Set up Gradle | `gradle/actions/setup-gradle` pinned to Gradle 8.11.1 |
-| Native tests | CMake + Ninja host build of the engine, then the test binary (168 cases today) (also type-checks the Android translation units) |
+| Native tests | CMake + Ninja host build of the engine, then the test binary (the full native suite) (also type-checks the Android translation units) |
 | Build APK | `gradle assembleDebug testDebugUnitTest --continue` |
 | Verify APK contents | asserts the file exists, prints badging, native libraries and packaged shaders |
-| Upload APK / publish release | artifact + rolling `debug-latest` release |
+| Upload APK / publish releases | artifact `burhan-engine-debug-apk-<sha>` + per-commit `debug-<sha>` prerelease, rolling branch tag and rolling `debug-pr-<n>-latest` tag |
 | Wrapper bootstrap smoke test | `./gradlew --version` — covers the wrapper bootstrap that ships in the repo (non-blocking) |
 | Publish failure diagnostics | on failure, posts the Gradle excerpt and failing test assertions as a pull-request comment and as annotations |
 
@@ -54,9 +68,11 @@ of Gradle output and every failing test assertion, and the check run carries err
 
 ## Permissions
 
-The workflow declares `contents: write` (to publish the release) and `pull-requests: write`
+The workflow declares `contents: write` (to publish the releases) and `pull-requests: write`
 (to post the build report). The `GITHUB_TOKEN` is scoped to the repository; no personal token
-is used.
+is used. Releases are skipped for fork builds, whose token is read-only. The workflow queues
+runs per ref (`concurrency` with `cancel-in-progress: false`) so a newer push can never cancel
+an older commit's build — every commit keeps its own APK.
 
 ## Sanitizer gate (`sanitizers.yml`)
 

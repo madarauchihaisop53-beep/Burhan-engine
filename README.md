@@ -39,9 +39,16 @@ third_party/                 GLM, nlohmann/json, stb, Lua 5.4.7 (see LICENSES.md
 
 ## Install the current build
 
-A debug APK is built on every push by GitHub Actions:
+A debug APK is built on every push and every pull request by GitHub Actions, and each build has
+its own download link:
 
-**https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk**
+- per commit (immutable): `https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-<short-sha>/app-debug.apk`
+- per pull request (rolling): `https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-pr-<number>-latest/app-debug.apk`
+- latest on `main` (rolling): `https://github.com/madarauchihaisop53-beep/Burhan-engine/releases/download/debug-latest/app-debug.apk`
+
+Substitute the short commit SHA (or the PR number) for the placeholders — GitHub's
+[releases page](https://github.com/madarauchihaisop53-beep/Burhan-engine/releases) lists all of
+them. See [docs/CI.md](docs/CI.md) for the tag scheme.
 
 ```bash
 adb install -r app-debug.apk

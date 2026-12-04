@@ -3,15 +3,34 @@
 # Builds the debug APK on a clean Ubuntu runner, runs the host native test suite and the Kotlin
 # unit tests, verifies what is inside the APK, and uploads it as an artifact.
 #
+# Every commit and every pull request gets its own downloadable debug APK:
+#
+#   debug-<short-sha>            immutable per-commit build (created on push)
+#   debug-latest                 rolling latest build of main
+#   debug-<branch>-latest        rolling latest build of a non-main branch
+#   debug-pr-<number>-latest     rolling latest build of a pull request
+#
 # Local equivalent: see README.md "Build" and docs/CI.md.
 name: android-build
 
 on:
   workflow_dispatch:
+  pull_request:
+    # A PR opened or reopened gets its own build and a debug-pr-<n>-latest APK right away.
+    # Later pushes to the PR branch are covered by the push trigger; synchronize is left out so
+    # the same commit is not built twice.
+    types: [opened, reopened]
+    branches: ["main", "arena/**"]
   push:
     branches: ["main", "arena/**"]
-    # Documentation changes do not alter the APK, so they do not trigger a rebuild.
-    paths-ignore: ["docs/**", "**.md", "LICENSE*", "LICENSES.md"]
+    # Every commit — including documentation-only ones — gets a debug APK, per the standing
+    # requirement. Documentation changes still trigger the build.
+
+concurrency:
+  # Queue runs for the same ref instead of cancelling: a cancelled run would leave its commit
+  # without an APK, which the per-commit requirement forbids.
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false"
@@ -108,50 +127,118 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: burhan-engine-debug-apk
+          # The full commit SHA in the name makes the artifact unique to its build.
+          name: burhan-engine-debug-apk-${{ github.sha }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: warn
           retention-days: 30
 
       # Publishes the built APK where anyone can download it, and reports the facts about the
       # package (size, checksum, badging) back on the pull request.
-      - name: Publish APK release and report
+      #
+      # Per the standing requirement, every commit and every pull request has a debug APK
+      # available:
+      #   push of a commit       -> immutable prerelease "debug-<short-sha>" plus the rolling
+      #                             branch tag ("debug-latest" on main, otherwise
+      #                             "debug-<branch>-latest"), plus "debug-pr-<n>-latest" when an
+      #                             open PR is found for the branch
+      #   PR opened or reopened  -> rolling "debug-pr-<n>-latest" (the merge-ref build is not
+      #                             tagged as a commit build; the head commit already carries
+      #                             its own "debug-<short-sha>" from the push that built it)
+      # Releases are only published for same-repository events. Fork builds still produce the
+      # APK artifact above, just not the releases (their token is read-only).
+      - name: Publish APK releases and report
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_FROM_EVENT: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euxo pipefail
           APK=app/build/outputs/apk/debug/app-debug.apk
           if [ ! -f "$APK" ]; then echo "APK was not produced; nothing to publish"; exit 0; fi
-          # One rolling release keeps the download link stable across builds.
-          TAG=debug-latest
-          # Facts live in the release body as well as the pull-request comment: a stage review
-          # needs the size and checksum of the exact build even when no PR is open.
+          SAME_REPO=true
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            SAME_REPO=false
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BRANCH="$HEAD_REF"
+            COMMIT="$HEAD_SHA"
+            PR="$PR_FROM_EVENT"
+          else
+            BRANCH="$GITHUB_REF_NAME"
+            COMMIT="$GITHUB_SHA"
+            PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --json number --jq '.[0].number')
+          fi
+          SHORT_SHA="${COMMIT:0:7}"
+          BRANCH_SLUG=$(printf '%s' "$BRANCH" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+|-+$//g' | cut -c1-80)
+          DOWNLOAD="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download"
           SIZE=$(stat -c %s "$APK")
           SHA=$(sha256sum "$APK" | cut -d' ' -f1)
-          NOTES="Debug build of ${GITHUB_SHA} on ${GITHUB_REF_NAME}.
-          size: ${SIZE} bytes
-          sha256: ${SHA}
-          Install with: adb install -r app-debug.apk
-          Requires Android 8.0+ (arm64-v8a)."
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "Debug APK (latest build)" --notes "$NOTES"
-          else
-            gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
-              --title "Debug APK (latest build)" --notes "$NOTES"
+          notes_for() { # <subject>
+            printf 'Debug build of %s.\nsize: %s bytes\nsha256: %s\nInstall with: adb install -r app-debug.apk\nRequires Android 8.0+ (arm64-v8a).\n' "$1" "$SIZE" "$SHA"
+          }
+          publish() { # <tag> <title> <prerelease|release> <notes>
+            local TAG="$1" TITLE="$2" KIND="$3" NOTES="$4"
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              gh release upload "$TAG" "$APK" --clobber --repo "$GITHUB_REPOSITORY"
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes "$NOTES"
+            else
+              if [ "$KIND" = "prerelease" ]; then
+                gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+                  --title "$TITLE" --notes "$NOTES" --prerelease
+              else
+                gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+                  --title "$TITLE" --notes "$NOTES"
+              fi
+            fi
+          }
+          if [ "$SAME_REPO" != "true" ]; then
+            echo "Fork build: APK is published as a workflow artifact only; skipping releases and the PR report."
+            exit 0
           fi
+          PUBLISHED=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            # Immutable per-commit build: this is the APK for this exact commit.
+            publish "debug-$SHORT_SHA" "Debug APK ($SHORT_SHA)" prerelease "$(notes_for "$COMMIT on branch $BRANCH")"
+            PUBLISHED="$PUBLISHED debug-$SHORT_SHA"
+            # Rolling branch build: latest state of the branch.
+            if [ "$BRANCH" = "main" ]; then
+              publish "debug-latest" "Debug APK (latest main build)" release "$(notes_for "main (rolling, currently $COMMIT)")"
+              PUBLISHED="$PUBLISHED debug-latest"
+            else
+              publish "debug-$BRANCH_SLUG-latest" "Debug APK ($BRANCH, latest)" prerelease "$(notes_for "branch $BRANCH (rolling, currently $COMMIT)")"
+              PUBLISHED="$PUBLISHED debug-$BRANCH_SLUG-latest"
+            fi
+          fi
+          # Rolling pull-request build: what to grab when reviewing the PR.
+          if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+            publish "debug-pr-$PR-latest" "Debug APK (PR #$PR, latest)" prerelease "$(notes_for "PR #$PR build (rolling, currently $COMMIT)")"
+            PUBLISHED="$PUBLISHED debug-pr-$PR-latest"
+          fi
+          echo "Published tags:$PUBLISHED"
           BADGING=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 12)
           LIBS=$(unzip -l "$APK" | grep -E "lib/" | awk '{print $4}' | tr '\n' ' ')
           SHADERS=$(unzip -c "$APK" 'assets/shaders/*' 2>/dev/null | grep -c . || true)
-          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
           {
             echo "### Debug APK built"
             echo ""
-            echo "Download: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/app-debug.apk"
-            echo "(stable link, refreshed on every build)"
+            if [ "$EVENT_NAME" = "push" ]; then
+              echo "Per-commit build (immutable): $DOWNLOAD/debug-$SHORT_SHA/app-debug.apk"
+            fi
+            if [ -n "$PR" ] && [ "$PR" != "null" ]; then
+              echo "PR build (rolling): $DOWNLOAD/debug-pr-$PR-latest/app-debug.apk"
+            fi
+            if [ "$EVENT_NAME" = "push" ] && [ "$BRANCH" = "main" ]; then
+              echo "main (rolling): $DOWNLOAD/debug-latest/app-debug.apk"
+            elif [ "$EVENT_NAME" = "push" ] && [ -n "$BRANCH_SLUG" ]; then
+              echo "Branch (rolling): $DOWNLOAD/debug-$BRANCH_SLUG-latest/app-debug.apk"
+            fi
             echo ""
+            echo "- commit: \`$COMMIT\`"
             echo "- size: $SIZE bytes"
             echo "- sha256: \`$SHA\`"
             echo "- native libraries: \`$LIBS\`"
@@ -180,6 +267,8 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_FROM_EVENT: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set +e
           LOG=gradle-build.log
@@ -191,7 +280,13 @@ jobs:
             if [ -f "$LOG" ]; then tail -n 150 "$LOG"; else echo "(no gradle log captured)"; fi
             echo '```'
           } > /tmp/report.md
-          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          if [ -n "$PR_FROM_EVENT" ] && [ "$PR_FROM_EVENT" != "null" ]; then
+            PR="$PR_FROM_EVENT"
+          elif [ -n "$HEAD_REF" ]; then
+            PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$HEAD_REF" --json number --jq '.[0].number')
+          else
+            PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --json number --jq '.[0].number')
+          fi
           if [ -n "$PR" ] && [ "$PR" != "null" ]; then
             gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file /tmp/report.md
           fi
