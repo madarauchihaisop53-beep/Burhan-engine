@@ -196,7 +196,7 @@ Telemetry states (`GpuSampleState`), derived each frame from the newest sample:
 | Host-tested | Yes | **234 cases, 0 failures** (209 before, +25 new). See the list below |
 | Mutation-checked | Yes | (1) Removing the disjoint confirmation fails `gpu_timer_disjoint_after_a_read_invalidates_the_provisional_result` at both assertions. (2) Ignoring the validity state in the controller fails `bart_controller_falls_back_to_cpu_for_every_unusable_gpu_state` at each fallback assertion. Both reverted and re-verified |
 | Shader-validated | Not applicable | No shader changed in this packet |
-| CI-tested | Pending | Push and PR CI on this branch |
+| CI-tested | Yes, on `22be6dd` | `android-build` success (push and pull_request); `sanitizers` success (push, ASan+UBSan and TSan) |
 | Device-tested | **No** | No Mali-G68 or other device has run this path |
 | Visually validated | **No** | Not applicable to timing |
 | Performance-measured | **No** | No GPU time has been measured. The overhead is a count of GL calls, not a time (below) |
