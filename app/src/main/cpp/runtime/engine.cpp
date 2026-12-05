@@ -18,6 +18,22 @@ Engine::Engine() : tools_(createDefaultToolRegistry()) {
     // The platform thermal source is always attached. Without NDK thermal support it reports Unknown,
     // and BART behaves as it did before P2-BART-2.2.
     renderer_.bart().setThermalProvider(&thermal_);
+    // Core architecture (Task 4): wire the owned bus/registry to the
+    // reporter (default: engine log) and register the built-in events.
+    errorReporter_.setHandler(&loggingHandler_);
+    eventBus_.setErrorReporter(&errorReporter_);
+    eventBus_.setTypeRegistry(&typeRegistry_);
+    typeRegistry_.setErrorReporter(&errorReporter_);
+    eventBus_.registerBuiltinEvents();
+    // Declare the built-in events to reflection so editor/AI tooling can
+    // enumerate them (and so the bus's advisory reflection check is quiet).
+    for (const EventDescriptor& descriptor : eventBus_.eventTypes()) {
+        const Result<void> reflected = reflectEventType(typeRegistry_, descriptor);
+        if (!reflected.ok()) {
+            BURHAN_WARN(kTag, "could not reflect event type " << descriptor.name << ": "
+                                                              << reflected.error().toString());
+        }
+    }
 }
 
 Engine::~Engine() { shutdown(); }
@@ -25,7 +41,15 @@ Engine::~Engine() { shutdown(); }
 Status Engine::initialize(const EngineConfig& config) {
     config_ = config;
     if (config_.projectFiles == nullptr) {
-        return Status::failure("engine requires a writable project filesystem");
+        // Critical: nothing downstream can work without a writable project
+        // filesystem. Reported so the lifecycle layer can react to
+        // errorReporter().hasCritical() instead of parsing strings.
+        const Error error = BURHAN_MAKE_ERROR(ErrorCode::InvalidArgument, ErrorCategory::Lifecycle,
+                                              Severity::Critical,
+                                              "engine requires a writable project filesystem", kTag)
+                                .withContext("Engine::initialize");
+        errorReporter_.report(error);
+        return toStatus(error);
     }
     if (!jobs_) {
         // Worker pool: max(1, cores - 1) threads, capped in JobSystem. Created here so every
@@ -76,6 +100,9 @@ Status Engine::initialize(const EngineConfig& config) {
     }
     initialized_ = true;
     BURHAN_INFO(kTag, "engine initialised with " << scene_.entityCount() << " entities");
+    EngineInitializedEvent initializedEvent;
+    initializedEvent.engineVersion = kEngineVersion;
+    eventBus_.publish(initializedEvent);
     return Status::success();
 }
 
@@ -142,6 +169,8 @@ void Engine::shutdownGraphics() {
 }
 
 void Engine::shutdown() {
+    EngineShutdownEvent shutdownEvent;
+    eventBus_.publish(shutdownEvent);
     if (playing_) {
         stop();
     }
@@ -246,6 +275,13 @@ Status Engine::pause(bool paused) {
         skipSimulationFrames_ = 1;
     }
     BURHAN_INFO(kTag, std::string(paused ? "play mode paused" : "play mode resumed"));
+    if (paused) {
+        ApplicationPausedEvent pausedEvent;
+        eventBus_.publish(pausedEvent);
+    } else {
+        ApplicationResumedEvent resumedEvent;
+        eventBus_.publish(resumedEvent);
+    }
     return Status::success();
 }
 
@@ -481,6 +517,10 @@ Status Engine::loadScene() {
     undoStack_.clear();
     syncRenderSettings();
     BURHAN_INFO(kTag, "scene loaded: " << scene_.entityCount() << " entities");
+    SceneLoadedEvent loadedEvent;
+    loadedEvent.sceneName = scene_.name();
+    loadedEvent.entityCount = scene_.entityCount();
+    eventBus_.publish(loadedEvent);
     return Status::success();
 }
 
@@ -670,6 +710,19 @@ Json Engine::statsJson() const {
                            {"max", renderer_.settings().maxPointLights},
                            {"arenaOverflows", frameArena_.overflows()}};
     stats["fps"] = timer_.fps();
+    {
+        const EventBus::Stats eventStats = eventBus_.stats();
+        stats["events"] = Json{{"types", eventStats.eventTypes},
+                               {"subscribers", eventStats.subscribers},
+                               {"published", eventStats.published},
+                               {"dispatched", eventStats.dispatched},
+                               {"failed", eventStats.failed},
+                               {"dropped", eventStats.dropped},
+                               {"queued", eventStats.queued}};
+        stats["reflection"] = Json{{"types", typeRegistry_.typeCount()}};
+        stats["errors"] = Json{{"reported", errorReporter_.reportedCount()},
+                               {"hasCritical", errorReporter_.hasCritical()}};
+    }
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();
     stats["gpuTextures"] = assets_.gpuTextureCount();

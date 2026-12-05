@@ -20,9 +20,12 @@
 
 #include "ai/tool_registry.hpp"
 #include "assets/asset_database.hpp"
+#include "core/error.hpp"
+#include "core/event.hpp"
 #include "core/jobs.hpp"
 #include "core/json.hpp"
 #include "core/memory.hpp"
+#include "core/reflect.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
 #include "physics/physics_world.hpp"
@@ -79,6 +82,23 @@ public:
     ScriptSystem& scripts() { return scripts_; }
     ToolRegistry& tools() { return tools_; }
     const EngineConfig& config() const { return config_; }
+
+    // --- core architecture (Task 4) ---------------------------------------
+    // Owned event bus, type registry and error reporter. Subsystems
+    // communicate through the bus instead of holding pointers to each
+    // other; components register their types in the registry; failures
+    // are reported through the reporter (default: engine log).
+    // Subscription tokens must be destroyed before the Engine (the bus
+    // is destroyed with it). See docs/CORE_ARCHITECTURE.md.
+    EventBus& eventBus() { return eventBus_; }
+    const EventBus& eventBus() const { return eventBus_; }
+    TypeRegistry& typeRegistry() { return typeRegistry_; }
+    const TypeRegistry& typeRegistry() const { return typeRegistry_; }
+    ErrorReporter& errorReporter() { return errorReporter_; }
+    const ErrorReporter& errorReporter() const { return errorReporter_; }
+    // Replaces the default logging handler (e.g. with a collecting handler
+    // in tests). Non-owning: the handler must outlive the Engine.
+    void setErrorHandler(IErrorHandler* handler) { errorReporter_.setHandler(handler); }
 
     // --- play mode ------------------------------------------------------------
     // Entering play mode snapshots the editable scene as a plain value copy of the same
@@ -153,6 +173,14 @@ private:
     PhysicsWorld physics_;
     ScriptSystem scripts_;
     ToolRegistry tools_;
+    // Core architecture (Task 4). Declared before renderer_/jobs_ so they are
+    // destroyed after the subsystems that may publish during teardown.
+    // Order matters: the bus and registry hold a pointer to errorReporter_,
+    // so they must be destroyed first (reverse declaration order).
+    ErrorReporter errorReporter_;
+    LoggingErrorHandler loggingHandler_;
+    EventBus eventBus_;
+    TypeRegistry typeRegistry_;
     // Platform thermal source (P2-BART-2.2). Declared before renderer_ so it outlives the renderer's
     // BART controller, which holds a pointer to it. On host builds it reports Unknown.
     platform::thermal::AndroidThermalProvider thermal_{platform::thermal::loadNativeApi()};

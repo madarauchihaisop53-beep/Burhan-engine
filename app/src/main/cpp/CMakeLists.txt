@@ -32,6 +32,9 @@ set(BURHAN_CORE_SOURCES
     core/memory.cpp
     core/jobs.cpp
     core/profile.cpp
+    core/error.cpp
+    core/event.cpp
+    core/reflect.cpp
     math/frustum.cpp
     math/ray.cpp
     rhi/rhi.cpp
