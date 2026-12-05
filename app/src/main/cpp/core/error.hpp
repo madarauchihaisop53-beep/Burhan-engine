@@ -154,14 +154,47 @@ struct Error {
         .withLocation(__FILE__, __LINE__, __FUNCTION__)
 
 // ---------------------------------------------------------------------------
-// Result<T> — the Expected-style API
+// Result<T> — thin adapter over Expected<T>
 // ---------------------------------------------------------------------------
-
+//
+// Canonical result type: core/result.hpp `Status` / `Expected<T>`. Every
+// subsystem uses it, and it is what the rest of the engine compiles against.
+//
+// Result<T> exists ONLY because structured errors (code/category/severity/
+// source location) are genuinely richer than Expected's single string. It is a
+// *thin adapter*: the success path and the "did it work" operator are delegated
+// to Expected<T>, and it adds exactly two things — the structured Error and the
+// ErrorReporter interop.
+//
+// It is deliberately NOT a competing implementation:
+//   * no independent storage semantics: the value lives in the Expected,
+//   * no monadic andThen()/map() (an earlier revision had them; nothing outside
+//     the adapter used them, and they invited a second idiom),
+//   * explicit conversion both ways (asExpected()/toResult()), so passing one
+//     where the other is expected is a compile error rather than a silent
+//     change of failure representation.
+//
+// Silent-success guard: the Error constructor is explicit, so
+// `Result<EventId> r = someError;` cannot compile by accident. Use
+// Result<T>::failure(error).
+// Defined below (after Error); declared here because the adapter converts.
+Status toStatus(const Error& error);
+Error toError(const Status& status, ErrorCode code = ErrorCode::Unknown,
+              ErrorCategory category = ErrorCategory::Generic, const std::string& subsystem = "");
 template <class T>
 class Result {
 public:
-    Result(T value) : value_(std::move(value)), error_(Error::make(ErrorCode::Ok, ErrorCategory::None, Severity::Info, "")) {}
-    Result(Error error) : error_(std::move(error)) {}
+    Result(T value) : value_(std::move(value)) {}
+    explicit Result(Error error) : error_(std::move(error)) {}
+    // Adopt a legacy Expected: a failure keeps the Expected's message and gains
+    // an Unknown/Generic Error. Success carries the value.
+    explicit Result(const Expected<T>& expected)
+        : error_(expected.ok() ? Error::make(ErrorCode::Ok, ErrorCategory::None, Severity::Info, "")
+                               : toError(expected.status())) {
+        if (expected.ok()) {
+            value_.emplace(expected.value());
+        }
+    }
 
     static Result success(T value) { return Result(std::move(value)); }
     static Result failure(Error error) { return Result(std::move(error)); }
@@ -179,27 +212,13 @@ public:
     const T* operator->() const { return &*value_; }
 
     const Error& error() const { return error_; }
+    // The legacy view of the same outcome.
+    Expected<T> asExpected() const {
+        return ok() ? Expected<T>(*value_) : Expected<T>(Status::failure(error_.message));
+    }
+    explicit operator Expected<T>() const { return asExpected(); }
+
     T valueOr(T fallback) const { return value_.has_value() ? *value_ : std::move(fallback); }
-
-    // Monadic chaining: fn runs only on success; a failure propagates
-    // unchanged (context can be added by the caller via withContext).
-    template <class Fn>
-    auto andThen(Fn&& fn) const -> decltype(fn(std::declval<const T&>())) {
-        using Next = decltype(fn(std::declval<const T&>()));
-        if (!ok()) {
-            return Next::failure(error_);
-        }
-        return fn(*value_);
-    }
-
-    template <class Fn>
-    auto map(Fn&& fn) const -> Result<decltype(fn(std::declval<const T&>()))> {
-        using U = decltype(fn(std::declval<const T&>()));
-        if (!ok()) {
-            return Result<U>::failure(error_);
-        }
-        return Result<U>::success(fn(*value_));
-    }
 
 private:
     std::optional<T> value_;
@@ -210,7 +229,10 @@ template <>
 class Result<void> {
 public:
     Result() = default;
-    Result(Error error) : error_(std::move(error)) {}
+    explicit Result(Error error) : error_(std::move(error)) {}
+    explicit Result(const Status& status)
+        : error_(status.ok ? Error::make(ErrorCode::Ok, ErrorCategory::None, Severity::Info, "")
+                           : toError(status)) {}
 
     static Result success() { return Result(); }
     static Result failure(Error error) { return Result(std::move(error)); }
@@ -219,31 +241,16 @@ public:
     explicit operator bool() const { return ok(); }
     const Error& error() const { return error_; }
 
-    template <class Fn>
-    auto andThen(Fn&& fn) const -> decltype(fn()) {
-        using Next = decltype(fn());
-        if (!ok()) {
-            return Next::failure(error_);
-        }
-        return fn();
-    }
+    Status asStatus() const { return toStatus(error_); }
+    explicit operator Status() const { return asStatus(); }
 
 private:
     Error error_;
 };
 
 // ---------------------------------------------------------------------------
-// Legacy interop (core/result.hpp stays untouched; these are the adapters)
+// Legacy interop (core/result.hpp is the canonical type; these are the adapters)
 // ---------------------------------------------------------------------------
-
-// Structured error -> legacy Status. The message carries code + context so
-// existing Console/editor surfaces keep showing something useful.
-Status toStatus(const Error& error);
-
-// Legacy Status -> structured error. A successful Status becomes Ok; a
-// failure keeps its message and gains the given code/category.
-Error toError(const Status& status, ErrorCode code = ErrorCode::Unknown,
-              ErrorCategory category = ErrorCategory::Generic, const std::string& subsystem = "");
 
 template <class T>
 Result<T> toResult(const Expected<T>& expected) {
@@ -255,10 +262,7 @@ Result<T> toResult(const Expected<T>& expected) {
 
 template <class T>
 Expected<T> toExpected(const Result<T>& result) {
-    if (result.ok()) {
-        return Expected<T>(result.value());
-    }
-    return Expected<T>::failure(toStatus(result.error()).error);
+    return result.asExpected();
 }
 
 // ---------------------------------------------------------------------------

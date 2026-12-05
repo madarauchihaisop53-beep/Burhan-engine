@@ -419,6 +419,12 @@ Status Engine::initialize(const EngineConfig& config) {
         return began;
     }
 
+    // The bus is closed by shutdown() and this Engine is re-initialisable
+    // (Stopped -> Initializing), so reopen it before modules run. Registered
+    // event types survive the reopen; only subscribers and the queue were
+    // cleared, and those belong to the previous incarnation of the modules.
+    eventBus_.reopen();
+
     const ModuleInitReport report = moduleHost_.initializeAll();
     if (!report.success) {
         std::string err = report.summary();
@@ -529,7 +535,12 @@ void Engine::shutdown() {
 
     EngineShutdownEvent shutdownEvent;
     eventBus_.publish(shutdownEvent);
-    eventBus_.clearQueue();
+    // Publish first so subscribers observe a shutdown *before* anything they
+    // might still use is torn down (S5-001 ordering). Then close the bus:
+    // without this it kept accepting publishes and holding subscriber tokens
+    // whose owners were about to be destroyed (S5-007). shutdown() clears
+    // subscribers and the queue and makes later publishes a reported error.
+    eventBus_.shutdown();
 
     if (playing_) {
         endPlaySession();

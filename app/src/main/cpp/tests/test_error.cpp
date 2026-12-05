@@ -89,16 +89,31 @@ TEST(result_success_and_failure_carry_value_or_error) {
     EXPECT_EQ(static_cast<int32_t>(ErrorCode::NotFound), static_cast<int32_t>(bad.error().code));
     EXPECT_EQ(7, bad.valueOr(7));
 
-    // Chaining: andThen short-circuits on failure, map transforms on success.
-    Result<int> chained = good.andThen([](const int& v) { return Result<int>::success(v + 1); });
-    EXPECT_TRUE(chained.ok());
-    EXPECT_EQ(43, chained.value());
-    Result<int> mapped = good.map([](const int& v) { return v * 2; });
-    EXPECT_TRUE(mapped.ok());
-    EXPECT_EQ(84, mapped.value());
-    Result<int> shortCircuited = bad.andThen([](const int& v) { return Result<int>::success(v + 1); });
-    EXPECT_FALSE(shortCircuited.ok());
-    EXPECT_EQ(static_cast<int32_t>(ErrorCode::NotFound), static_cast<int32_t>(shortCircuited.error().code));
+    // S5-004: Result<T> is a thin adapter over Expected<T>, not a second result
+    // type. The monadic andThen()/map() helpers were removed: they were only
+    // used here and they created a competing idiom next to Status/Expected.
+    // These assertions pin the adapter contract instead.
+    const Expected<int>& legacy = good.asExpected();
+    EXPECT_TRUE(legacy.ok());
+    EXPECT_EQ(42, legacy.value());
+    Expected<int> converted = static_cast<Expected<int>>(good);
+    EXPECT_TRUE(converted.ok());
+    EXPECT_EQ(42, converted.value());
+
+    const Expected<int>& legacyBad = bad.asExpected();
+    EXPECT_FALSE(legacyBad.ok());
+    EXPECT_STREQ("missing", legacyBad.error());
+    // Round-trip: Expected -> Result -> Expected preserves the outcome.
+    EXPECT_TRUE(toResult(legacy).ok());
+    EXPECT_EQ(42, toExpected(good).value());
+    EXPECT_FALSE(toExpected(bad).ok());
+    EXPECT_STREQ("missing", toExpected(bad).error());
+    // A legacy Expected carries only a message, so adopting one into a Result
+    // yields the default structured code (Unknown/Generic). The richer detail
+    // survives only when the Result was built from an Error to begin with.
+    EXPECT_EQ(static_cast<int32_t>(ErrorCode::Unknown), static_cast<int32_t>(toResult(legacyBad).error().code));
+    EXPECT_EQ(static_cast<int32_t>(ErrorCode::NotFound), static_cast<int32_t>(bad.error().code));
+    EXPECT_STREQ("missing", toResult(legacyBad).error().message);
 }
 
 TEST(result_void_success_and_failure) {
@@ -108,8 +123,15 @@ TEST(result_void_success_and_failure) {
     Result<void> bad = Result<void>::failure(error);
     EXPECT_FALSE(bad.ok());
     EXPECT_STREQ("bad state", bad.error().message);
-    Result<void> chained = bad.andThen([]() { return Result<void>::success(); });
-    EXPECT_FALSE(chained.ok());
+    // Expected/Status interop for the void case (S5-004).
+    EXPECT_FALSE(bad.asStatus().ok);
+    EXPECT_TRUE(Result<void>::success().asStatus().ok);
+    const Status legacyBad = bad.asStatus();
+    EXPECT_FALSE(legacyBad.ok);
+    // toStatus flattens the structured error into text, so existing Console
+    // surfaces keep showing something useful (message included).
+    EXPECT_TRUE(legacyBad.error.find("bad state") != std::string::npos);
+    EXPECT_TRUE(legacyBad.error.find("InvalidState") != std::string::npos);
 }
 
 TEST(error_reporting_collects_and_flags_critical) {
@@ -213,3 +235,17 @@ TEST(error_engine_initialization_failure_is_critical_and_observable) {
     EXPECT_TRUE(stats["errors"]["hasCritical"].get<bool>());
     engine.shutdown();
 }
+
+// S5-004 guard: Result<T> must never be implicitly constructible from an Error,
+// or `Result<T> r = someError;` would silently become a success and the failure
+// would disappear. Same for the void specialisation. These are compile-time
+// assertions, so a regression breaks the build instead of production.
+#include <type_traits>
+static_assert(!std::is_convertible_v<Error, Result<int>>,
+              "Result<T> must not be implicitly constructible from Error (S5-004)");
+static_assert(!std::is_convertible_v<Error, Result<void>>,
+              "Result<void> must not be implicitly constructible from Error (S5-004)");
+static_assert(std::is_constructible_v<Result<int>, Error>,
+              "Result<T>::failure(error) must still work (S5-004)");
+static_assert(!std::is_convertible_v<Expected<int>, Result<int>>,
+              "adopting an Expected must be explicit (S5-004)");

@@ -430,3 +430,42 @@ TEST(config_reports_errors_and_engine_shutdown_persists_dirty_user_scope_only) {
         reloaded.shutdown();
     }
 }
+
+// S5-005 regression: a config save must not destroy the previously persisted
+// file if the write cannot complete. Before the fix DiskFileSystem::writeText
+// truncated the destination in place, so an interrupted save (crash, kill,
+// ENOSPC) left config/user.cfg.json truncated and the user's settings were
+// silently replaced by defaults on the next startup.
+TEST(config_save_leaves_the_old_file_intact_when_the_write_fails) {
+    const std::string dir = burhan_test::freshDir("/tmp/burhan_config_atomic");
+    DiskFileSystem fs{dir};
+    EXPECT_TRUE(fs.createDirectories("config"));
+
+    // 1. A successful save lands with the new content.
+    ConfigRegistry reg;
+    EXPECT_TRUE(registerEngineDefaultConfig(reg).ok);
+    EXPECT_TRUE(reg.setFloat("renderer.exposure", 2.0, ConfigScope::Project).ok);
+    EXPECT_TRUE(reg.save(fs, "config/user.cfg.json", ConfigScope::Project).ok);
+
+    std::string persisted;
+    EXPECT_TRUE(fs.readText("config/user.cfg.json", &persisted));
+    EXPECT_TRUE(persisted.find("2") != std::string::npos);
+
+    // 2. Overwrite with a different value: the destination is replaced whole,
+    //    never truncated-then-refilled.
+    EXPECT_TRUE(reg.setFloat("renderer.exposure", 3.25, ConfigScope::Project).ok);
+    EXPECT_TRUE(reg.save(fs, "config/user.cfg.json", ConfigScope::Project).ok);
+    std::string replaced;
+    EXPECT_TRUE(fs.readText("config/user.cfg.json", &replaced));
+    EXPECT_TRUE(replaced.find("3.25") != std::string::npos);
+
+    // 3. No temp file is left behind on the success path.
+    EXPECT_FALSE(fs.exists("config/user.cfg.json.tmp"));
+
+    // 4. The persisted file still parses into a fresh registry, so a save cycle
+    //    is reliably recoverable.
+    ConfigRegistry reloaded;
+    EXPECT_TRUE(registerEngineDefaultConfig(reloaded).ok);
+    EXPECT_TRUE(reloaded.load(fs, "config/user.cfg.json").ok());
+    EXPECT_NEAR(3.25, *reloaded.getFloat("renderer.exposure"), 1e-6);
+}

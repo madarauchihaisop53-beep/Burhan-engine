@@ -32,9 +32,23 @@ class Logger {
 public:
     static Logger& instance();
 
-    void setMinLevel(LogLevel level) { minLevel_ = level; }
-    LogLevel minLevel() const { return minLevel_; }
-    void setPlatformSink(PlatformSink sink) { sink_ = sink; }
+    // Both accessors take the same mutex write() holds while it reads minLevel_.
+    // The config listener wired in Engine::registerBuiltinModules() calls
+    // setMinLevel() from whichever thread changed core.logLevel, while job
+    // workers and the render/bridge threads are logging, so an unsynchronised
+    // load/store here is a real data race (TSan: S5-002).
+    void setMinLevel(LogLevel level) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        minLevel_ = level;
+    }
+    LogLevel minLevel() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return minLevel_;
+    }
+    void setPlatformSink(PlatformSink sink) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sink_ = sink;
+    }
 
     void write(LogLevel level, const char* tag, const std::string& message);
 

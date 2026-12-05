@@ -16,6 +16,12 @@ on:
   push:
     branches: ["main", "arena/**"]
     paths-ignore: ["docs/**", "**.md", "LICENSE*"]
+  # S5-006: also run on pull requests. Without this, each PR's CI only proved its
+  # own head on push, and the branch that becomes the trunk was never gated by
+  # the sanitizers before merging. This adds no new permissions.
+  pull_request:
+    branches: ["main"]
+    paths-ignore: ["docs/**", "**.md", "LICENSE*"]
 
 permissions:
   contents: read

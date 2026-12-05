@@ -250,11 +250,24 @@ public:
     std::string diagnostics() const;
 
     // Clears subscribers and the queue; further publish/enqueue fail.
-    // Safe to call more than once. The bus remains usable for
-    // registration/subscription after shutdown only if... it does not:
-    // shutdown is terminal for this instance (create a new bus).
+    // Safe to call more than once.
+    //
+    // Subscription lifetime across shutdown: all subscriptions are dropped.
+    // A Subscription token that outlives shutdown() becomes inert — calling
+    // unsubscribe() on it is a harmless no-op, and it will NOT receive events
+    // even after reopen(). This is deliberate: the owners of those handlers are
+    // being destroyed by the same shutdown, so keeping the entries would leave
+    // the bus holding captures into freed memory. Re-subscribe after reopen().
+    //
+    // Registered event *types* are kept, so no re-registration is needed.
     void shutdown();
     bool isShutdown() const;
+    // Makes a shut-down bus usable again: clears the shutdown flag and drops
+    // any stale subscribers/queued events. Registered event types survive.
+    // Call before re-initialising modules. A no-op on a live bus.
+    // (Engine::shutdown() shuts the bus down and Engine::initialize() reopens
+    // it, because the Engine itself is re-initialisable and owns one bus.)
+    void reopen();
 
 private:
     struct Subscriber {

@@ -26,11 +26,16 @@ const char* eventKindName(EventKind kind) {
 EventBus::EventBus() = default;
 
 EventBus::~EventBus() {
-    // Subscriptions hold a raw bus pointer; the bus must be destroyed
-    // before any Subscription token that references it. Engine declares
-    // the bus before the tokens' owners for exactly this reason. As a
-    // backstop, clear subscribers here so a late unsubscribe is a no-op.
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    // Subscriptions hold a raw bus pointer; every Subscription token must be
+    // destroyed before the bus. This destructor cannot enforce that (a token
+    // destroyed later calls unsubscribe() on freed memory), so owners must
+    // declare the bus before the tokens' owners. Engine documents this in
+    // runtime/engine.hpp.
+    //
+    // Do not lock here: the object is being destroyed and taking a mutex to
+    // clear containers is pointless (no other thread may legally touch the
+    // bus during destruction) while adding a needless lock-order hazard.
+    // Destroying the containers directly is well-defined (S5-003).
     subscribers_.clear();
     while (!queue_.empty()) {
         queue_.pop();
@@ -375,9 +380,20 @@ void EventBus::clearQueue() {
 
 Status EventBus::dispatchNow(const Event& event) {
     // Snapshot under lock, invoke outside it. A handler may therefore
-    // subscribe, unsubscribe or publish re-entrantly without deadlock,
-    // and a subscriber destroyed mid-dispatch is simply absent from the
-    // next snapshot (the snapshot itself keeps handlers alive).
+    // subscribe, unsubscribe or publish re-entrantly without deadlock.
+    //
+    // The snapshot keeps the std::function alive, but NOT the object the
+    // function captures. A handler that destroys another subscriber (the
+    // shape every subsystem uses when it captures `this`) would leave the
+    // following entries calling into freed memory: S5-001, reproduced under
+    // ASan as a heap-use-after-free and as SIGSEGV in a release build.
+    //
+    // Fix: before invoking anything, re-check under the lock that the
+    // subscription is still live. A token removed by an earlier handler is
+    // skipped, so the documented guarantee ("a subscriber destroyed during
+    // dispatch cannot be called again") is now actually true. The handler
+    // copy is dropped while the lock is held, so the subscriber's captured
+    // state has already been freed by the time we would call it — we never do.
     std::vector<Subscriber> snapshot;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -393,7 +409,29 @@ Status EventBus::dispatchNow(const Event& event) {
         return a.order < b.order;
     });
 
+    // True when `token` is still registered for this event id. Callers hold mutex_.
+    const auto stillSubscribed = [this](EventId id, uint64_t token) {
+        const auto it = subscribers_.find(id);
+        if (it == subscribers_.end()) {
+            return false;
+        }
+        for (const Subscriber& live : it->second) {
+            if (live.token == token) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (const auto& subscriber : snapshot) {
+        // A previous handler in this dispatch may have unsubscribed (or
+        // destroyed the owner of) this entry. Never call into it.
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            if (!stillSubscribed(event.eventId(), subscriber.token)) {
+                continue;
+            }
+        }
         bool accepted = true;
         if (subscriber.filter) {
             try {
@@ -483,6 +521,19 @@ void EventBus::shutdown() {
 bool EventBus::isShutdown() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return shutdown_;
+}
+
+void EventBus::reopen() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!shutdown_) {
+        return;
+    }
+    shutdown_ = false;
+    unreflectedWarned_.clear();
+    subscribers_.clear();
+    while (!queue_.empty()) {
+        queue_.pop();
+    }
 }
 
 Subscription::~Subscription() {

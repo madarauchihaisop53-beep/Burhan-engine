@@ -91,12 +91,47 @@ bool DiskFileSystem::writeText(const std::string& path, const std::string& text)
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
     }
-    std::ofstream stream(abs, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-        return false;
+    // Write to a sibling temp file and rename it over the target. A crash,
+    // kill or ENOSPC mid-write then leaves the destination intact instead of
+    // truncated: config/user.cfg.json is written this way on every shutdown
+    // that touched a User-scope setting, so a truncating in-place write could
+    // silently discard the user's persisted settings (S5-005).
+    // std::filesystem::rename replaces atomically on POSIX and on Android.
+    const std::string tmp = abs + ".tmp";
+    {
+        std::ofstream stream(tmp, std::ios::binary | std::ios::trunc);
+        if (!stream) {
+            return false;
+        }
+        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!stream.good()) {
+            stream.close();
+            std::error_code ignored;
+            std::filesystem::remove(tmp, ignored);
+            return false;
+        }
     }
-    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
-    return stream.good();
+    std::error_code ec;
+    std::filesystem::rename(tmp, abs, ec);
+    if (ec) {
+        // Some filesystems reject rename over an existing file; fall back to
+        // an explicit remove-then-rename, then to a direct write as a last
+        // resort so behaviour never becomes worse than before this change.
+        std::filesystem::remove(abs, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, abs, ec);
+        if (ec) {
+            std::error_code cleanup;
+            std::filesystem::remove(tmp, cleanup);
+            std::ofstream stream(abs, std::ios::binary | std::ios::trunc);
+            if (!stream) {
+                return false;
+            }
+            stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+            return stream.good();
+        }
+    }
+    return true;
 }
 
 bool DiskFileSystem::writeBinary(const std::string& path, const std::vector<uint8_t>& data) {

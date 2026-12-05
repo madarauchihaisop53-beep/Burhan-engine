@@ -671,3 +671,33 @@ TEST(handle_registry_destroy_waits_for_in_flight_leases_and_frees_once) {
     EXPECT_EQ(1, *destroyed);  // exactly one destructor run
     EXPECT_EQ(0u, registry.size());
 }
+
+// S5-002 regression: the config listener wired by Engine calls
+// Logger::setMinLevel() from the thread that changed core.logLevel while job
+// workers and bridge threads log. Both accessors must synchronise with write().
+// Before the fix this was a TSan data race on Logger::minLevel_
+// (docs/audit/AUDIT_2026-12-05.md, S5-002).
+TEST(logger_level_changes_are_synchronised_with_concurrent_writes) {
+    Logger& logger = Logger::instance();
+    const LogLevel original = logger.minLevel();
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> loggers;
+    for (int i = 0; i < 2; ++i) {
+        loggers.emplace_back([&stop] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                BURHAN_INFO("logger-race-test", "concurrent write");
+            }
+        });
+    }
+    for (int i = 0; i < 200; ++i) {
+        logger.setMinLevel((i % 2) ? LogLevel::Error : LogLevel::Debug);
+        (void)logger.minLevel();  // reader side must be synchronised too
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : loggers) {
+        t.join();
+    }
+    logger.setMinLevel(original);
+    EXPECT_TRUE(logger.minLevel() == original);
+}

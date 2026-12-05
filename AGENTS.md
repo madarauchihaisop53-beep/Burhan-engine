@@ -39,7 +39,7 @@ Most useful entry points by task: rendering and lighting → `forge-basic-lighti
   them requires the owner's explicit decision, and `docs/agents/protected-paths.txt` lists this file.
 - All GL access goes through the engine's own `GlApi` table — never add direct `<GLES3/gl3.h>` calls.
 - Every native change must keep `./scripts/verify-native.sh` green and must not regress the
-  152-case native suite.
+  native suite (398 cases as of the PR #8-#11 core integration; see `docs/audit/`).
 
 ## Build and verify
 
