@@ -13,7 +13,6 @@ import com.burhan.engine.editor.shell.EventLevel
 import com.burhan.engine.editor.shell.MessageLedger
 import com.burhan.engine.editor.shell.commandReadiness
 import com.burhan.engine.editor.shell.isUserInitiatedCommand
-import com.burhan.engine.editor.shell.shouldAutoPauseOnBackground
 import com.burhan.engine.nativebridge.BurhanNative
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -427,10 +426,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      * A running game is paused: rendering stops with the surface anyway, and pausing here
      * means coming back does not drop an accumulated delta into the first physics step.
      */
+    /**
+     * App lifecycle is forwarded as its own event. The engine decides the consequence (a running play
+     * session pauses, and only that pause is undone on foreground), so the UI no longer pauses it.
+     */
     fun onBackgrounded() {
-        if (shouldAutoPauseOnBackground(_state.value.playing, _state.value.paused)) {
-            send("pause")
-        }
+        send("appLifecycle", "state" to "background")
+    }
+
+    fun onForegrounded() {
+        send("appLifecycle", "state" to "foreground")
     }
 
     fun save() = send("saveScene")

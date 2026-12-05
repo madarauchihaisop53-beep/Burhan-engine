@@ -163,3 +163,302 @@ TEST(bridge_surface_recreation_releases_the_previous_device_and_timer_ring) {
     EXPECT_TRUE(bridge.surfaceDestroyed()["ok"].get<bool>());
     EXPECT_EQ(3 * ring, burhan_test::MockGl::instance().timerQueriesDeleted);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Engine lifecycle integration (Core Architecture Task 1). These drive Engine directly, headless.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct LifecycleRig {
+    DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+    DiskFileSystem projectFs;
+
+    explicit LifecycleRig(const std::string& dir) : projectFs(burhan_test::freshDir(dir)) {
+        projectFs.createDirectories(".");
+    }
+
+    EngineConfig config() {
+        EngineConfig config;
+        config.assetFiles = &assetFs;
+        config.projectFiles = &projectFs;
+        config.shaderDirectory = "shaders";
+        return config;
+    }
+};
+
+std::string lifecycleNames(const std::vector<std::string>& names) {
+    std::string out;
+    for (const std::string& name : names) {
+        out += (out.empty() ? "" : ",") + name;
+    }
+    return out;
+}
+
+std::vector<std::string> stageNames(const InitReport& report) {
+    std::vector<std::string> names;
+    for (const StageResult& stage : report.stages) {
+        names.push_back(stage.name);
+    }
+    return names;
+}
+
+}  // namespace
+
+TEST(engine_initialises_stages_in_dependency_order_and_reports_them) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_order");
+    Engine engine;
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Uninitialized);
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    const InitReport& report = engine.initReport();
+    EXPECT_TRUE(report.ok);
+    EXPECT_STREQ("jobs,physics,scripting,assets,scene", lifecycleNames(stageNames(report)));
+    EXPECT_TRUE(report.stages[2].outcome == StageOutcome::Ok || report.stages[2].outcome == StageOutcome::Degraded);
+    engine.shutdown();
+}
+
+TEST(engine_duplicate_initialize_is_rejected_and_keeps_unsaved_edits) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_duplicate");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    engine.scene().createEntity("UnsavedEdit");
+    const std::size_t before = engine.scene().entityCount();
+    const Status again = engine.initialize(rig.config());
+    EXPECT_FALSE(again.ok);
+    EXPECT_TRUE(again.error.find("already initialized") != std::string::npos);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    // A silent re-init would reload the scene from disk and lose the unsaved entity.
+    EXPECT_EQ(before, engine.scene().entityCount());
+    EXPECT_TRUE(engine.lifecycle().rejectedOperations() >= 1);
+    engine.shutdown();
+}
+
+TEST(engine_failed_initialize_rolls_back_partial_stages_and_recovers) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_failure");
+    auto log = std::make_shared<std::vector<std::string>>();
+    auto failing = std::make_shared<bool>(true);
+    Engine engine;
+    InitStage fault;
+    fault.name = "fault";
+    fault.dependsOn = {"assets"};
+    fault.init = [log, failing] {
+        log->push_back("init:fault");
+        return *failing ? Status::failure("injected") : Status::success();
+    };
+    fault.teardown = [log] { log->push_back("down:fault"); };
+    EXPECT_TRUE(engine.registerInitStage(fault).ok);
+    InitStage after;
+    after.name = "after";
+    after.dependsOn = {"fault"};
+    after.init = [log] {
+        log->push_back("init:after");
+        return Status::success();
+    };
+    EXPECT_TRUE(engine.registerInitStage(after).ok);
+
+    const Status status = engine.initialize(rig.config());
+    EXPECT_FALSE(status.ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Failed);
+    EXPECT_TRUE(engine.lifecycle().lastFailure().find("injected") != std::string::npos);
+    const InitReport& report = engine.initReport();
+    EXPECT_STREQ("fault", report.failedStage);
+    // The stage after the failure never runs. Everything started is rolled back in reverse order,
+    // including the built-in scripting and job stages.
+    EXPECT_STREQ("init:fault,down:fault", lifecycleNames(*log));
+    EXPECT_STREQ("fault,scene,assets,scripting,physics,jobs", lifecycleNames(report.rolledBack));
+    EXPECT_FALSE(engine.scripts().ready());
+    EXPECT_FALSE(engine.play().ok);  // Failed refuses runtime work
+
+    // Safe recovery: shutdown from Failed, then a clean initialise.
+    engine.shutdown();
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
+    EXPECT_TRUE(engine.shutdownReport().ownershipClean());
+    EXPECT_TRUE(engine.shutdownReport().stagesTornDown.empty());  // rollback already tore them down
+    *failing = false;
+    log->clear();
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    EXPECT_STREQ("init:fault,init:after", lifecycleNames(*log));
+    engine.shutdown();
+}
+
+TEST(engine_rejects_invalid_config_without_changing_state) {
+    Engine engine;
+    EngineConfig config;  // no project filesystem
+    EXPECT_FALSE(engine.initialize(config).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Uninitialized);
+    EXPECT_TRUE(engine.lifecycle().lastFailure().empty());
+}
+
+TEST(engine_shutdown_is_dependency_ordered_and_idempotent) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_shutdown");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    engine.shutdown();
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
+    const ShutdownReport& report = engine.shutdownReport();
+    EXPECT_TRUE(report.performed);
+    // Reverse of init: dependents (scene) first, then assets, scripting, physics and finally jobs.
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(report.stagesTornDown));
+    EXPECT_TRUE(report.ownershipClean());
+    // Repeated shutdown does nothing and keeps the first report.
+    engine.shutdown();
+    engine.shutdown();
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+}
+
+TEST(engine_shutdown_before_initialize_is_a_no_op) {
+    Engine engine;
+    engine.shutdown();
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Uninitialized);
+    EXPECT_FALSE(engine.shutdownReport().performed);
+}
+
+TEST(engine_rejects_operations_after_shutdown) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_after_shutdown");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    engine.shutdown();
+    const std::uint64_t rejectedBefore = engine.lifecycle().rejectedOperations();
+    EXPECT_FALSE(engine.play().ok);
+    EXPECT_FALSE(engine.saveScene().ok);
+    EXPECT_FALSE(engine.loadScene().ok);
+    GlApi gl;
+    EXPECT_FALSE(engine.initializeGraphics(gl).ok);
+    engine.update(0.016);  // must be a harmless no-op
+    EXPECT_FALSE(engine.playing());
+    EXPECT_FALSE(engine.graphicsReady());
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
+    EXPECT_TRUE(engine.lifecycle().rejectedOperations() >= rejectedBefore + 4);
+}
+
+TEST(engine_pause_resume_and_stop_while_running) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_play");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    const std::size_t editorCount = engine.scene().entityCount();
+    EXPECT_TRUE(engine.play().ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Running);
+    EXPECT_TRUE(engine.pause(true).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Paused);
+    EXPECT_TRUE(engine.pause(true).ok);  // idempotent
+    EXPECT_FALSE(engine.play().ok);      // already in play mode
+    EXPECT_TRUE(engine.resume().ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Running);
+    EXPECT_FALSE(engine.resume().ok);    // not paused
+    engine.scene().createEntity("RuntimeOnly");
+    EXPECT_TRUE(engine.stop().ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    EXPECT_EQ(editorCount, engine.scene().entityCount());  // runtime change discarded
+    EXPECT_FALSE(engine.stop().ok);
+
+    // Stop while paused is also a clean exit from the play session.
+    EXPECT_TRUE(engine.play().ok);
+    EXPECT_TRUE(engine.pause(true).ok);
+    EXPECT_TRUE(engine.stop().ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    engine.shutdown();
+}
+
+TEST(engine_runtime_failure_discards_play_session_and_refuses_work) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_runtime_failure");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    const std::size_t editorCount = engine.scene().entityCount();
+    EXPECT_TRUE(engine.play().ok);
+    engine.scene().createEntity("RuntimeOnly");
+    EXPECT_TRUE(engine.failRuntime("device lost").ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Failed);
+    EXPECT_STREQ("device lost", engine.lifecycle().lastFailure());
+    EXPECT_FALSE(engine.playing());
+    EXPECT_EQ(editorCount, engine.scene().entityCount());  // the editor scene is what remains
+    EXPECT_FALSE(engine.play().ok);
+    EXPECT_FALSE(engine.pause(true).ok);
+    engine.update(0.1);
+    EXPECT_FALSE(engine.failRuntime("second fault").ok);  // not live any more
+    EXPECT_STREQ("device lost", engine.lifecycle().lastFailure());
+
+    engine.shutdown();
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+    EXPECT_TRUE(engine.shutdownReport().ownershipClean());
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);  // recovers
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    engine.shutdown();
+}
+
+TEST(engine_app_background_pauses_running_session_and_foreground_resumes_only_its_own_pause) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_app");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    // Backgrounding an editing session changes no engine state, but is recorded.
+    EXPECT_TRUE(engine.setAppState(AppState::Background).ok);
+    EXPECT_TRUE(engine.appState() == AppState::Background);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
+    EXPECT_TRUE(engine.setAppState(AppState::Foreground).ok);
+
+    // A running session pauses on background and resumes on foreground.
+    EXPECT_TRUE(engine.play().ok);
+    EXPECT_TRUE(engine.setAppState(AppState::Background).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Paused);
+    EXPECT_TRUE(engine.setAppState(AppState::Background).ok);  // repeated event: unchanged
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Paused);
+    EXPECT_TRUE(engine.setAppState(AppState::Foreground).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Running);
+
+    // A pause the user asked for is not undone by the app returning to the foreground.
+    EXPECT_TRUE(engine.pause(true).ok);
+    EXPECT_TRUE(engine.setAppState(AppState::Background).ok);
+    EXPECT_TRUE(engine.setAppState(AppState::Foreground).ok);
+    EXPECT_TRUE(engine.lifecycleState() == EngineState::Paused);
+    EXPECT_TRUE(engine.stop().ok);
+    engine.shutdown();
+}
+
+TEST(engine_statistics_expose_the_lifecycle_block) {
+    LifecycleRig rig("/tmp/burhan_lifecycle_stats");
+    Engine engine;
+    EXPECT_TRUE(engine.initialize(rig.config()).ok);
+    const Json stats = engine.statsJson();
+    EXPECT_TRUE(stats.find("lifecycle") != stats.end());
+    EXPECT_STREQ("Initialized", stats["lifecycle"]["state"].get<std::string>());
+    EXPECT_STREQ("Foreground", stats["lifecycle"]["app"].get<std::string>());
+    EXPECT_TRUE(stats["lifecycle"]["init"]["ok"] == true);
+    EXPECT_EQ(5u, stats["lifecycle"]["init"]["stages"].size());
+    engine.shutdown();
+    const Json after = engine.statsJson();
+    EXPECT_STREQ("Stopped", after["lifecycle"]["state"].get<std::string>());
+    EXPECT_TRUE(after["lifecycle"]["shutdown"]["ownershipClean"] == true);
+}
+
+TEST(bridge_refuses_a_second_create_and_keeps_the_first_engine) {
+    DiskFileSystem assets{BURHAN_ASSET_DIR};
+    DiskFileSystem project{burhan_test::freshDir("/tmp/burhan_lifecycle_bridge_twice")};
+    project.createDirectories(".");
+    NativeBridge bridge;
+    EXPECT_TRUE(bridge.createEngine(&assets, &project).value("ok", false));
+    const Json second = bridge.createEngine(&assets, &project);
+    EXPECT_FALSE(second.value("ok", true));
+    EXPECT_STREQ("engine already created", second.value("error", std::string()));
+    EXPECT_TRUE(bridge.created());
+    EXPECT_TRUE(bridge.session()->engine().lifecycleState() == EngineState::Initialized);
+}
+
+TEST(bridge_app_lifecycle_command_is_routed_to_the_engine) {
+    DiskFileSystem assets{BURHAN_ASSET_DIR};
+    DiskFileSystem project{burhan_test::freshDir("/tmp/burhan_lifecycle_bridge_command")};
+    project.createDirectories(".");
+    NativeBridge bridge;
+    EXPECT_TRUE(bridge.createEngine(&assets, &project).value("ok", false));
+    const Json background = bridge.command(R"({"cmd":"appLifecycle","state":"background"})");
+    EXPECT_TRUE(background.value("ok", false));
+    EXPECT_STREQ("Background", background.value("app", std::string()));
+    EXPECT_TRUE(bridge.session()->engine().appState() == AppState::Background);
+    const Json foreground = bridge.command(R"({"cmd":"appLifecycle","state":"foreground"})");
+    EXPECT_TRUE(foreground.value("ok", false));
+    EXPECT_TRUE(bridge.session()->engine().appState() == AppState::Foreground);
+    const Json bad = bridge.command(R"({"cmd":"appLifecycle","state":"sideways"})");
+    EXPECT_FALSE(bad.value("ok", true));
+}

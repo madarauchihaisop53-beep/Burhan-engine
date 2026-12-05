@@ -1430,6 +1430,59 @@
       "verified_at": "",
       "lifecycle_audit": "",
       "verification": "Implemented in 3144845 (PR #8). Host 265/265, 0 failures, on plain, ASan+UBSan and TSan. verify-native.sh exit 0 with Android compile check; check-gl-isolation, verify-agent-policy and ledger ok. CI on 3144845: sanitizers success; android-build success (native tests, APK build and JVM tests, APK content, prerelease debug-3144845). Mutation check: reverting the cooldown gate and clearing hold fails 12 governor assertions. NOT run: any Android device, thermal behaviour on hardware, performance. Status left at proposed: the owner approves packets."
+    },
+    {
+      "id": "core-task1-engine-lifecycle",
+      "area": "engine",
+      "title": "Core Architecture Task 1: engine initialisation, shutdown and lifecycle state machine",
+      "objective": "Make engine init, runtime transitions and shutdown explicit, deterministic and safe after failures. Replace implicit flags with one state machine and one transition table. Give subsystems a way to declare init requirements without coupling. Make teardown dependency-aware and ownership-checked. Keep app lifecycle separate from engine state. Stop the Android activity from destroying a persistent engine. Do not rewrite the engine core or change the RHI, renderer, job system, scene or memory architecture.",
+      "status": "proposed",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/cpp/runtime/engine_lifecycle.hpp",
+        "app/src/main/cpp/runtime/engine.hpp",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/editor_bridge/engine_handle_registry.hpp",
+        "app/src/main/cpp/editor_bridge/jni_bridge.cpp",
+        "app/src/main/cpp/editor_bridge/native_bridge.cpp",
+        "app/src/main/cpp/editor_bridge/editor_session.cpp",
+        "app/src/main/cpp/tests/test_core.cpp",
+        "app/src/main/cpp/tests/test_native_bridge.cpp",
+        "app/src/main/java/com/burhan/engine/editor/EditorActivity.kt",
+        "app/src/main/java/com/burhan/engine/editor/EditorViewModel.kt",
+        "docs/ARCHITECTURE.md",
+        "docs/EDITOR_COMMANDS.md",
+        "docs/M3_ROADMAP.md",
+        "docs/agents/backlog.json"
+      ],
+      "depends_on": [],
+      "acceptance": [
+        {"what": "host suite", "command": "./scripts/build-host-tests.sh --run"},
+        {"what": "ASan and UBSan", "command": "./scripts/build-host-tests.sh --sanitize=address,undefined --run"},
+        {"what": "TSan", "command": "./scripts/build-host-tests.sh --sanitize=thread --run"},
+        {"what": "native verification and Android compile check", "command": "./scripts/verify-native.sh"}
+      ],
+      "deliverables": [
+        "Header-only lifecycle state machine with a fixed transition table (runtime/engine_lifecycle.hpp)",
+        "Dependency-ordered InitGraph with rollback and reverse teardown; Engine::registerInitStage()",
+        "Idempotent, ownership-checked Engine::shutdown() and ShutdownReport",
+        "AppLifecycle kept separate from EngineState; appLifecycle editor command",
+        "Engine::failRuntime() recovery path",
+        "OperationGate and ID-based HandleRegistry for the JNI boundary, replacing raw-pointer handles",
+        "Activity no longer destroys the engine; ViewModel releases it in onCleared()",
+        "28 new host cases (15 primitive, 13 engine and bridge)"
+      ],
+      "risks": [
+        "The JNI handle now refers to a registry id, so any code that treats the value as a pointer breaks. Only jni_bridge.cpp uses it.",
+        "Android behaviour on activity recreation and on background/foreground is not device-tested.",
+        "The Kotlin changes are compiled only by the CI android-build workflow; the local host check covers the C++ side only.",
+        "A future subsystem that runs async work must enter the OperationGate, or shutdown can race it."
+      ],
+      "started_at": "",
+      "verified_at": "",
+      "lifecycle_audit": "",
+      "verification": "Implemented on arena/7d296173-burhan-engine (PR #8). Host 293/293, 0 failures, on plain, ASan+UBSan, TSan and verify-native.sh (Android compile check on jni_bridge.cpp and android_platform.cpp). Mutation checks: removing the registry drain crashes with SIGSEGV; removing the failed stage from rollback fails 5 assertions. NOT run: Gradle and NDK builds, any Android device, activity recreation on hardware, performance. Status left at proposed: the owner approves packets."
     }
   ]
 }

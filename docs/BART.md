@@ -191,7 +191,8 @@ uses):
 
 ### Automated
 
-- 14 BART-focused tests: tiers, adaptive deadband/cooldown/thermal, toggles/fallbacks, perceptual
+- 39 BART cases in `tests/test_bart.cpp`, 21 of them added by P2-BART-2.2 (9 governor, 12 adapter).
+  Topics: tiers, adaptive deadband/cooldown/thermal, toggles/fallbacks, perceptual
   protection, deterministic upscaler, benchmark separation, role transfer functions, real LOD
   generation, scaled renderer targets, MSAA+BART coexistence, temporal history, engine JSON.
 - The renderer's 40-event GL call-order test still passes unchanged with BART disabled (default).

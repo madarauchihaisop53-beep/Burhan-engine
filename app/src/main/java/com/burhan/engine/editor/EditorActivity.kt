@@ -174,6 +174,7 @@ class EditorActivity : ComponentActivity() {
         super.onResume()
         // The GL context is preserved across pause/resume, so the scene keeps its GPU state.
         surfaceView?.onResume()
+        viewModel.onForegrounded()
     }
 
     override fun onPause() {
@@ -185,7 +186,10 @@ class EditorActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        viewModel.release()
+        // Deliberately does not release the engine. The ViewModel owns it and survives configuration
+        // changes and activity recreation (locale, font scale, fold). It is released in onCleared(),
+        // which runs only when the editor is finished for good. Releasing here would destroy the
+        // engine on every recreation and rebuild it from disk.
         super.onDestroy()
     }
 

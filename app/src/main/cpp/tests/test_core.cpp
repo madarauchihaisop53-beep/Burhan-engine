@@ -10,14 +10,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/jobs.hpp"
 #include "core/memory.hpp"
 #include "core/profile.hpp"
+#include "editor_bridge/engine_handle_registry.hpp"
 #include "rendering/shadow_map.hpp"
+#include "runtime/engine_lifecycle.hpp"
 #include "editor_bridge/native_bridge.hpp"
 #include "mock_gl.hpp"
 #include "platform/file_system.hpp"
@@ -466,4 +470,359 @@ TEST(memory_stats_aggregate_across_arenas_and_survive_reset_of_peaks) {
     // Live bytes are not history: a reset must not pretend the arenas are empty.
     EXPECT_TRUE(afterReset.usedBytes == stats.usedBytes);
     EXPECT_TRUE(afterReset.peakUsedBytes >= afterReset.usedBytes);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine lifecycle primitives (Core Architecture Task 1): state machine, app lifecycle, init graph,
+// operation gate and the JNI handle registry. Engine-level behaviour is in test_native_bridge.cpp.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+using burhan::EngineState;
+
+const EngineState kAllEngineStates[] = {EngineState::Uninitialized, EngineState::Initializing,
+                                        EngineState::Initialized,   EngineState::Running,
+                                        EngineState::Paused,        EngineState::Stopping,
+                                        EngineState::Stopped,       EngineState::Failed};
+
+// The complete set of allowed edges. The table in engine_lifecycle.hpp must match this exactly.
+const std::pair<EngineState, EngineState> kAllowedEdges[] = {
+    {EngineState::Uninitialized, EngineState::Initializing}, {EngineState::Initializing, EngineState::Initialized},
+    {EngineState::Initializing, EngineState::Failed},        {EngineState::Initialized, EngineState::Running},
+    {EngineState::Initialized, EngineState::Stopping},       {EngineState::Initialized, EngineState::Failed},
+    {EngineState::Running, EngineState::Paused},             {EngineState::Running, EngineState::Stopping},
+    {EngineState::Running, EngineState::Failed},             {EngineState::Paused, EngineState::Running},
+    {EngineState::Paused, EngineState::Stopping},            {EngineState::Paused, EngineState::Failed},
+    {EngineState::Stopping, EngineState::Initialized},       {EngineState::Stopping, EngineState::Stopped},
+    {EngineState::Stopped, EngineState::Initializing},       {EngineState::Failed, EngineState::Stopping},
+};
+
+bool isAllowedEdge(EngineState from, EngineState to) {
+    for (const auto& edge : kAllowedEdges) {
+        if (edge.first == from && edge.second == to) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string joinNames(const std::vector<std::string>& names) {
+    std::string out;
+    for (const std::string& name : names) {
+        out += (out.empty() ? "" : ",") + name;
+    }
+    return out;
+}
+
+// Records every init and teardown call so ordering can be asserted exactly.
+struct StageLog {
+    std::vector<std::string> events;
+};
+
+InitStage recordingStage(const std::string& name, std::vector<std::string> deps, StageLog* log,
+                         bool fail = false) {
+    InitStage stage;
+    stage.name = name;
+    stage.dependsOn = std::move(deps);
+    stage.init = [log, name, fail] {
+        log->events.push_back("init:" + name);
+        return fail ? Status::failure(name + " injected") : Status::success();
+    };
+    stage.teardown = [log, name] { log->events.push_back("down:" + name); };
+    return stage;
+}
+
+}  // namespace
+
+TEST(lifecycle_transition_table_matches_the_documented_edges) {
+    int allowed = 0;
+    for (EngineState from : kAllEngineStates) {
+        for (EngineState to : kAllEngineStates) {
+            const bool expected = isAllowedEdge(from, to);
+            EXPECT_TRUE(isValidEngineTransition(from, to) == expected);
+            allowed += expected ? 1 : 0;
+        }
+    }
+    EXPECT_EQ(16, allowed);
+    EXPECT_STREQ("Failed", std::string(engineStateName(EngineState::Failed)));
+}
+
+TEST(lifecycle_rejects_invalid_transitions_and_keeps_state) {
+    EngineLifecycle lifecycle;
+    EXPECT_FALSE(lifecycle.transition(EngineState::Running).ok);  // Uninitialized -> Running
+    EXPECT_TRUE(lifecycle.state() == EngineState::Uninitialized);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Initializing).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Initialized).ok);
+    EXPECT_FALSE(lifecycle.transition(EngineState::Initializing).ok);  // duplicate init
+    EXPECT_FALSE(lifecycle.transition(EngineState::Failed).ok);        // must go through fail()
+    EXPECT_TRUE(lifecycle.state() == EngineState::Initialized);
+    EXPECT_EQ(3u, lifecycle.rejectedTransitions());
+    EXPECT_TRUE(lifecycle.transition(EngineState::Running).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Stopping).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Stopped).ok);
+    EXPECT_FALSE(lifecycle.transition(EngineState::Running).ok);  // Stopped -> Running
+    EXPECT_TRUE(lifecycle.state() == EngineState::Stopped);
+    EXPECT_EQ(5u, lifecycle.transitions());
+}
+
+TEST(lifecycle_fail_records_reason_and_only_from_failable_states) {
+    EngineLifecycle lifecycle;
+    EXPECT_FALSE(lifecycle.fail("never started").ok);  // Uninitialized cannot fail
+    EXPECT_TRUE(lifecycle.transition(EngineState::Initializing).ok);
+    EXPECT_TRUE(lifecycle.fail("disk full").ok);
+    EXPECT_TRUE(lifecycle.state() == EngineState::Failed);
+    EXPECT_STREQ("disk full", lifecycle.lastFailure());
+    // Failed accepts only teardown: no live or init transition may leave it.
+    EXPECT_FALSE(lifecycle.transition(EngineState::Initialized).ok);
+    EXPECT_FALSE(lifecycle.transition(EngineState::Initializing).ok);
+    EXPECT_FALSE(lifecycle.transition(EngineState::Running).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Stopping).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Stopped).ok);
+    EXPECT_TRUE(lifecycle.transition(EngineState::Initializing).ok);
+    EXPECT_STREQ("", lifecycle.lastFailure());  // a new attempt starts with a clean record
+}
+
+TEST(lifecycle_live_and_operational_predicates_match_the_state_rules) {
+    EXPECT_FALSE(isLiveState(EngineState::Initializing));
+    EXPECT_TRUE(isLiveState(EngineState::Initialized));
+    EXPECT_TRUE(isLiveState(EngineState::Running));
+    EXPECT_TRUE(isLiveState(EngineState::Paused));
+    EXPECT_FALSE(isLiveState(EngineState::Failed));
+    EXPECT_FALSE(isLiveState(EngineState::Stopped));
+    // Scene load and save are allowed during init, so they are operational but not live.
+    EXPECT_TRUE(isOperationalState(EngineState::Initializing));
+    EXPECT_FALSE(isOperationalState(EngineState::Stopping));
+    EXPECT_FALSE(isOperationalState(EngineState::Failed));
+}
+
+TEST(app_lifecycle_is_idempotent_and_independent_of_engine_state) {
+    AppLifecycle app;
+    EXPECT_TRUE(app.state() == AppState::Foreground);
+    EXPECT_FALSE(app.set(AppState::Foreground));  // same state: no change
+    EXPECT_TRUE(app.set(AppState::Background));
+    EXPECT_FALSE(app.set(AppState::Background));  // repeated event
+    EXPECT_EQ(1u, app.changes());
+    EXPECT_STREQ("Background", std::string(appStateName(app.state())));
+    // App events never move the engine state by themselves.
+    EngineLifecycle lifecycle;
+    EXPECT_TRUE(lifecycle.state() == EngineState::Uninitialized);
+}
+
+TEST(init_graph_plans_by_dependency_with_registration_tie_break) {
+    StageLog log;
+    InitGraph graph;
+    EXPECT_TRUE(graph.add(recordingStage("scene", {"assets", "scripting"}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("jobs", {}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("physics", {}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("scripting", {"physics"}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("assets", {}, &log)).ok);
+    std::vector<std::string> order;
+    EXPECT_TRUE(graph.plan(&order).ok);
+    // Among ready stages the earliest registered goes first; dependencies always win.
+    EXPECT_STREQ("jobs,physics,scripting,assets,scene", joinNames(order));
+    // Planning is pure: the same registrations give the same plan every time.
+    std::vector<std::string> again;
+    EXPECT_TRUE(graph.plan(&again).ok);
+    EXPECT_STREQ(joinNames(order), joinNames(again));
+}
+
+TEST(init_graph_rejects_bad_registrations_cycles_and_unknown_dependencies) {
+    StageLog log;
+    InitGraph graph;
+    InitStage nameless = recordingStage("", {}, &log);
+    EXPECT_FALSE(graph.add(std::move(nameless)).ok);
+    InitStage noInit = recordingStage("noinit", {}, &log);
+    noInit.init = nullptr;
+    EXPECT_FALSE(graph.add(std::move(noInit)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
+    EXPECT_FALSE(graph.add(recordingStage("a", {}, &log)).ok);  // duplicate name
+
+    InitGraph unknown;
+    EXPECT_TRUE(unknown.add(recordingStage("x", {"missing"}, &log)).ok);
+    EXPECT_FALSE(unknown.plan(nullptr).ok);
+
+    InitGraph self;
+    EXPECT_TRUE(self.add(recordingStage("loop", {"loop"}, &log)).ok);
+    EXPECT_FALSE(self.plan(nullptr).ok);
+
+    InitGraph cycle;
+    EXPECT_TRUE(cycle.add(recordingStage("p", {"q"}, &log)).ok);
+    EXPECT_TRUE(cycle.add(recordingStage("q", {"p"}, &log)).ok);
+    EXPECT_TRUE(cycle.add(recordingStage("free", {}, &log)).ok);
+    std::vector<std::string> order;
+    const Status planned = cycle.plan(&order);
+    EXPECT_FALSE(planned.ok);
+    EXPECT_TRUE(planned.error.find("p, q") != std::string::npos);  // names the cycle, not the free stage
+    EXPECT_TRUE(log.events.empty());  // nothing ever ran
+}
+
+TEST(init_graph_runs_stages_in_order_and_reports_success) {
+    StageLog log;
+    InitGraph graph;
+    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("b", {"a"}, &log)).ok);
+    const InitReport report = graph.run();
+    EXPECT_TRUE(report.ok);
+    EXPECT_STREQ("init:a,init:b", joinNames(log.events));
+    EXPECT_EQ(2u, report.stages.size());
+    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Ok);
+    EXPECT_TRUE(report.stages[1].outcome == StageOutcome::Ok);
+    EXPECT_TRUE(report.rolledBack.empty());
+}
+
+TEST(init_graph_failure_rolls_back_started_stages_in_reverse_and_skips_the_rest) {
+    StageLog log;
+    InitGraph graph;
+    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("b", {"a"}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("c", {"b"}, &log, /*fail=*/true)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("d", {"c"}, &log)).ok);
+    const InitReport report = graph.run();
+    EXPECT_FALSE(report.ok);
+    EXPECT_STREQ("c", report.failedStage);
+    // The failed stage is torn down too: it may have partly initialised.
+    EXPECT_STREQ("init:a,init:b,init:c,down:c,down:b,down:a", joinNames(log.events));
+    EXPECT_STREQ("c,b,a", joinNames(report.rolledBack));
+    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Ok);
+    EXPECT_TRUE(report.stages[2].outcome == StageOutcome::Failed);
+    EXPECT_TRUE(report.stages[3].outcome == StageOutcome::NotRun);
+    EXPECT_STREQ("stage 'c' failed: c injected", report.error);
+    // Rollback already happened, so a later teardown must not tear anything down a second time.
+    EXPECT_TRUE(graph.teardown().empty());
+    EXPECT_EQ(6u, log.events.size());
+}
+
+TEST(init_graph_teardown_is_reverse_ordered_and_idempotent) {
+    StageLog log;
+    InitGraph graph;
+    EXPECT_TRUE(graph.add(recordingStage("jobs", {}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("scripts", {"jobs"}, &log)).ok);
+    EXPECT_TRUE(graph.add(recordingStage("scene", {"scripts"}, &log)).ok);
+    EXPECT_TRUE(graph.run().ok);
+    const std::vector<std::string> first = graph.teardown();
+    EXPECT_STREQ("scene,scripts,jobs", joinNames(first));  // dependents first
+    EXPECT_STREQ("init:jobs,init:scripts,init:scene,down:scene,down:scripts,down:jobs", joinNames(log.events));
+    // Repeated shutdown: no second teardown, no crash.
+    EXPECT_TRUE(graph.teardown().empty());
+    EXPECT_FALSE(graph.hasStarted());
+    EXPECT_EQ(6u, log.events.size());
+}
+
+TEST(init_graph_marks_stages_with_warnings_as_degraded) {
+    InitGraph graph;
+    InitStage stage;
+    stage.name = "scripting";
+    stage.init = [&graph] {
+        graph.warn("lua unavailable");
+        return Status::success();
+    };
+    EXPECT_TRUE(graph.add(std::move(stage)).ok);
+    const InitReport report = graph.run();
+    EXPECT_TRUE(report.ok);  // degraded is still a successful start
+    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Degraded);
+    EXPECT_EQ(1u, report.stages[0].warnings.size());
+    graph.warn("outside run is ignored");
+    EXPECT_EQ(1u, graph.lastReport().stages[0].warnings.size());
+    graph.teardown();
+}
+
+TEST(init_graph_refuses_registration_while_stages_are_started) {
+    StageLog log;
+    InitGraph graph;
+    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
+    EXPECT_TRUE(graph.run().ok);
+    EXPECT_FALSE(graph.add(recordingStage("late", {}, &log)).ok);
+    graph.teardown();
+    EXPECT_TRUE(graph.add(recordingStage("late", {}, &log)).ok);  // allowed again once torn down
+}
+
+TEST(operation_gate_refuses_new_work_after_close_and_drains_in_flight) {
+    OperationGate gate;
+    EXPECT_TRUE(gate.enter());
+    EXPECT_EQ(1u, gate.inFlight());
+    std::atomic<bool> releasedWhenDrainReturned{false};
+    std::atomic<bool> released{false};
+    std::thread closer([&] {
+        gate.closeAndDrain();
+        releasedWhenDrainReturned = released.load();
+    });
+    while (!gate.closed()) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(gate.enter());  // closed: new work is refused while the in-flight call finishes
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    released = true;
+    gate.leave();
+    closer.join();
+    EXPECT_TRUE(releasedWhenDrainReturned.load());  // closeAndDrain returned only after leave()
+    EXPECT_EQ(0u, gate.inFlight());
+    EXPECT_FALSE(gate.enter());
+}
+
+namespace {
+struct TrackedObject {
+    std::shared_ptr<int> destroyed;  // set after construction, so temporaries never count
+    int value = 0;
+    ~TrackedObject() {
+        if (destroyed) {
+            ++*destroyed;
+        }
+    }
+};
+}  // namespace
+
+TEST(handle_registry_ids_are_nonzero_unique_and_never_reused) {
+    HandleRegistry<int> registry;
+    const auto first = registry.insert(std::make_unique<int>(1));
+    const auto second = registry.insert(std::make_unique<int>(2));
+    EXPECT_TRUE(first != 0);
+    EXPECT_TRUE(second != first);
+    EXPECT_TRUE(registry.destroy(first));
+    const auto third = registry.insert(std::make_unique<int>(3));
+    EXPECT_TRUE(third != first);  // a stale handle can never resolve to the new engine
+    {
+        auto stale = registry.acquire(first);
+        EXPECT_FALSE(stale);
+        auto live = registry.acquire(second);
+        EXPECT_TRUE(live);
+        EXPECT_EQ(2, *live);
+    }
+    EXPECT_FALSE(registry.acquire(0));
+    EXPECT_FALSE(registry.destroy(first));  // second destroy is a reported no-op
+    EXPECT_FALSE(registry.destroy(0));
+    EXPECT_EQ(2u, registry.size());
+}
+
+TEST(handle_registry_destroy_waits_for_in_flight_leases_and_frees_once) {
+    auto destroyed = std::make_shared<int>(0);
+    HandleRegistry<TrackedObject> registry;
+    auto object = std::make_unique<TrackedObject>();
+    object->destroyed = destroyed;
+    object->value = 7;
+    const auto id = registry.insert(std::move(object));
+    std::atomic<bool> destroyReturned{false};
+    std::thread destroyer;
+    {
+        auto lease = registry.acquire(id);
+        EXPECT_TRUE(lease);
+        destroyer = std::thread([&] {
+            registry.destroy(id);
+            destroyReturned = true;
+        });
+        // Wait until the destroy has claimed the entry, then prove it cannot finish under the lease.
+        while (registry.contains(id)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_FALSE(destroyReturned.load());
+        EXPECT_EQ(0, *destroyed);          // the object is still alive while leased
+        EXPECT_EQ(7, lease->value);
+        auto refused = registry.acquire(id);  // no new lease once destroy has started
+        EXPECT_FALSE(refused);
+    }
+    destroyer.join();
+    EXPECT_TRUE(destroyReturned.load());
+    EXPECT_EQ(1, *destroyed);  // exactly one destructor run
+    EXPECT_EQ(0u, registry.size());
 }
