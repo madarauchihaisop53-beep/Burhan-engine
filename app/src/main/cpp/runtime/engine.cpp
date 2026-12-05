@@ -7,11 +7,27 @@
 
 #include "core/log.hpp"
 #include "core/version.hpp"
+#include "scene/scene_reflection.hpp"
 #include "scene/serializer.hpp"
 
 namespace burhan {
 namespace {
 constexpr const char* kTag = "Engine";
+
+LogLevel parseLogLevelName(const std::string& level) {
+    if (level == "trace") return LogLevel::Trace;
+    if (level == "info") return LogLevel::Info;
+    if (level == "warn") return LogLevel::Warn;
+    if (level == "error") return LogLevel::Error;
+    return LogLevel::Debug;
+}
+
+int parseSsaoQualityName(const std::string& quality) {
+    if (quality == "low") return 1;
+    if (quality == "medium") return 2;
+    if (quality == "high") return 3;
+    return 0;
+}
 }
 
 Engine::Engine() : tools_(createDefaultToolRegistry()) {
@@ -25,19 +41,89 @@ Engine::~Engine() { shutdown(); }
 
 void Engine::registerBuiltinInitStages() {
     // Registration order only breaks ties; `dependsOn` decides the real order. The resulting plan is
-    // jobs, physics, scripting, assets, scene. Teardown runs the exact reverse: scene, assets,
-    // scripting, physics, jobs. Each stage's teardown must tolerate a partial init (see InitGraph).
+    // config, jobs, physics, scripting, assets, scene. Teardown runs the exact reverse: scene, assets,
+    // scripting, physics, jobs, config. Each stage's teardown must tolerate a partial init (see InitGraph).
     auto add = [this](InitStage stage) {
         const Status status = initGraph_.add(std::move(stage));
         if (!status) {
             BURHAN_ERROR(kTag, "built-in init stage rejected: " << status.error);
         }
     };
-    add(InitStage{"jobs", {},
+    // Config and reflection come first: the worker count and the default scene path are read from
+    // configuration, so every later stage depends on this one. Its teardown releases the startup lock
+    // and reflection bindings, and runs last.
+    add(InitStage{"config", {},
+                  [this] {
+                      configListener_.reset();
+                      configReflection_.unbind();
+                      configRegistry_.unlockStartup();
+
+                      if (const Status s = reflect::registerCoreReflectionTypes(typeRegistry_); !s) {
+                          BURHAN_WARN(kTag, "core reflection registration issue: " << s.error);
+                      }
+                      if (const Status s = scene::registerSceneReflectionTypes(typeRegistry_); !s) {
+                          BURHAN_WARN(kTag, "scene reflection registration issue: " << s.error);
+                      }
+                      if (const Status s = config::registerEngineDefaultConfig(configRegistry_); !s) {
+                          BURHAN_WARN(kTag, "default config registration issue: " << s.error);
+                      }
+                      configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/platform.cfg.json",
+                                                         config::ConfigScope::Platform);
+                      configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/project.cfg.json",
+                                                         config::ConfigScope::Project);
+                      configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/user.cfg.json",
+                                                         config::ConfigScope::User);
+
+                      Logger::instance().setMinLevel(
+                          parseLogLevelName(configRegistry_.getOr<std::string>("core.logLevel", "debug")));
+
+                      if (const auto sceneSnap = configRegistry_.inspect("scene.defaultPath");
+                          sceneSnap && !sceneSnap->isDefault && config_.defaultScenePath == "scene/main.bsn") {
+                          config_.defaultScenePath = configRegistry_.getOr<std::string>(
+                              "scene.defaultPath", config_.defaultScenePath);
+                      }
+                      if (const auto assetSnap = configRegistry_.inspect("assets.indexPath");
+                          assetSnap && !assetSnap->isDefault && config_.assetIndexPath == "assets.index.json") {
+                          config_.assetIndexPath = configRegistry_.getOr<std::string>(
+                              "assets.indexPath", config_.assetIndexPath);
+                      }
+
+                      if (const Status s = configReflection_.bind(configRegistry_, typeRegistry_); !s) {
+                          BURHAN_WARN(kTag, "config reflection binding issue: " << s.error);
+                      }
+                      if (const Status s = typeRegistry_.validateRegistry(); !s) {
+                          BURHAN_WARN(kTag, "reflection registry validation issue: " << s.error);
+                      }
+                      configRegistry_.lockStartup();
+
+                      configListener_ = config::ConfigRegistry::ScopedListener(
+                          &configRegistry_,
+                          configRegistry_.addListener([this](const config::ConfigChangeEvent& event) {
+                              if (event.key == "core.logLevel") {
+                                  if (auto lvl = event.newValue.asString()) {
+                                      Logger::instance().setMinLevel(parseLogLevelName(*lvl));
+                                  }
+                              } else if (graphicsReady_ &&
+                                         (event.category == "renderer" || event.category == "bart" ||
+                                          event.category == "editor")) {
+                                  applyConfigToRenderer();
+                              }
+                          }));
+                      return Status::success();
+                  },
+                  [this] {
+                      configListener_.reset();
+                      configReflection_.unbind();
+                      configRegistry_.unlockStartup();
+                  }});
+    add(InitStage{"jobs", {"config"},
                   [this] {
                       // Worker pool, created with the engine so every later subsystem can borrow it.
+                      // jobs.workerCount comes from configuration (0 = automatic).
                       if (!jobs_) {
-                          jobs_ = std::make_unique<JobSystem>();
+                          const uint32_t workers = static_cast<uint32_t>(
+                              std::max<int64_t>(0, configRegistry_.getOr<int64_t>("jobs.workerCount", 0)));
+                          jobs_ = std::make_unique<JobSystem>(workers);
                       }
                       return Status::success();
                   },
@@ -204,6 +290,7 @@ Status Engine::initializeGraphics(const GlApi& gl) {
     capabilityTier_ = bart::classify(hardwareProfile_);
     BURHAN_INFO(kTag, std::string("BART capability tier: ") + bart::tierName(capabilityTier_));
     renderer_.setViewport(camera_.viewportWidth(), camera_.viewportHeight());
+    applyConfigToRenderer();
     syncRenderSettings();
     graphicsReady_ = true;
     return Status::success();
@@ -722,6 +809,52 @@ Status Engine::saveAssetIndex() {
     return assets_.saveIndex(config_.assetIndexPath);
 }
 
+Status Engine::saveConfig(config::ConfigScope scope, bool includeDefaults) {
+    if (config_.projectFiles == nullptr) {
+        return Status::failure("no project filesystem");
+    }
+    std::string path = "config/project.cfg.json";
+    if (scope == config::ConfigScope::User) {
+        path = "config/user.cfg.json";
+    } else if (scope == config::ConfigScope::Developer) {
+        path = "config/developer.cfg.json";
+    } else if (scope == config::ConfigScope::Platform) {
+        path = "config/platform.cfg.json";
+    }
+    return configRegistry_.save(*config_.projectFiles, path, scope, includeDefaults);
+}
+
+void Engine::applyConfigToRenderer() {
+    RenderSettings settings = renderer_.settings();
+    settings.shadowCascades =
+        static_cast<int>(configRegistry_.getOr<int64_t>("renderer.shadowCascades",
+                                                        settings.shadowCascades));
+    settings.bloomEnabled =
+        configRegistry_.getOr<bool>("renderer.bloom.enabled", settings.bloomEnabled);
+    settings.fxaaEnabled =
+        configRegistry_.getOr<bool>("renderer.fxaa.enabled", settings.fxaaEnabled);
+    settings.ssaoEnabled =
+        configRegistry_.getOr<bool>("renderer.ssao.enabled", settings.ssaoEnabled);
+    settings.ssaoQuality = parseSsaoQualityName(
+        configRegistry_.getOr<std::string>("renderer.ssao.quality", "auto"));
+    settings.msaaSamples = static_cast<int>(
+        configRegistry_.getOr<int64_t>("renderer.msaaSamples", settings.msaaSamples));
+    settings.frustumCulling =
+        configRegistry_.getOr<bool>("renderer.frustumCulling", settings.frustumCulling);
+    settings.drawGrid = configRegistry_.getOr<bool>("editor.drawGrid", settings.drawGrid);
+    settings.drawAxes = configRegistry_.getOr<bool>("editor.drawAxes", settings.drawAxes);
+    settings.drawSelectionBounds =
+        configRegistry_.getOr<bool>("editor.drawSelectionBounds", settings.drawSelectionBounds);
+    settings.bartEnabled = configRegistry_.getOr<bool>("bart.enabled", settings.bartEnabled);
+    settings.bartTargetFrameMs = static_cast<float>(
+        configRegistry_.getOr<double>("bart.targetFrameMs", settings.bartTargetFrameMs));
+    settings.bartMinScale = static_cast<float>(
+        configRegistry_.getOr<double>("bart.minScale", settings.bartMinScale));
+    settings.bartMaxScale = static_cast<float>(
+        configRegistry_.getOr<double>("bart.maxScale", settings.bartMaxScale));
+    renderer_.setSettings(settings);
+}
+
 void Engine::createStarterScene() {
     if (playing_) {
         // Leaving play mode first restores the editor scene, which this then replaces.
@@ -889,6 +1022,10 @@ Json Engine::statsJson() const {
     stats["lights"] = Json{{"point", lastLightCount_},
                            {"max", renderer_.settings().maxPointLights},
                            {"arenaOverflows", frameArena_.overflows()}};
+    stats["reflection"] = Json{{"types", typeRegistry_.typeCount()},
+                               {"modules", typeRegistry_.registeredModules()}};
+    stats["config"] = Json{{"entries", configRegistry_.entryCount()},
+                           {"startupLocked", configRegistry_.isStartupLocked()}};
     stats["fps"] = timer_.fps();
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();

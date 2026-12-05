@@ -20,9 +20,12 @@
 
 #include "ai/tool_registry.hpp"
 #include "assets/asset_database.hpp"
+#include "core/config.hpp"
+#include "core/config_reflect.hpp"
 #include "core/jobs.hpp"
 #include "core/json.hpp"
 #include "core/memory.hpp"
+#include "core/reflect.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
 #include "physics/physics_world.hpp"
@@ -114,6 +117,10 @@ public:
     PhysicsWorld& physics() { return physics_; }
     ScriptSystem& scripts() { return scripts_; }
     ToolRegistry& tools() { return tools_; }
+    reflect::TypeRegistry& typeRegistry() { return typeRegistry_; }
+    const reflect::TypeRegistry& typeRegistry() const { return typeRegistry_; }
+    config::ConfigRegistry& configRegistry() { return configRegistry_; }
+    const config::ConfigRegistry& configRegistry() const { return configRegistry_; }
     const EngineConfig& config() const { return config_; }
 
     // --- play mode ------------------------------------------------------------
@@ -143,6 +150,9 @@ public:
     Status loadScene();
     Status saveDefaultSceneIfMissing();
     Status saveAssetIndex();
+    Status saveConfig(config::ConfigScope scope = config::ConfigScope::Project,
+                      bool includeDefaults = false);
+    void applyConfigToRenderer();
 
     // Creates the starter scene used by "new project".
     void createStarterScene();
@@ -198,6 +208,10 @@ private:
     bool autoPausedByApp_ = false;
 
     EngineConfig config_;
+    reflect::TypeRegistry typeRegistry_;
+    config::ConfigRegistry configRegistry_;
+    config::ConfigReflectionBinding configReflection_;
+    config::ConfigRegistry::ScopedListener configListener_;
     Scene scene_{"Untitled Scene"};
     UndoStack undoStack_;
     AssetDatabase assets_;

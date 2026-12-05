@@ -32,6 +32,9 @@ set(BURHAN_CORE_SOURCES
     core/memory.cpp
     core/jobs.cpp
     core/profile.cpp
+    core/reflect.cpp
+    core/config.cpp
+    core/config_reflect.cpp
     math/frustum.cpp
     math/ray.cpp
     rhi/rhi.cpp
@@ -52,6 +55,7 @@ set(BURHAN_CORE_SOURCES
     rendering/renderer.cpp
     scene/entity.cpp
     scene/scene.cpp
+    scene/scene_reflection.cpp
     scene/commands.cpp
     scene/serializer.cpp
     assets/texture_loader.cpp

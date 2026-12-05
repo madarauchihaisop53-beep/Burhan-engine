@@ -213,8 +213,9 @@ TEST(engine_initialises_stages_in_dependency_order_and_reports_them) {
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
     const InitReport& report = engine.initReport();
     EXPECT_TRUE(report.ok);
-    EXPECT_STREQ("jobs,physics,scripting,assets,scene", lifecycleNames(stageNames(report)));
-    EXPECT_TRUE(report.stages[2].outcome == StageOutcome::Ok || report.stages[2].outcome == StageOutcome::Degraded);
+    // config is the first stage (reflection and configuration load before the job system reads it).
+    EXPECT_STREQ("config,jobs,physics,scripting,assets,scene", lifecycleNames(stageNames(report)));
+    EXPECT_TRUE(report.stages[3].outcome == StageOutcome::Ok || report.stages[2].outcome == StageOutcome::Degraded);
     engine.shutdown();
 }
 
@@ -266,7 +267,7 @@ TEST(engine_failed_initialize_rolls_back_partial_stages_and_recovers) {
     // The stage after the failure never runs. Everything started is rolled back in reverse order,
     // including the built-in scripting and job stages.
     EXPECT_STREQ("init:fault,down:fault", lifecycleNames(*log));
-    EXPECT_STREQ("fault,scene,assets,scripting,physics,jobs", lifecycleNames(report.rolledBack));
+    EXPECT_STREQ("fault,scene,assets,scripting,physics,jobs,config", lifecycleNames(report.rolledBack));
     EXPECT_FALSE(engine.scripts().ready());
     EXPECT_FALSE(engine.play().ok);  // Failed refuses runtime work
 
@@ -299,14 +300,14 @@ TEST(engine_shutdown_is_dependency_ordered_and_idempotent) {
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
     const ShutdownReport& report = engine.shutdownReport();
     EXPECT_TRUE(report.performed);
-    // Reverse of init: dependents (scene) first, then assets, scripting, physics and finally jobs.
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(report.stagesTornDown));
+    // Reverse of init: dependents (scene) first, then assets, scripting, physics, jobs and finally config.
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs,config", lifecycleNames(report.stagesTornDown));
     EXPECT_TRUE(report.ownershipClean());
     // Repeated shutdown does nothing and keeps the first report.
     engine.shutdown();
     engine.shutdown();
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs,config", lifecycleNames(engine.shutdownReport().stagesTornDown));
 }
 
 TEST(engine_shutdown_before_initialize_is_a_no_op) {
@@ -382,7 +383,7 @@ TEST(engine_runtime_failure_discards_play_session_and_refuses_work) {
 
     engine.shutdown();
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+    EXPECT_STREQ("scene,assets,scripting,physics,jobs,config", lifecycleNames(engine.shutdownReport().stagesTornDown));
     EXPECT_TRUE(engine.shutdownReport().ownershipClean());
     EXPECT_TRUE(engine.initialize(rig.config()).ok);  // recovers
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
@@ -426,7 +427,8 @@ TEST(engine_statistics_expose_the_lifecycle_block) {
     EXPECT_STREQ("Initialized", stats["lifecycle"]["state"].get<std::string>());
     EXPECT_STREQ("Foreground", stats["lifecycle"]["app"].get<std::string>());
     EXPECT_TRUE(stats["lifecycle"]["init"]["ok"] == true);
-    EXPECT_EQ(5u, stats["lifecycle"]["init"]["stages"].size());
+    // Six built-in stages: config, jobs, physics, scripting, assets, scene.
+    EXPECT_EQ(6u, stats["lifecycle"]["init"]["stages"].size());
     engine.shutdown();
     const Json after = engine.statsJson();
     EXPECT_STREQ("Stopped", after["lifecycle"]["state"].get<std::string>());
