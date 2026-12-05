@@ -26,6 +26,7 @@
 #include "core/result.hpp"
 #include "core/time.hpp"
 #include "physics/physics_world.hpp"
+#include "platform/android_thermal.hpp"
 #include "platform/file_system.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/renderer.hpp"
@@ -152,6 +153,9 @@ private:
     PhysicsWorld physics_;
     ScriptSystem scripts_;
     ToolRegistry tools_;
+    // Platform thermal source (P2-BART-2.2). Declared before renderer_ so it outlives the renderer's
+    // BART controller, which holds a pointer to it. On host builds it reports Unknown.
+    platform::thermal::AndroidThermalProvider thermal_{platform::thermal::loadNativeApi()};
     Renderer renderer_;
     // Worker pool. Created with the engine so every subsystem created later can borrow it.
     std::unique_ptr<JobSystem> jobs_;

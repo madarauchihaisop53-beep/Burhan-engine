@@ -1364,6 +1364,72 @@
       "verified_at": "2026-12-04",
       "lifecycle_audit": "Repeated GlDevice::initialize() (no single-init guard) rebuilt the timer backend while GpuFrameTimer still referenced the old one: confirmed by ASan SEGV in GpuFrameTimer::shutdown() before the fix. Not reachable from production (each surface creation builds a new device). Fixed: second initialize() rejected before any GL call; initGpuTiming and releaseAll shut the timer down before releasing its backend; Renderer::initialize and Engine::initializeGraphics release previous GPU state first. 10 new tests. Device behaviour remains unverified.",
       "verification": "host 244/244 (0 failures) on plain, ASan+UBSan and TSan builds; verify-native exit 0 (244 cases); isolation, policy, skills and ledger gates ok; shader proxy 16/16; lifecycle audit: repeated GlDevice::initialize use-after-free confirmed under ASan and fixed (single-init contract, teardown order, renderer/engine re-init); mutation of the single-init guard caught; Android source type-check via host shim built; no device evidence"
+    },
+    {
+      "id": "p2-bart-2-2-native-thermal",
+      "area": "rendering",
+      "title": "P2-BART-2.2: Native Android thermal intelligence (NDK thermal status and headroom)",
+      "objective": "Give BART a real, platform-owned thermal signal on Android without simulated or fabricated values. Add a header-only Android thermal adapter that implements the existing bart::ThermalProvider by resolving the NDK AThermal_* symbols at runtime (dlsym on libandroid.so, so minSdk 26 stays intact and an absent symbol means unsupported). Map AThermalStatus to the existing ThermalState enum without converting to any temperature. Poll status and headroom on the engine thread at documented rate limits; do not use thermal listeners, whose callbacks would need lifetime guarding and do not replace polling. Expose headroom as a separate advisory channel. Fix the governor: thermal cuts are cooldown-gated except for a first escalation, floors bound thermal reductions, a clearing hysteresis holds pressure before any recovery, and recovery is gradual. Report only the outputs that are actually consumed (renderScale, SSAO tier, lodBias); reducedPost, reducedShadows, shadowResolutionScale and textureMipBias are not wired and are not claimed as thermal controls. Host tests only in this packet; device evidence is a later, separate requirement.",
+      "status": "proposed",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/cpp/platform/android_thermal.hpp",
+        "app/src/main/cpp/rendering/bart.hpp",
+        "app/src/main/cpp/rendering/bart_impl.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/runtime/engine.hpp",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/tests/test_bart.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/BART.md",
+        "docs/BART_P2_IMPLEMENTATION.md",
+        "docs/M3_ROADMAP.md",
+        "docs/ARCHITECTURE.md",
+        "docs/agents/backlog.json"
+      ],
+      "depends_on": [
+        "p2-bart-2-1-gpu-timing"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "GL isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "agent policy gate",
+          "command": "python3 scripts/verify-agent-policy.py"
+        },
+        {
+          "what": "ledger consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "adapter is header-only and performs no GL or JNI calls",
+          "command": "! grep -qE 'GlApi|GLES|gl_api|jni|JNIEnv' app/src/main/cpp/platform/android_thermal.hpp"
+        }
+      ],
+      "deliverables": [
+        "Header-only Android thermal adapter (bart::ThermalProvider) with runtime-resolved AThermal_* symbols and an injectable native API table for host tests",
+        "Thermal status mapping and separate headroom channel (dimensionless, no temperature)",
+        "Governor fixes: cooldown-gated thermal cuts with first-escalation exception, floors, clearing hysteresis, gradual recovery",
+        "Host tests for every listed scenario, including unsupported API, NaN headroom, error status, rate limiting and release",
+        "Documentation of consumed versus unconsumed outputs and of device-unverified behaviour"
+      ],
+      "risks": [
+        "NDK thermal status is platform-level skin/SoC throttling, not a temperature. It must never be shown or logged as degrees Celsius.",
+        "Headroom semantics vary by OEM; 1.0 is documented as the SEVERE threshold. Headroom is advisory only in this packet.",
+        "Android 8 to 10 (API 26 to 29) have no AThermal_* symbols and get no thermal signal. This is a compatibility limit, not a fallback to fake values.",
+        "Physical device behaviour is unverified. Host tests use injected fakes of the native API."
+      ],
+      "started_at": "",
+      "verified_at": "",
+      "lifecycle_audit": "",
+      "verification": "Proposed. No implementation has landed yet."
     }
   ]
 }

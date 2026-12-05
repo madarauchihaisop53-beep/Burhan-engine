@@ -106,6 +106,16 @@ Lifecycle contract:
 - `Renderer::initialize` and `Engine::initializeGraphics` release the previous GPU state before
   creating new state, so a repeated surface creation does not leave resources on the old device.
 
+### Thermal source (P2-BART-2.2)
+
+`platform/android_thermal.hpp` is a header-only adapter that implements `bart::ThermalProvider` over the
+NDK thermal API. The `AThermal_*` symbols are resolved at runtime from `libandroid.so`, so minSdk 26 is
+unchanged, and a missing symbol means the OS does not support that call. The engine owns the adapter
+and attaches it to BART at construction. It polls once per frame, at documented rates. Status is
+polled every 0.5 s, and headroom every 1.5 s. No listeners are used. Host builds load an empty table,
+which reports `Unknown`. Thermal status is platform throttling state, not temperature. Headroom is a
+dimensionless advisory channel. Both are described in `docs/BART.md` §3a.
+
 ## Scene, undo, persistence
 
 Entities are `EntityId → Entity` records with optional components (mesh, material, light,

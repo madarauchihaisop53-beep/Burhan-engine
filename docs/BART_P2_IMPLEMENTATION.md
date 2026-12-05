@@ -23,8 +23,8 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 | 1. Repository audit | Done (git state, PRs, docs, source, tests, CI) |
 | 2. Verify research report against code | In progress. Verified items listed below. Unverified items listed as open |
 | 3. Baseline report | Host baseline recorded (below). Full report pending remaining verification |
-| 4. Packet plan | P2-BART-2.4 executed first, then P2-BART-2.1. Next: P2-BART-2.2 and P2-BART-2.3 (not started) |
-| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 implemented, host-tested and lifecycle-audited (section below); device evidence pending |
+| 4. Packet plan | P2-BART-2.4 executed first, then P2-BART-2.1 and P2-BART-2.2. Next: P2-BART-2.3 (not started) |
+| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 implemented, host-tested and lifecycle-audited. P2-BART-2.2 implemented and host-tested (sections below); device evidence pending for both |
 | 6. Validation | Host, native gate, proxy shader check done. Device and GPU validation not possible here |
 | 7. Delivery | P2-BART-2.4 committed (`60953b7`) and open as PR #6, stacked on PR #4 (`arena/13766739-burhan-engine`). Not merged. CI pending |
 
@@ -35,6 +35,8 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 - `main` at `3089ce6` (P2-BART-2.4 merged): **209 cases, 0 failures**, re-run before P2-BART-2.1.
 - With P2-BART-2.1: **234 cases, 0 failures**. After the lifecycle audit: **244 cases, 0 failures** on
   the plain, ASan+UBSan and TSan host builds, and `./scripts/verify-native.sh` exit 0 (see P2-BART-2.1).
+- With P2-BART-2.2: **265 cases, 0 failures** on the plain, ASan+UBSan and TSan host builds, and
+  `./scripts/verify-native.sh` exit 0 (see P2-BART-2.2).
 - The research report's "152" and this repo's older "188" figures are stale. Do not use them.
 
 ## P2-BART-2.4: HDR-correct spatial reconstruction (ledger `p2-bart-2-4-hdr-spatial`)
@@ -111,7 +113,8 @@ explicit locations and bindings, std140 wrappers for loose uniforms). The method
 - D1: governor outputs (`reducedShadows`, `reducedPost`, etc.) have consumers only in `test_bart.cpp`.
   Re-check before P2-BART-2.1 and P2-BART-2.3.
 - D4: `setGpuFrameTime` has callers only in `engine.hpp` and `test_native_bridge.cpp`.
-- D5: `engine.cpp` reports thermal `Unknown` on device.
+- D5: `engine.cpp` reported thermal `Unknown` on device, because nothing set a provider. Resolved in
+  code by P2-BART-2.2, which attaches the NDK adapter. Device behaviour is unverified.
 - D7: `memoryBudgetBytes` has no setter outside BART.
 - Report §4–§9 claims, and the 5 proposed ledger packets (not BART).
 
@@ -320,6 +323,127 @@ On Galaxy A17 5G (Mali-G68), with BART on:
 3. Confirm `frameTimeSource` switches to `cpu` when timing is unsupported, and that `valid` samples drive `gpu`.
 4. Measure the frame-time delta from timer overhead (timing on vs off) with the same scene.
 5. Only then cite a GPU timing or governor-stability number.
+
+## P2-BART-2.2: Native Android thermal intelligence (ledger `p2-bart-2-2-native-thermal`)
+
+### What was built
+
+| Item | Where |
+| --- | --- |
+| Android thermal adapter (`bart::ThermalProvider`), header-only | `app/src/main/cpp/platform/android_thermal.hpp` |
+| Injectable NDK function table (`NativeApi`) and runtime symbol loader | same |
+| Status mapping `mapStatus` (raw `AThermalStatus` to `ThermalState`) | same |
+| `ThermalHeadroom` advisory channel, with `ThermalProvider::thermalHeadroom()` defaulting to invalid | `rendering/bart.hpp` |
+| Governor: cooldown-gated cut, escalation exception, floors, clearing hold, gradual recovery, guards | `rendering/bart.hpp` (`AdaptiveSettings`, `AdaptiveState`), `rendering/bart_impl.hpp` |
+| Engine owns and attaches the adapter, polls it once per frame, and reports thermal fields in `stats["bart"]` | `runtime/engine.hpp`, `runtime/engine.cpp` |
+| Host tests (21 new) | `tests/test_bart.cpp` |
+
+No Kotlin, JNI, CMake, renderer, workflow or `AGENTS.md` change. The adapter is header-only, so the
+protected `CMakeLists.txt` stays untouched. No listener is registered, so no callback can run after
+the engine is destroyed.
+
+### Decisions (routine; recorded for review)
+
+- Polling, not listeners. The NDK says the headroom listener cannot replace polling, and listener
+  callbacks would need lifetime guards. Status is polled every 0.5 s, and headroom every 1.5 s, which
+  respects the NDK's "about once per second" limit.
+- Symbol presence is the API gate. `dlsym` returns null on OS levels that lack a symbol, so no
+  `android_get_device_api_level` call is needed.
+- SEVERE maps to Critical, because the NDK describes SEVERE as "UX largely impacted". This is the
+  least certain mapping and needs device data.
+- Headroom is advisory. A forecast at or above 1.0 blocks recovery and never cuts. The adapter
+  reads only the forecast, because the NDK limits how often headroom can be polled, and that limit
+  cannot be spent on two calls.
+- Governor floors: Throttling 0.70, Critical `minScale` (0.50), clearing hold 90 frames. These are
+  reasoned defaults, not tuned values.
+- A cut that is already below the floor is held, not raised. Otherwise a Throttling state after a
+  Critical episode would lift the scale.
+
+### Governor behaviour
+
+| Condition | Result |
+| --- | --- |
+| Critical or Throttling, first pressure or escalation | Cut at once, to at most `max(floor, scale - max(penalty, step))` |
+| Throttling or Critical, cooldown running | Hold |
+| Throttling or Critical | Frame-budget decreases suspended |
+| Warm, or forecast at or above 1.0 | Guard: recovery blocked, no cut |
+| No guard for fewer than 90 frames | Recovery held |
+| No guard for 90 frames, cooldown elapsed | One `scaleStep` up |
+| Thermal cut without a valid GPU sample | Applied, with reason `cpu-bound: relief limited` |
+
+### Telemetry model
+
+- `thermal`: the `ThermalState` the controller actually reads from its provider. It replaces the
+  earlier per-frame field, which always showed `Unknown`.
+- `thermalSource`: `android-ndk` when the status path resolved, otherwise `unsupported`.
+- `thermalStatusRaw`: the raw `AThermalStatus`, or null until a successful poll. It is never
+  reported as 0 (NONE) by default.
+- `thermalStatusErrors`: polls that returned ERROR (-1).
+- `thermalHeadroom`: a dimensionless value, or null when invalid. Never a temperature.
+- `thermalHeadroomForecastSeconds`: the horizon requested (10).
+
+### Outputs consumed and not consumed
+
+| Output | Consumed by the renderer? |
+| --- | --- |
+| `renderScale` | Yes (scene target scale) |
+| `reducedSsao` (SSAO tier) | Yes |
+| `lodBias` | Yes |
+| `reducedPost`, `reducedShadows` | **No.** Computed by the controller, read by no renderer path. Not a thermal control |
+| `shadowResolutionScale`, `textureMipBias` | **No.** Same. Not a thermal control |
+
+### Evidence by category
+
+| Category | Status | Evidence |
+| --- | --- | --- |
+| Implemented | Yes | Files and symbols in the table above |
+| Compiled | Yes | `build-host-tests.sh` (g++ 12.2) with no new warnings. `verify-native.sh` (CMake 4.5.1) with `BURHAN_ANDROID_COMPILE_CHECK=ON`, which type-checks the `__ANDROID__` branch of the adapter through `jni_bridge.cpp`. The one warning in `renderer.cpp:1484` predates this change |
+| Host-tested | Yes | **265 cases, 0 failures** on the plain, ASan+UBSan and TSan builds (244 before; +21 here). See the list below |
+| Lifecycle | Yes | The destructor releases the manager once, and never releases one that was never acquired. No listener exists, so no callback can run after destruction |
+| Mutation-checked | Yes | Reverting the cooldown gate and the clearing hold makes 12 governor assertions fail. The file was restored byte-for-byte and verified with `cmp` |
+| Shader-validated | Not applicable | No shader changed |
+| CI-tested | Pending | Recorded after the push (see the end of this section) |
+| Android build-validated | Pending | APK built by CI, not locally: the sandbox has no Android SDK |
+| Device-tested | **No** | No Android device has run the NDK thermal path |
+| Visually validated | **No** | Not applicable |
+| Performance-measured | **No** | No frame time or thermal reading has been captured |
+
+New host tests (21), in `test_bart.cpp`:
+
+- Governor (9): cooldown gating after the first escalation; floor for Throttling and lower floor for
+  Critical; escalation inside cooldown; a cut never raises a scale below its floor; recovery held for
+  the clearing window, then gradual; Warm guard blocks recovery and never cuts; headroom forecast
+  guards and is never a cut, and invalid headroom is not severe; reason names limited relief without
+  a GPU sample; no source leaves the governor unchanged.
+- Adapter (12): status mapping; unsupported OS makes no native call; missing headroom symbol keeps
+  status; ERROR status counted and recovers; NaN and infinite headroom are "no forecast"; negative
+  headroom is clamped, with the forecast horizon reported; poll rate limits; acquire failure retries
+  on a backoff; destructor releases once; destructor does not release an unacquired manager;
+  end-to-end adapter to governor; host loader yields an empty table.
+
+The fakes replace the NDK. They test the adapter's logic and its schedule. They do not test the NDK.
+
+### Limitations
+
+- No device has run the NDK path. Mapping, headroom meaning and the poll rates are unverified on hardware.
+- API 26 to 29 get no thermal signal. Headroom is available only from API 31.
+- Thermal status is throttling state. It must not be shown or logged as a temperature.
+- Headroom is advisory and cannot cut. Whether it is useful at all is an open question.
+- The governor's floors and clearing hold are not tuned.
+
+### Device procedure (required before any thermal claim)
+
+On a Galaxy A17 5G (minimum reference), and on at least one API 31+ device: run a sustained scene with
+BART on for about 15 minutes, and record `stats["bart"]` over time. Check that:
+
+1. Status transitions match the mapping table in `docs/BART.md` §3a.
+2. `thermalHeadroom` is a finite value, and not NaN, on API 31+.
+3. The status poll cadence matches the 0.5 s schedule.
+4. Cuts stop at 0.70 for Throttling, and at 0.50 for Critical.
+5. Recovery is gradual and is held for 90 clear frames.
+6. Teardown is clean when the surface is destroyed.
+
+Until this is done, every thermal claim in this record stays at "host-tested".
 
 ## Limitations and device-test requirements
 

@@ -221,9 +221,29 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
     }
 
     ++state_.framesSinceChange;
-    const bool thermalThrottle = thermal == ThermalState::Throttling || thermal == ThermalState::Critical;
+    // Thermal pressure (P2-BART-2.2). Level 2 = Critical, level 1 = Throttling. Warm, and a headroom
+    // forecast at or above the platform's SEVERE threshold, are guards: they block recovery but never
+    // cut on their own. Headroom is advisory until it is validated on a device.
+    const ThermalHeadroom headroom = thermal_ != nullptr ? thermal_->thermalHeadroom() : ThermalHeadroom{};
+    const bool headroomPredictsSevere = headroom.valid && headroom.value >= 1.0f;
+    const int pressureLevel = thermal == ThermalState::Critical      ? 2
+                              : thermal == ThermalState::Throttling ? 1
+                                                                    : 0;
+    const bool thermalThrottle = pressureLevel > 0;
+    const bool thermalGuard = thermalThrottle || thermal == ThermalState::Warm || headroomPredictsSevere;
     if (thermalThrottle) {
         ++state_.thermalThrottles;
+    }
+    // Hysteresis: recovery waits for thermalClearFrames without any guard. Once that clears, the
+    // episode is over and a future pressure episode may cut immediately again.
+    if (thermalGuard) {
+        state_.framesSinceThermalGuard = 0;
+    } else if (state_.framesSinceThermalGuard < AdaptiveState::kNoThermalHistory) {
+        ++state_.framesSinceThermalGuard;
+    }
+    const bool recoveryHeld = state_.framesSinceThermalGuard < settings_.thermalClearFrames;
+    if (!recoveryHeld) {
+        state_.thermalActedLevel = 0;
     }
 
     if (!toggles_.adaptiveResolution) {
@@ -232,19 +252,45 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
     } else {
         float nextScale = state_.scale;
         const char* reason = "steady";
+        bool recoveryHeldThisFrame = false;
         const double warmBudget = thermal == ThermalState::Warm ? target * 0.95 : target;
         const double overBudget = state_.filteredFrameMs > warmBudget * (1.0 + settings_.deadband);
         const double severelyOver = state_.filteredFrameMs > warmBudget * 1.25;
         const double underBudget = state_.filteredFrameMs < target * (1.0 - settings_.deadband) * 0.85;
 
-        if (thermalThrottle) {
-            nextScale = std::max(settings_.minScale,
-                                 state_.scale - std::max(settings_.thermalScalePenalty, settings_.scaleStep));
-            reason = thermal == ThermalState::Critical ? "thermal critical" : "thermal throttling";
-        } else if (overBudget && (state_.framesSinceChange >= settings_.cooldownFrames || severelyOver)) {
-            nextScale = std::max(settings_.minScale, state_.scale - settings_.scaleStep);
+        // Floors bound thermal reductions. A decrease can never raise the scale, so a scale already
+        // below the floor (from an earlier Critical episode) is held, not lifted.
+        const float thermalFloor = pressureLevel == 2   ? settings_.minScale
+                                   : pressureLevel == 1 ? std::max(settings_.minScale, settings_.thermalFloorScale)
+                                                        : settings_.minScale;
+        const float step = std::max(settings_.thermalScalePenalty, settings_.scaleStep);
+
+        // Cooldown applies to thermal cuts as it does to every other change. The only exception is
+        // an escalation (Throttling -> Critical, or first pressure in an episode) that has not yet
+        // been answered.
+        const bool escalation = pressureLevel > state_.thermalActedLevel;
+        const bool cooldownElapsed = state_.framesSinceChange >= settings_.cooldownFrames;
+        const bool thermalCutDue = thermalThrottle && (escalation || cooldownElapsed);
+
+        // CPU/GPU reasoning: resolution only relieves GPU-bound work. A thermal cut without a valid
+        // GPU sample still happens (thermal throttling reduces CPU and GPU clocks alike), but the
+        // reason says that relief may be limited.
+        const char* pressureName = pressureLevel == 2 ? "thermal critical" : "thermal throttling";
+        if (thermalCutDue) {
+            nextScale = std::min(state_.scale, std::max(thermalFloor, state_.scale - step));
+            state_.thermalActedLevel = pressureLevel;
+            reason = gpuUsable ? pressureName : (pressureLevel == 2 ? "thermal critical (cpu-bound: relief limited)"
+                                                                    : "thermal throttling (cpu-bound: relief limited)");
+        } else if (thermalThrottle) {
+            reason = gpuUsable ? "thermal pressure: cooldown" : "thermal pressure: cooldown (cpu-bound)";
+        } else if (overBudget && (cooldownElapsed || severelyOver)) {
+            // Reached only when no thermal pressure is active, so the budget path uses minScale.
+            nextScale = std::min(state_.scale, std::max(settings_.minScale, state_.scale - settings_.scaleStep));
             reason = "frame budget exceeded";
-        } else if (underBudget && state_.framesSinceChange >= settings_.cooldownFrames) {
+        } else if (underBudget && cooldownElapsed && recoveryHeld) {
+            reason = "thermal recovery held";
+            recoveryHeldThisFrame = true;
+        } else if (underBudget && cooldownElapsed) {
             nextScale = std::min(settings_.maxScale, state_.scale + settings_.scaleStep);
             reason = "frame budget headroom";
         }
@@ -260,7 +306,7 @@ inline QualityDecision AdaptiveController::update(const FrameTelemetry& telemetr
             state_.framesSinceChange = 0;
             ++state_.adaptations;
             decision.reason = reason;
-        } else if (thermalThrottle) {
+        } else if (thermalThrottle || recoveryHeldThisFrame) {
             decision.reason = reason;
         }
     }

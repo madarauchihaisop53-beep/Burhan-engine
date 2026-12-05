@@ -14,7 +14,11 @@ namespace {
 constexpr const char* kTag = "Engine";
 }
 
-Engine::Engine() : tools_(createDefaultToolRegistry()) {}
+Engine::Engine() : tools_(createDefaultToolRegistry()) {
+    // The platform thermal source is always attached. Without NDK thermal support it reports Unknown,
+    // and BART behaves as it did before P2-BART-2.2.
+    renderer_.bart().setThermalProvider(&thermal_);
+}
 
 Engine::~Engine() { shutdown(); }
 
@@ -442,6 +446,8 @@ RenderStats Engine::renderFrame() {
     // disguised as GPU time (the GPU timer is injected separately when the platform has one).
     renderer_.bartTelemetry().presentMs = timer_.rawDeltaSeconds() * 1000.0;
     renderer_.bartTelemetry().thermal = bart::ThermalState::Unknown;
+    // Thermal is polled once per frame at documented rates (P2-BART-2.2). The render below reads it.
+    thermal_.poll(platform::thermal::monotonicSeconds());
     lastStats_ = renderer_.render(renderCamera_, sun,
                                   std::span<const PointLight>(pointLights, lightCount), jobs_.get());
     return lastStats_;
@@ -575,6 +581,14 @@ void Engine::createStarterScene() {
     BURHAN_INFO(kTag, "starter scene created");
 }
 
+namespace {
+// The state the BART controller actually reads from its provider (P2-BART-2.2). Reporting the
+// per-frame telemetry field instead would always show Unknown.
+bart::ThermalState providerThermalState(const bart::ThermalProvider* provider) {
+    return provider != nullptr ? provider->thermalState() : bart::ThermalState::Unknown;
+}
+}  // namespace
+
 Json Engine::statsJson() const {
     Json stats;
     stats["engine"] = "Burhan Engine";
@@ -621,7 +635,12 @@ Json Engine::statsJson() const {
         {"perceptualShadowsCulled", lastStats_.bartPerceptualShadowsCulled},
         {"adaptations", renderer_.bart().state().adaptations},
         {"thermalThrottles", renderer_.bart().state().thermalThrottles},
-        {"thermal", bart::thermalName(renderer_.bartTelemetry().thermal)},
+        {"thermal", bart::thermalName(providerThermalState(renderer_.bart().thermalProvider()))},
+        {"thermalSource", thermal_.diagnostics().supported ? "android-ndk" : "unsupported"},
+        {"thermalStatusRaw", thermal_.diagnostics().statusPolls > 0 ? Json(thermal_.diagnostics().lastStatusCode) : Json()},
+        {"thermalStatusErrors", thermal_.diagnostics().statusErrors},
+        {"thermalHeadroom", thermal_.thermalHeadroom().valid ? Json(thermal_.thermalHeadroom().value) : Json()},
+        {"thermalHeadroomForecastSeconds", thermal_.thermalHeadroom().forecastSeconds},
         {"gpuFrameMs", lastStats_.gpuFrameMs},
         {"gpuTimingState", lastStats_.gpuTimingState},
         {"gpuTimingReason", lastStats_.gpuTimingReason},

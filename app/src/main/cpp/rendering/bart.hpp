@@ -119,11 +119,24 @@ struct FrameTelemetry {
     ThermalState thermal = ThermalState::Unknown;
 };
 
-// The platform implements this. The engine never guesses a temperature.
+// Advisory, dimensionless thermal headroom (P2-BART-2.2). `value` is a non-negative normalised
+// figure that the platform defines; 1.0 is its SEVERE-throttling threshold. It is NOT a temperature
+// and must never be converted to one. `forecastSeconds` is the horizon the platform was asked about.
+struct ThermalHeadroom {
+    bool valid = false;
+    float value = 0.0f;
+    int forecastSeconds = 0;
+};
+
+// The platform implements this. The engine never guesses a temperature. Thermal status is platform
+// throttling state; it is not battery, GPU or SoC temperature.
 class ThermalProvider {
 public:
     virtual ~ThermalProvider() = default;
     virtual ThermalState thermalState() const = 0;
+    // Optional. Providers without a headroom signal keep the default (invalid), which the controller
+    // treats as "no forecast", not as zero headroom.
+    virtual ThermalHeadroom thermalHeadroom() const { return {}; }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +162,11 @@ struct AdaptiveSettings {
     float deadband = 0.08f;           // ignore small errors instead of oscillating
     int cooldownFrames = 8;           // frames between changes
     float thermalScalePenalty = 0.15f;
+    // Thermal governor (P2-BART-2.2). Throttling never cuts below thermalFloorScale; Critical may go
+    // down to minScale. Pressure must be absent (and no guard active) for thermalClearFrames before
+    // any recovery step, which is the hysteresis that stops throttle/recover oscillation.
+    float thermalFloorScale = 0.70f;
+    int thermalClearFrames = 90;
     float temporalHistoryWeight = 0.90f;
 };
 
@@ -161,6 +179,13 @@ struct AdaptiveState {
     uint64_t thermalThrottles = 0;
     uint64_t scaleIncreases = 0;
     uint64_t scaleDecreases = 0;
+    // Thermal governor memory (P2-BART-2.2). `framesSinceThermalGuard` saturates at
+    // kNoThermalHistory so a session that never saw thermal pressure is never held back.
+    // `thermalActedLevel` is the highest pressure level already answered in this episode
+    // (0 none, 1 Throttling, 2 Critical); a higher level may cut immediately, cooldown notwithstanding.
+    static constexpr int kNoThermalHistory = 1 << 30;
+    int framesSinceThermalGuard = kNoThermalHistory;
+    int thermalActedLevel = 0;
 };
 
 // The chosen frame workload. `renderScale` applies to both axes; the renderer computes integer

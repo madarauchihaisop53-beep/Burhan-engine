@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,7 @@
 #include "rendering/material.hpp"
 #include "rendering/procedural.hpp"
 #include "assets/asset_database.hpp"
+#include "platform/android_thermal.hpp"
 #include "platform/file_system.hpp"
 #include "test_framework.hpp"
 
@@ -486,3 +488,442 @@ TEST(bart_gpu_telemetry_defaults_to_unavailable_and_has_stable_names) {
     const QualityDecision decision;
     EXPECT_STREQ(std::string("none"), std::string(decision.frameTimeSource));
 }
+
+// ---------------------------------------------------------------------------------------------
+// P2-BART-2.2: thermal governor and native thermal adapter. Host-only evidence: the NDK is replaced
+// by injected fakes, and no physical device is involved.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// A thermal source whose state and headroom the test sets directly.
+class SteadyThermal final : public ThermalProvider {
+public:
+    ThermalState state = ThermalState::Nominal;
+    ThermalHeadroom headroom{};
+    ThermalState thermalState() const override { return state; }
+    ThermalHeadroom thermalHeadroom() const override { return headroom; }
+};
+
+FrameTelemetry cpuFrame(uint64_t index, double cpuMs) {
+    FrameTelemetry frame;
+    frame.cpuFrameMs = cpuMs;
+    frame.frameIndex = index;
+    return frame;
+}
+
+// Governor with a 0.15 penalty, a 0.70 Throttling floor, and the given cooldown and clear hold.
+void configureGovernor(AdaptiveController& controller, int cooldownFrames, int clearFrames) {
+    AdaptiveSettings settings;
+    settings.cooldownFrames = cooldownFrames;
+    settings.thermalScalePenalty = 0.15f;
+    settings.thermalFloorScale = 0.70f;
+    settings.thermalClearFrames = clearFrames;
+    controller.configure(settings, TechniqueToggles{});
+}
+
+// Fake NDK. Records every call so the tests can check the poll schedule and the release count.
+struct FakeNdk {
+    void* handle = reinterpret_cast<void*>(static_cast<uintptr_t>(0x5a));
+    bool acquireSucceeds = true;
+    int status = 0;
+    float headroom = 0.0f;
+    int acquireCalls = 0;
+    int releaseCalls = 0;
+    int statusCalls = 0;
+    int headroomCalls = 0;
+    int lastForecast = -1;
+    bool sawForeignHandle = false;
+};
+
+FakeNdk gNdk;
+
+void resetNdk() { gNdk = FakeNdk{}; }
+
+void* fakeAcquire() {
+    ++gNdk.acquireCalls;
+    return gNdk.acquireSucceeds ? gNdk.handle : nullptr;
+}
+void fakeRelease(void* manager) {
+    ++gNdk.releaseCalls;
+    if (manager != gNdk.handle) gNdk.sawForeignHandle = true;
+}
+int fakeStatus(void* manager) {
+    ++gNdk.statusCalls;
+    if (manager != gNdk.handle) gNdk.sawForeignHandle = true;
+    return gNdk.status;
+}
+float fakeHeadroom(void* manager, int forecastSeconds) {
+    ++gNdk.headroomCalls;
+    gNdk.lastForecast = forecastSeconds;
+    if (manager != gNdk.handle) gNdk.sawForeignHandle = true;
+    return gNdk.headroom;
+}
+
+platform::thermal::NativeApi fullNativeApi() {
+    platform::thermal::NativeApi api;
+    api.acquire = &fakeAcquire;
+    api.release = &fakeRelease;
+    api.status = &fakeStatus;
+    api.headroom = &fakeHeadroom;
+    return api;
+}
+
+}  // namespace
+
+TEST(bart_thermal_cut_is_cooldown_gated_after_first_escalation) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController controller;
+    configureGovernor(controller, 10, 90);
+    controller.setThermalProvider(&thermal);
+
+    uint64_t index = 1;
+    QualityDecision decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.85f, decision.renderScale, 1e-4f);  // the first pressure is answered at once
+    for (int n = 0; n < 9; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.85f, decision.renderScale, 1e-4f);  // cooldown holds the cut for 9 more frames
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // cooldown elapsed: cut to the floor
+    for (int n = 0; n < 5; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // the Throttling floor holds
+    EXPECT_EQ(16u, controller.state().thermalThrottles);
+}
+
+TEST(bart_thermal_floor_bounds_throttling_and_critical_goes_lower) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController controller;
+    configureGovernor(controller, 0, 90);
+    controller.setThermalProvider(&thermal);
+
+    uint64_t index = 1;
+    controller.update(cpuFrame(index++, 4.0), 16.67);
+    QualityDecision decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);
+    for (int n = 0; n < 3; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // no cut below the Throttling floor
+
+    thermal.state = ThermalState::Critical;
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.55f, decision.renderScale, 1e-4f);  // Critical may go below the Throttling floor
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.50f, decision.renderScale, 1e-4f);  // and never below minScale
+}
+
+TEST(bart_thermal_escalation_inside_cooldown_cuts_immediately) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController controller;
+    configureGovernor(controller, 50, 90);
+    controller.setThermalProvider(&thermal);
+
+    controller.update(cpuFrame(1, 4.0), 16.67);
+    QualityDecision decision = controller.update(cpuFrame(2, 4.0), 16.67);
+    EXPECT_NEAR(0.85f, decision.renderScale, 1e-4f);  // well inside the 50-frame cooldown
+    thermal.state = ThermalState::Critical;
+    decision = controller.update(cpuFrame(3, 4.0), 16.67);
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // escalation is not blocked by cooldown
+    EXPECT_TRUE(std::string(decision.reason) == "thermal critical (cpu-bound: relief limited)");
+}
+
+TEST(bart_thermal_cut_never_raises_a_scale_already_below_the_floor) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Critical;
+    AdaptiveController controller;
+    configureGovernor(controller, 0, 90);
+    controller.setThermalProvider(&thermal);
+
+    controller.update(cpuFrame(1, 4.0), 16.67);  // 0.85
+    controller.update(cpuFrame(2, 4.0), 16.67);  // 0.70
+    controller.update(cpuFrame(3, 4.0), 16.67);  // 0.55
+    QualityDecision decision = controller.update(cpuFrame(4, 4.0), 16.67);  // 0.50
+    EXPECT_NEAR(0.50f, decision.renderScale, 1e-4f);
+
+    thermal.state = ThermalState::Throttling;  // a lower level must not lift the scale to 0.70
+    decision = controller.update(cpuFrame(5, 4.0), 16.67);
+    EXPECT_NEAR(0.50f, decision.renderScale, 1e-4f);
+}
+
+TEST(bart_thermal_recovery_waits_for_clear_hysteresis_then_steps_gradually) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController controller;
+    configureGovernor(controller, 0, 30);
+    controller.setThermalProvider(&thermal);
+    uint64_t index = 1;
+    for (int n = 0; n < 3; ++n) {
+        controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, controller.state().scale, 1e-4f);
+
+    thermal.state = ThermalState::Nominal;
+    QualityDecision decision;
+    for (int clear = 1; clear <= 29; ++clear) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // 29 clear frames: still held
+    EXPECT_TRUE(std::string(decision.reason) == "thermal recovery held");
+
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);  // 30th clear frame
+    EXPECT_NEAR(0.75f, decision.renderScale, 1e-4f);  // first step, one scaleStep only
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.80f, decision.renderScale, 1e-4f);  // gradual, not a jump to 1.0
+}
+
+TEST(bart_warm_is_a_guard_that_blocks_recovery_but_never_cuts) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController controller;
+    configureGovernor(controller, 0, 30);
+    controller.setThermalProvider(&thermal);
+    uint64_t index = 1;
+    controller.update(cpuFrame(index++, 4.0), 16.67);
+    controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.70f, controller.state().scale, 1e-4f);
+
+    thermal.state = ThermalState::Warm;
+    QualityDecision decision;
+    for (int n = 0; n < 60; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);  // Warm alone neither cuts nor recovers
+
+    thermal.state = ThermalState::Nominal;
+    for (int clear = 1; clear <= 29; ++clear) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);
+    decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    EXPECT_NEAR(0.75f, decision.renderScale, 1e-4f);
+}
+
+TEST(bart_headroom_forecast_guards_recovery_but_is_never_a_cut_by_itself) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Nominal;
+    thermal.headroom = ThermalHeadroom{true, 1.3f, 10};  // predicted SEVERE in 10 s
+    AdaptiveController controller;
+    configureGovernor(controller, 0, 30);
+    controller.setThermalProvider(&thermal);
+
+    uint64_t index = 1;
+    QualityDecision decision;
+    for (int n = 0; n < 50; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(1.0f, decision.renderScale, 1e-4f);  // a forecast alone does not cut
+    EXPECT_EQ(0u, controller.state().thermalThrottles);
+
+    // Throttle, then clear the state while the forecast stays severe: recovery must be held.
+    thermal.state = ThermalState::Throttling;
+    controller.update(cpuFrame(index++, 4.0), 16.67);
+    controller.update(cpuFrame(index++, 4.0), 16.67);
+    thermal.state = ThermalState::Nominal;
+    for (int n = 0; n < 60; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.70f, decision.renderScale, 1e-4f);
+
+    // An invalid headroom is "no forecast", not a severe one: recovery proceeds after the hold.
+    thermal.headroom = ThermalHeadroom{false, 5.0f, 10};
+    for (int n = 0; n < 30; ++n) {
+        decision = controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(0.75f, decision.renderScale, 1e-4f);
+}
+
+TEST(bart_thermal_reason_names_the_limited_relief_when_gpu_is_not_the_bottleneck) {
+    SteadyThermal thermal;
+    thermal.state = ThermalState::Throttling;
+    AdaptiveController cpuBound;
+    configureGovernor(cpuBound, 0, 90);
+    cpuBound.setThermalProvider(&thermal);
+    const QualityDecision noGpu = cpuBound.update(cpuFrame(1, 4.0), 16.67);
+    EXPECT_TRUE(std::string(noGpu.reason) == "thermal throttling (cpu-bound: relief limited)");
+    EXPECT_NEAR(0.85f, noGpu.renderScale, 1e-4f);  // the cut still happens: clocks drop on both units
+
+    AdaptiveController gpuBound;
+    configureGovernor(gpuBound, 0, 90);
+    gpuBound.setThermalProvider(&thermal);
+    FrameTelemetry frame = cpuFrame(1, 4.0);
+    frame.gpuState = GpuSampleState::Valid;
+    frame.gpuFrameMs = 12.0;
+    const QualityDecision withGpu = gpuBound.update(frame, 16.67);
+    EXPECT_TRUE(std::string(withGpu.reason) == "thermal throttling");
+    EXPECT_TRUE(withGpu.frameTimeSource == std::string("gpu"));
+}
+
+TEST(bart_without_thermal_source_the_governor_is_unchanged) {
+    AdaptiveController controller;
+    configureGovernor(controller, 8, 90);
+    EXPECT_TRUE(controller.thermalProvider() == nullptr);
+    uint64_t index = 1;
+    for (int n = 0; n < 40; ++n) {
+        controller.update(cpuFrame(index++, 4.0), 16.67);
+    }
+    EXPECT_NEAR(1.0f, controller.state().scale, 1e-4f);
+    EXPECT_EQ(0u, controller.state().thermalThrottles);
+}
+
+TEST(bart_native_status_mapping_is_explicit_and_never_guesses) {
+    using platform::thermal::mapStatus;
+    EXPECT_TRUE(mapStatus(-1) == ThermalState::Unknown);  // ERROR
+    EXPECT_TRUE(mapStatus(0) == ThermalState::Nominal);   // NONE
+    EXPECT_TRUE(mapStatus(1) == ThermalState::Warm);      // LIGHT
+    EXPECT_TRUE(mapStatus(2) == ThermalState::Throttling);  // MODERATE
+    EXPECT_TRUE(mapStatus(3) == ThermalState::Critical);  // SEVERE
+    EXPECT_TRUE(mapStatus(4) == ThermalState::Critical);  // CRITICAL
+    EXPECT_TRUE(mapStatus(5) == ThermalState::Critical);  // EMERGENCY
+    EXPECT_TRUE(mapStatus(6) == ThermalState::Critical);  // SHUTDOWN
+    EXPECT_TRUE(mapStatus(7) == ThermalState::Unknown);   // unrecognised
+    EXPECT_TRUE(mapStatus(99) == ThermalState::Unknown);
+}
+
+TEST(bart_native_unsupported_os_reports_unknown_without_any_native_call) {
+    resetNdk();
+    platform::thermal::AndroidThermalProvider provider(platform::thermal::NativeApi{});
+    provider.poll(0.0);
+    provider.poll(10.0);
+    EXPECT_TRUE(provider.thermalState() == ThermalState::Unknown);
+    EXPECT_FALSE(provider.thermalHeadroom().valid);
+    EXPECT_FALSE(provider.diagnostics().supported);
+    EXPECT_EQ(0, gNdk.acquireCalls);
+    EXPECT_EQ(0, gNdk.statusCalls);
+}
+
+TEST(bart_native_missing_headroom_symbol_keeps_status_and_reports_no_forecast) {
+    resetNdk();
+    gNdk.status = 2;
+    platform::thermal::NativeApi api = fullNativeApi();
+    api.headroom = nullptr;  // API < 31
+    platform::thermal::AndroidThermalProvider provider(api);
+    provider.poll(0.0);
+    EXPECT_TRUE(provider.thermalState() == ThermalState::Throttling);
+    EXPECT_FALSE(provider.thermalHeadroom().valid);
+    EXPECT_FALSE(provider.diagnostics().headroomSupported);
+    EXPECT_EQ(0, gNdk.headroomCalls);
+}
+
+TEST(bart_native_error_status_is_unknown_and_counted_and_recovers) {
+    resetNdk();
+    gNdk.status = -1;
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    provider.poll(0.0);
+    EXPECT_TRUE(provider.thermalState() == ThermalState::Unknown);
+    EXPECT_EQ(1u, provider.diagnostics().statusErrors);
+    EXPECT_EQ(-1, provider.diagnostics().lastStatusCode);
+    gNdk.status = 0;
+    provider.poll(0.5);
+    EXPECT_TRUE(provider.thermalState() == ThermalState::Nominal);
+    EXPECT_EQ(1u, provider.diagnostics().statusErrors);
+}
+
+TEST(bart_native_nan_headroom_is_no_forecast_not_zero) {
+    resetNdk();
+    gNdk.headroom = std::numeric_limits<float>::quiet_NaN();
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    provider.poll(0.0);
+    EXPECT_FALSE(provider.thermalHeadroom().valid);  // NaN means unsupported or polled too fast
+    EXPECT_EQ(1u, provider.diagnostics().headroomInvalid);
+
+    gNdk.headroom = std::numeric_limits<float>::infinity();
+    provider.poll(1.5);
+    EXPECT_FALSE(provider.thermalHeadroom().valid);
+    EXPECT_EQ(2u, provider.diagnostics().headroomInvalid);
+}
+
+TEST(bart_native_negative_headroom_is_clamped_and_forecast_horizon_is_reported) {
+    resetNdk();
+    gNdk.headroom = -0.3f;
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    provider.poll(0.0);
+    EXPECT_TRUE(provider.thermalHeadroom().valid);
+    EXPECT_NEAR(0.0f, provider.thermalHeadroom().value, 1e-6f);
+    EXPECT_EQ(platform::thermal::AndroidThermalProvider::kForecastSeconds,
+              provider.thermalHeadroom().forecastSeconds);
+    EXPECT_EQ(platform::thermal::AndroidThermalProvider::kForecastSeconds, gNdk.lastForecast);
+}
+
+TEST(bart_native_poll_respects_documented_rate_limits) {
+    resetNdk();
+    gNdk.status = 0;
+    gNdk.headroom = 0.4f;
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    // Quarter-second steps are exact in binary, so the schedule boundaries are not rounding-sensitive.
+    for (int k = 0; k <= 6; ++k) {
+        provider.poll(k * 0.25);  // t = 0.0 .. 1.5
+    }
+    EXPECT_EQ(4, gNdk.statusCalls);    // t = 0, 0.5, 1.0, 1.5
+    EXPECT_EQ(2, gNdk.headroomCalls);  // t = 0 and 1.5 (documented at most about once per second)
+    EXPECT_FALSE(gNdk.sawForeignHandle);
+}
+
+TEST(bart_native_acquire_failure_retries_on_a_backoff) {
+    resetNdk();
+    gNdk.acquireSucceeds = false;
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    provider.poll(0.0);
+    EXPECT_EQ(1, gNdk.acquireCalls);
+    provider.poll(5.0);
+    EXPECT_EQ(1, gNdk.acquireCalls);  // still inside the backoff
+    provider.poll(10.0);
+    EXPECT_EQ(2, gNdk.acquireCalls);
+    EXPECT_FALSE(provider.diagnostics().managerHeld);
+    EXPECT_EQ(0, gNdk.statusCalls);
+
+    gNdk.acquireSucceeds = true;
+    gNdk.status = 1;
+    provider.poll(20.0);
+    EXPECT_EQ(3, gNdk.acquireCalls);
+    EXPECT_TRUE(provider.diagnostics().managerHeld);
+    EXPECT_TRUE(provider.thermalState() == ThermalState::Warm);
+}
+
+TEST(bart_native_destructor_releases_the_manager_exactly_once) {
+    resetNdk();
+    {
+        platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+        provider.poll(0.0);
+        EXPECT_EQ(1, gNdk.acquireCalls);
+        EXPECT_EQ(0, gNdk.releaseCalls);
+    }
+    EXPECT_EQ(1, gNdk.releaseCalls);
+    EXPECT_FALSE(gNdk.sawForeignHandle);
+}
+
+TEST(bart_native_destructor_does_not_release_a_manager_it_never_acquired) {
+    resetNdk();
+    gNdk.acquireSucceeds = false;
+    {
+        platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+        provider.poll(0.0);
+    }
+    EXPECT_EQ(0, gNdk.releaseCalls);
+}
+
+TEST(bart_native_provider_drives_the_governor_end_to_end) {
+    resetNdk();
+    gNdk.status = 2;  // MODERATE -> Throttling
+    platform::thermal::AndroidThermalProvider provider(fullNativeApi());
+    provider.poll(0.0);
+    AdaptiveController controller;
+    configureGovernor(controller, 8, 90);
+    controller.setThermalProvider(&provider);
+    const QualityDecision decision = controller.update(cpuFrame(1, 4.0), 16.67);
+    EXPECT_NEAR(0.85f, decision.renderScale, 1e-4f);
+    EXPECT_TRUE(std::string(decision.reason) == "thermal throttling (cpu-bound: relief limited)");
+    EXPECT_EQ(1u, controller.state().thermalThrottles);
+}
+
+#if !defined(__ANDROID__)
+TEST(bart_native_loader_yields_an_empty_table_on_host_builds) {
+    const platform::thermal::NativeApi api = platform::thermal::loadNativeApi();
+    EXPECT_FALSE(api.statusUsable());
+}
+#endif
