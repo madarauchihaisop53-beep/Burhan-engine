@@ -418,6 +418,28 @@ Json EditorSession::handleCommand(const Json& command) {
         }
         return okJson(Json{{"camera", camera.toJson()}});
     }
+    if (cmd == "appLifecycle") {
+        // Application foreground/background. The engine decides what to do with it (see
+        // Engine::setAppState); the command itself never changes engine state directly.
+        const std::string state = command.value("state", "");
+        if (state == "background") {
+            const Status status = engine_.setAppState(AppState::Background);
+            if (!status) {
+                return errorJson(status.error);
+            }
+        } else if (state == "foreground") {
+            const Status status = engine_.setAppState(AppState::Foreground);
+            if (!status) {
+                return errorJson(status.error);
+            }
+        } else {
+            return errorJson("appLifecycle needs state 'foreground' or 'background'");
+        }
+        return okJson(Json{{"app", appStateName(engine_.appState())},
+                           {"engine", engineStateName(engine_.lifecycleState())},
+                           {"playing", engine_.playing()},
+                           {"paused", engine_.paused()}});
+    }
     if (cmd == "play") {
         const Status status = engine_.play();
         if (!status) {

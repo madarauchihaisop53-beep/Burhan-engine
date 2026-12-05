@@ -22,7 +22,7 @@ The Galaxy A17 5G is a compatibility/test target; nothing in BART is capped by i
 | Mesh LOD generation | Deterministic vertex-clustering decimation, degenerate removal, normal rebuild, honest "not generated" result | `rendering/bart_mesh.hpp`, `AssetDatabase::meshLod()` |
 | Hardware-aware optimisation | Capability-clamped MSAA, shadow resolution, reduced shadow/post decisions, texture mip bias, memory-aware tiering | `bart::QualityDecision`, `capability_tier.cpp` |
 | Renderer integration | Scaled HDR scene target, MSAA resolve, separate `bart.reconstruct` graph pass, native-resolution ping-pong history, post reads reconstructed image | `renderer.cpp` |
-| Telemetry | `RenderStats::bart*`, `stats["bart"]` JSON, engine thermal provider and GPU frame-time injection | `renderer.hpp`, `engine.cpp` |
+| Telemetry | `RenderStats::bart*`, `stats["bart"]` JSON, engine thermal provider (on Android, the NDK thermal adapter, P2-BART-2.2). GPU frame time is measured by the renderer through `GL_EXT_disjoint_timer_query` with explicit validity states (P2-BART-2.1); `engine.setGpuFrameTime` is a deprecated no-op | `renderer.hpp`, `renderer.cpp`, `rhi/gpu_timing.hpp`, `rhi/gl_device.cpp` |
 
 ### What BART does not claim
 
@@ -64,12 +64,15 @@ Renderer: scene (scaled, optional MSAA) ─► resolve ─► bart.reconstruct �
 
 ## 3. Adaptive algorithm
 
-1. Measure CPU submission (`RenderStats::cpuMilliseconds`), optionally GPU time (platform timer
-   query), present interval (`FrameTimer::rawDeltaSeconds`) and injected thermal state.
+1. Measure the frame's cost. The controller input is a **valid GPU sample** when one exists
+   (`GL_EXT_disjoint_timer_query`, P2-BART-2.1). Otherwise it is CPU submission time
+   (`RenderStats::cpuMilliseconds`). The present interval (`FrameTimer::rawDeltaSeconds`) is
+   telemetry only and is never a cost. The thermal state comes from the platform through `ThermalProvider` (on Android, see §3a).
 2. Filter with an asymmetric EMA: fast attack on slow frames, slow release, so a single hitch cannot
    oscillate the resolution.
-3. If thermal state is `Throttling` or `Critical`, reduce scale by the thermal penalty immediately,
-   even inside the normal cooldown. `Warm` tightens the budget by 5%.
+3. Thermal pressure (`Throttling` or `Critical`) cuts scale by the thermal penalty. The cut waits for
+   the cooldown, except for a first or escalating pressure, which is answered at once. Floors and
+   hysteresis apply (§3a). `Warm` tightens the budget by 5%.
 4. Otherwise change at most one `scaleStep` when the filtered frame time is outside the deadband and
    the cooldown has elapsed. Severe overload bypasses the cooldown to protect the experience.
 5. Clamp to `[bartMinScale, bartMaxScale]`. Derive LOD bias, shadow-resolution scale, texture mip
@@ -77,6 +80,83 @@ Renderer: scene (scaled, optional MSAA) ─► resolve ─► bart.reconstruct �
 
 `bartTargetFrameMs` defaults to 16.67 ms and is user/platform configurable (a 30 fps mode can set
 33.3 ms). Decisions are deterministic for the same inputs.
+
+## 3a. Thermal intelligence (P2-BART-2.2)
+
+Ledger `p2-bart-2-2-native-thermal`. Host-tested only. No Android device has run this path.
+
+**Provider.** `platform/android_thermal.hpp` is header-only, so the protected `CMakeLists.txt` is
+unchanged. It implements `bart::ThermalProvider` over the NDK thermal API. `libandroid.so` is opened
+with `dlopen`, and each `AThermal_*` symbol is resolved with `dlsym`. A missing symbol means
+"not supported on this OS". `minSdk` stays at 26.
+
+| NDK call | API | Use |
+| --- | --- | --- |
+| `AThermal_acquireManager`, `AThermal_releaseManager` | 30 | Manager lifetime. Released once, in the destructor |
+| `AThermal_getCurrentThermalStatus` | 30 | Throttling state, polled every 0.5 s |
+| `AThermal_getThermalHeadroom(manager, 10)` | 31 | Advisory forecast, polled every 1.5 s. The NDK returns NaN when polled more often than about once per second |
+
+No thermal listeners are registered. Listener callbacks run on platform threads, and the NDK says
+the headroom listener does not replace polling. Polling avoids a callback-lifetime hazard.
+
+**Status mapping** (`mapStatus`). This is a design choice that needs device validation.
+
+| `AThermalStatus` | Value | BART `ThermalState` |
+| --- | --- | --- |
+| ERROR | -1 | Unknown (counted in `statusErrors`) |
+| NONE | 0 | Nominal |
+| LIGHT | 1 | Warm |
+| MODERATE | 2 | Throttling |
+| SEVERE, CRITICAL, EMERGENCY, SHUTDOWN | 3 to 6 | Critical |
+| any other value | | Unknown |
+
+Thermal status is platform throttling state. It is not battery temperature, GPU temperature or SoC
+temperature, and it is never converted to degrees. Headroom is dimensionless. 1.0 is the platform's
+SEVERE threshold, values can exceed 1.0, and negative values are clamped to 0. NaN or a non-finite
+value means "no forecast", not zero.
+
+**Telemetry model.** Two channels, kept apart. Status (`ThermalState`) drives the governor.
+Headroom (`ThermalHeadroom { valid, value, forecastSeconds }`) is advisory. `stats["bart"]` reports
+`thermal` (the state the controller reads), `thermalSource` (`android-ndk` or `unsupported`),
+`thermalStatusRaw` (null until a successful poll), `thermalStatusErrors`, `thermalHeadroom` (null
+when invalid) and `thermalHeadroomForecastSeconds`.
+
+**Governor** (`AdaptiveController::update`).
+
+1. Pressure levels: Critical is 2 and Throttling is 1. Warm, and a headroom forecast of at least
+   1.0, are **guards**. A guard blocks recovery. It never cuts by itself.
+2. Cut: under pressure, scale falls by `max(thermalScalePenalty, scaleStep)`. This happens only when
+   the cooldown has elapsed, or when the pressure level has risen above the level already answered in
+   this episode. So a first or escalating pressure is answered at once.
+3. Floors: Throttling stops at `thermalFloorScale` (0.70). Critical may go down to `minScale` (0.50).
+   A cut never raises a scale that is already below its floor.
+4. While Throttling or Critical, frame-budget decreases are suspended, and the thermal rule owns the
+   decision. Warm keeps its existing 5% budget tightening.
+5. Hysteresis and recovery: recovery steps need `thermalClearFrames` (90, about 1.5 s at 60 fps) with
+   no guard active. After that, scale rises by one `scaleStep` per cooldown. It never jumps to 1.0.
+6. CPU and GPU reasoning: resolution relieves only GPU-bound work. A thermal cut without a valid GPU
+   sample still applies, because throttling lowers CPU and GPU clocks alike. The reason then reads
+   `cpu-bound: relief limited`.
+
+**Outputs.** The renderer consumes `renderScale`, the SSAO tier (`reducedSsao`) and `lodBias`.
+`reducedPost`, `reducedShadows`, `shadowResolutionScale` and `textureMipBias` are computed but
+**not consumed** by any renderer path. They are not thermal controls, and must not be reported as
+such until they are wired and measured.
+
+**Limitations.**
+
+- No device has run the NDK thermal path. Behaviour is unverified.
+- The SEVERE to Critical mapping is a design choice pending device data.
+- API 26 to 29 have no thermal symbols and therefore no signal. Headroom needs API 31.
+- Headroom is advisory and unvalidated.
+- The engine never fabricates a value. An unsupported OS reports `Unknown`, which applies no thermal
+  pressure.
+
+**Device validation required** (not performed). On a Galaxy A17 5G (minimum reference) and at least
+one API 31+ device: run a sustained load with BART on for about 15 minutes, and record
+`stats["bart"]` over time. Check that status transitions match the mapping, that headroom is a
+finite value rather than NaN, that the polling cadence holds, that cuts stop at the floors, and that
+recovery is gradual. Also check that teardown is clean when the surface is destroyed.
 
 ## 4. Evidence
 
@@ -111,7 +191,8 @@ uses):
 
 ### Automated
 
-- 14 BART-focused tests: tiers, adaptive deadband/cooldown/thermal, toggles/fallbacks, perceptual
+- 39 BART cases in `tests/test_bart.cpp`, 21 of them added by P2-BART-2.2 (9 governor, 12 adapter).
+  Topics: tiers, adaptive deadband/cooldown/thermal, toggles/fallbacks, perceptual
   protection, deterministic upscaler, benchmark separation, role transfer functions, real LOD
   generation, scaled renderer targets, MSAA+BART coexistence, temporal history, engine JSON.
 - The renderer's 40-event GL call-order test still passes unchanged with BART disabled (default).
@@ -141,13 +222,13 @@ toggles.assetEnhancement = true;
 toggles.hardwareOptimization = true;
 toggles.aiReconstruction = false;        // no model/runtime ships
 
-engine.setThermalProvider(&platformThermal);  // optional
-engine.setGpuFrameTime(gpuMs);                // optional measured GPU time
+engine.setThermalProvider(&platformThermal);  // optional; the engine attaches the Android adapter by default
+// GPU frame time is measured by the renderer (P2-BART-2.1); there is no injection call.
 ```
 
 `stats["bart"]` reports enablement, tier, render scale, scene/output extents, backend, reason,
-perceptual reductions, adaptations, thermal throttles, GPU/present timings and sRGB/linear/mipmap
-texture counts.
+perceptual reductions, adaptations, thermal throttles, thermal source and headroom (`thermalSource`, `thermalStatusRaw`, `thermalHeadroom`), GPU timing (`gpuFrameMs`, `gpuTimingState`,
+`gpuTimingReason`, `frameTimeSource`), present interval and sRGB/linear/mipmap texture counts.
 
 ## 6. P1.9 subphase record (dependency order)
 

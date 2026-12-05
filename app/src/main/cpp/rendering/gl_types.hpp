@@ -145,6 +145,16 @@ constexpr Enum kMaxSamples = 0x8D57;
 // --- misc ---------------------------------------------------------------------
 constexpr Enum kVendor = 0x1F00;
 constexpr Enum kRenderer = 0x1F01;
+constexpr Enum kExtensions = 0x1F03;
+
+// GL_EXT_disjoint_timer_query tokens (P2-BART-2.1). They are absent from the vendored GLES3
+// header, so they are written here from the Khronos spec (EXT_disjoint_timer_query v9) and are
+// used only when the extension is advertised and its entry points resolve.
+constexpr Enum kQueryCounterBitsExt = 0x8864;
+constexpr Enum kQueryResultExt = 0x8866;
+constexpr Enum kQueryResultAvailableExt = 0x8867;
+constexpr Enum kTimeElapsedExt = 0x88BF;
+constexpr Enum kGpuDisjointExt = 0x8FBB;
 constexpr Enum kVersion = 0x1F02;
 constexpr Enum kUnpackAlignment = 0x0CF5;
 constexpr Enum kMaxTextureSize = 0x0D33;
@@ -257,6 +267,7 @@ BURHAN_GL_CHECK(kDrawFramebuffer, GL_DRAW_FRAMEBUFFER);
 BURHAN_GL_CHECK(kMaxSamples, GL_MAX_SAMPLES);
 BURHAN_GL_CHECK(kVendor, GL_VENDOR);
 BURHAN_GL_CHECK(kRenderer, GL_RENDERER);
+BURHAN_GL_CHECK(kExtensions, GL_EXTENSIONS);
 BURHAN_GL_CHECK(kVersion, GL_VERSION);
 BURHAN_GL_CHECK(kUnpackAlignment, GL_UNPACK_ALIGNMENT);
 BURHAN_GL_CHECK(kMaxTextureSize, GL_MAX_TEXTURE_SIZE);

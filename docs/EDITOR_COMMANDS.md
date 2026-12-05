@@ -29,6 +29,7 @@ and exercised by `tests/test_editor_session.cpp`; the JNI surface is `nativeComm
 | `focusSelection` | — | `target` |
 | `camera` | — | orbit camera state |
 | `play` / `pause` / `stop` | — | `playing` |
+| `appLifecycle` | `state`: `foreground` / `background` | `app`, `engine`, `playing`, `paused` |
 | `scriptErrors` | — | `errors:[...]` |
 | `renderSettings` | — | `settings{shadows,shadowMapSize,drawGrid,drawAxes,frustumCulling}` |
 

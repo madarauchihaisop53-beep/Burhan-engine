@@ -83,6 +83,99 @@ recording mock. The renderer is a forward PBR pipeline:
 Every draw is submitted through `Renderer::submit`; statistics (`drawCalls`, `triangles`,
 `culled`) drive both the editor HUD and the tests.
 
+### GPU frame timing and device lifecycle (P2-BART-2.1)
+
+GPU time is a separate, optional signal. `rhi/gpu_timing.hpp` is header-only and holds no GL: a
+`GpuFrameTimer` ring over an abstract `GpuQueryBackend`, with the validity states
+`unsupported / pending / valid / disjoint / invalid` and a staleness rule applied by the renderer.
+`GlDevice` implements the port over `GL_EXT_disjoint_timer_query`, through the optional
+`GlTimerQueryApi` table. That table is resolved separately from the required `GlApi` list, so
+startup never depends on it. Timing is enabled only when the extension token, every optional entry
+point, a non-zero `TIME_ELAPSED` counter width and the query objects are all present. Otherwise the
+device reports the specific reason and runs without GPU time. No value is ever fabricated, and
+BART falls back to CPU submission time.
+
+Lifecycle contract:
+
+- A `GlDevice` is initialised once. A second `initialize()` returns an error before touching GL or
+  the timer. The renderer creates a new device on each surface creation, so the contract never
+  blocks a real path.
+- The timer is shut down before its backend is replaced or released. Teardown ends any open query
+  and deletes every ring object exactly once. Destroying a device after a failed initialisation
+  touches no timer objects.
+- `Renderer::initialize` and `Engine::initializeGraphics` release the previous GPU state before
+  creating new state, so a repeated surface creation does not leave resources on the old device.
+
+### Thermal source (P2-BART-2.2)
+
+`platform/android_thermal.hpp` is a header-only adapter that implements `bart::ThermalProvider` over the
+NDK thermal API. The `AThermal_*` symbols are resolved at runtime from `libandroid.so`, so minSdk 26 is
+unchanged, and a missing symbol means the OS does not support that call. The engine owns the adapter
+and attaches it to BART at construction. It polls once per frame, at documented rates. Status is
+polled every 0.5 s, and headroom every 1.5 s. No listeners are used. Host builds load an empty table,
+which reports `Unknown`. Thermal status is platform throttling state, not temperature. Headroom is a
+dimensionless advisory channel. Both are described in `docs/BART.md` §3a.
+
+### Engine lifecycle (Core Architecture Task 1)
+
+The engine's lifecycle is an explicit state machine, not a set of flags. It is defined in
+`runtime/engine_lifecycle.hpp`, which is header-only and platform-free. The states are
+`Uninitialized`, `Initializing`, `Initialized`, `Running`, `Paused`, `Stopping`, `Stopped` and
+`Failed`. Every transition goes through one table, and an invalid transition is rejected with
+the state unchanged and counted. Full rules are in the table below.
+
+| From | Allowed to |
+| --- | --- |
+| Uninitialized | Initializing |
+| Initializing | Initialized, Failed |
+| Initialized | Running, Stopping, Failed |
+| Running | Paused, Stopping, Failed |
+| Paused | Running, Stopping, Failed |
+| Stopping | Initialized (play session ended), Stopped (engine shut down) |
+| Stopped | Initializing (re-initialise) |
+| Failed | Stopping (only teardown is accepted) |
+
+- **Initialisation** is an `InitGraph` of named stages with declared `dependsOn` edges. Among ready
+  stages the earliest registered runs first, so the order is deterministic. Unknown dependencies,
+  self-dependencies and cycles are rejected before any state changes. The built-in plan is `jobs`,
+  `physics`, `scripting`, `assets`, `scene`. Subsystems declare their own stages with
+  `Engine::registerInitStage()` while the engine is Uninitialized or Stopped.
+- **Failure** rolls back every stage that started, in reverse order, including the one that failed.
+  A stage's teardown must therefore tolerate partial state. The engine then enters `Failed` and
+  records the reason. Recovery is `shutdown()` followed by `initialize()`.
+- **Duplicate initialise** is rejected while the engine is live. A silent re-init would reload the
+  scene from disk and discard unsaved edits.
+- **Shutdown** is idempotent. It ends any play session (restoring the editor scene), releases GPU
+  resources, then tears the init graph down in reverse order: `scene`, `assets`, `scripting`,
+  `physics`, `jobs`. `ShutdownReport` reads back what was released, and `ownershipClean()` is false
+  if anything was still held. Shutdown from `Failed` is the recovery path.
+- **Operations after shutdown** are refused and counted. This covers `play`, `saveScene`,
+  `loadScene`, `initializeGraphics` and `update` (a no-op). `renderFrame` returns empty stats.
+- **Runtime failure**: `Engine::failRuntime(reason)` moves a live engine to `Failed` and discards
+  any play-session changes. No subsystem reports a fatal fault automatically yet, so this is the
+  hook for platform code.
+- **Graphics** is orthogonal to the state machine. `initializeGraphics` can fail without the
+  engine failing: the engine stays usable headless and `graphicsReady()` stays false.
+- **Application lifecycle** is a separate `AppLifecycle` (Foreground, Background). It is an input,
+  not an engine state. Backgrounding a running session pauses it, and foregrounding resumes only a
+  pause that the app caused. A pause the user requested survives backgrounding. The editor reaches
+  this through the `appLifecycle` command (`docs/EDITOR_COMMANDS.md`).
+- **Cross-thread work** is covered by `OperationGate` (enter/leave, closeAndDrain). The JNI layer
+  stores engines in `editor_bridge/engine_handle_registry.hpp`, a `HandleRegistry` that gives each
+  engine a never-reused id. A call on a stale or destroyed handle gets an empty lease, and a destroy
+  waits for in-flight calls (such as a GL-thread render) before freeing the engine. Previously the
+  handle was a raw pointer, so a render racing a destroy could use freed memory.
+- **Android**: the editor's `ViewModel` owns the native engine. It survives configuration changes
+  and activity recreation, and it is released in `onCleared()`. The activity no longer destroys
+  the engine in `onDestroy()`. Activity recreation (for example a locale or font-scale change, which
+  the manifest does not handle) therefore keeps the engine and its unsaved state. This is host
+  tested through the engine, and it is not yet device-tested.
+
+Known limitations: parallel work is synchronous, so the `JobSystem` has no outstanding async jobs
+to track. Any future async job must enter the `OperationGate` of the object it uses. Failure
+injection is exercised through `InitGraph` and `registerInitStage()`, not through real GL or
+filesystem faults. `docs/BART.md` and this section do not claim device validation.
+
 ## Scene, undo, persistence
 
 Entities are `EntityId → Entity` records with optional components (mesh, material, light,
