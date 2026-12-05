@@ -12,6 +12,9 @@ captures/
 
 # Native / CMake host builds
 build-host/
+build-asan/
+build-tsan/
+build-verify/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt

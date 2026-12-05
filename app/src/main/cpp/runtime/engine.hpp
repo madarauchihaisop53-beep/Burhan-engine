@@ -22,6 +22,8 @@
 #include "assets/asset_database.hpp"
 #include "core/config.hpp"
 #include "core/config_reflect.hpp"
+#include "core/error.hpp"
+#include "core/event.hpp"
 #include "core/jobs.hpp"
 #include "core/json.hpp"
 #include "core/memory.hpp"
@@ -123,6 +125,20 @@ public:
     const config::ConfigRegistry& configRegistry() const { return configRegistry_; }
     const EngineConfig& config() const { return config_; }
 
+    // --- core architecture (Task 4) ---------------------------------------
+    // Owned event bus and error reporter (the type registry is reflect::TypeRegistry above).
+    // Subsystems communicate through the bus instead of holding pointers to each
+    // other; failures are reported through the reporter (default: engine log).
+    // Subscription tokens must be destroyed before the Engine (the bus
+    // is destroyed with it). See docs/CORE_ARCHITECTURE.md.
+    EventBus& eventBus() { return eventBus_; }
+    const EventBus& eventBus() const { return eventBus_; }
+    ErrorReporter& errorReporter() { return errorReporter_; }
+    const ErrorReporter& errorReporter() const { return errorReporter_; }
+    // Replaces the default logging handler (e.g. with a collecting handler
+    // in tests). Non-owning: the handler must outlive the Engine.
+    void setErrorHandler(IErrorHandler* handler) { errorReporter_.setHandler(handler); }
+
     // --- play mode ------------------------------------------------------------
     // Entering play mode snapshots the editable scene as a plain value copy of the same
     // Scene type (no second scene system, no serialisation, no asset copies: meshes and
@@ -218,6 +234,13 @@ private:
     PhysicsWorld physics_;
     ScriptSystem scripts_;
     ToolRegistry tools_;
+    // Core architecture (Task 4). Declared before renderer_/jobs_ so they are
+    // destroyed after the subsystems that may publish during teardown.
+    // Order matters: the bus holds a pointer to errorReporter_, so it is declared after the
+    // reporter and destroyed before it (reverse declaration order).
+    ErrorReporter errorReporter_;
+    LoggingErrorHandler loggingHandler_;
+    EventBus eventBus_;
     // Platform thermal source (P2-BART-2.2). Declared before renderer_ so it outlives the renderer's
     // BART controller, which holds a pointer to it. On host builds it reports Unknown.
     platform::thermal::AndroidThermalProvider thermal_{platform::thermal::loadNativeApi()};

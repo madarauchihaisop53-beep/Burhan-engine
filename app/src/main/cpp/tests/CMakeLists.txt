@@ -20,6 +20,8 @@ add_executable(burhan_tests
     test_rhi.cpp
     test_bart.cpp
     test_ssao.cpp
+    test_error.cpp
+    test_event.cpp
     test_reflect.cpp
     test_config.cpp
 )

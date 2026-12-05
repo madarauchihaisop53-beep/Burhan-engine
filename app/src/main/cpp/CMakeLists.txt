@@ -32,6 +32,8 @@ set(BURHAN_CORE_SOURCES
     core/memory.cpp
     core/jobs.cpp
     core/profile.cpp
+    core/error.cpp
+    core/event.cpp
     core/reflect.cpp
     core/config.cpp
     core/config_reflect.cpp

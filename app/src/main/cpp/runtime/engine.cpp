@@ -35,6 +35,19 @@ Engine::Engine() : tools_(createDefaultToolRegistry()) {
     // and BART behaves as it did before P2-BART-2.2.
     renderer_.bart().setThermalProvider(&thermal_);
     registerBuiltinInitStages();
+    // Core events (Task 4): the bus reports through its own error reporter (default: engine log), and
+    // every built-in event type is declared to the reflection registry so tooling can enumerate it.
+    errorReporter_.setHandler(&loggingHandler_);
+    eventBus_.setErrorReporter(&errorReporter_);
+    eventBus_.setTypeRegistry(&typeRegistry_);
+    eventBus_.registerBuiltinEvents();
+    for (const EventDescriptor& descriptor : eventBus_.eventTypes()) {
+        const Result<void> reflected = reflectEventType(typeRegistry_, descriptor);
+        if (!reflected.ok()) {
+            BURHAN_WARN(kTag, "could not reflect event type " << descriptor.name << ": "
+                                                              << reflected.error().toString());
+        }
+    }
 }
 
 Engine::~Engine() { shutdown(); }
@@ -216,7 +229,14 @@ Status Engine::initialize(const EngineConfig& config) {
     }
     // Precondition checks happen before any state change, so a bad config leaves the engine untouched.
     if (config.projectFiles == nullptr) {
-        return Status::failure("engine requires a writable project filesystem");
+        // Critical: nothing downstream can work without a writable project filesystem. Reported through
+        // the error layer so callers and the lifecycle can react to errorReporter().hasCritical().
+        const Error error = BURHAN_MAKE_ERROR(ErrorCode::InvalidArgument, ErrorCategory::Lifecycle,
+                                              Severity::Critical,
+                                              "engine requires a writable project filesystem", kTag)
+                                .withContext("Engine::initialize");
+        errorReporter_.report(error);
+        return toStatus(error);
     }
     const Status planned = initGraph_.plan(nullptr);
     if (!planned) {
@@ -236,6 +256,9 @@ Status Engine::initialize(const EngineConfig& config) {
     }
     lifecycle_.transition(EngineState::Initialized);
     BURHAN_INFO(kTag, "engine initialised with " << scene_.entityCount() << " entities");
+    EngineInitializedEvent initializedEvent;
+    initializedEvent.engineVersion = kEngineVersion;
+    eventBus_.publish(initializedEvent);
     return Status::success();
 }
 
@@ -321,6 +344,10 @@ void Engine::shutdown() {
     if (!lifecycle_.transition(EngineState::Stopping)) {
         return;
     }
+    // Published once: a repeated shutdown returns above. Subscribers run while the engine is still intact
+    // (Stopping) and must not call back into engine mutators.
+    EngineShutdownEvent shutdownEvent;
+    eventBus_.publish(shutdownEvent);
     // Dependents first: the play session (runtime changes discarded, editor scene restored) and the
     // GPU resources, then the init graph in reverse order.
     if (playing_) {
@@ -446,6 +473,13 @@ Status Engine::pause(bool paused) {
         skipSimulationFrames_ = 1;
     }
     BURHAN_INFO(kTag, std::string(paused ? "play mode paused" : "play mode resumed"));
+    if (paused) {
+        ApplicationPausedEvent pausedEvent;
+        eventBus_.publish(pausedEvent);
+    } else {
+        ApplicationResumedEvent resumedEvent;
+        eventBus_.publish(resumedEvent);
+    }
     return Status::success();
 }
 
@@ -784,6 +818,10 @@ Status Engine::loadScene() {
     undoStack_.clear();
     syncRenderSettings();
     BURHAN_INFO(kTag, "scene loaded: " << scene_.entityCount() << " entities");
+    SceneLoadedEvent loadedEvent;
+    loadedEvent.sceneName = scene_.name();
+    loadedEvent.entityCount = scene_.entityCount();
+    eventBus_.publish(loadedEvent);
     return Status::success();
 }
 
@@ -1027,6 +1065,18 @@ Json Engine::statsJson() const {
     stats["config"] = Json{{"entries", configRegistry_.entryCount()},
                            {"startupLocked", configRegistry_.isStartupLocked()}};
     stats["fps"] = timer_.fps();
+    {
+        const EventBus::Stats eventStats = eventBus_.stats();
+        stats["events"] = Json{{"types", eventStats.eventTypes},
+                               {"subscribers", eventStats.subscribers},
+                               {"published", eventStats.published},
+                               {"dispatched", eventStats.dispatched},
+                               {"failed", eventStats.failed},
+                               {"dropped", eventStats.dropped},
+                               {"queued", eventStats.queued}};
+        stats["errors"] = Json{{"reported", errorReporter_.reportedCount()},
+                               {"hasCritical", errorReporter_.hasCritical()}};
+    }
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();
     stats["gpuTextures"] = assets_.gpuTextureCount();
