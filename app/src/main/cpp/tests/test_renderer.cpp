@@ -1800,3 +1800,27 @@ TEST(renderer_null_backend_reports_no_gpu_timer_and_never_fakes_one) {
     EXPECT_STREQ(std::string("backend has no GPU timer"), std::string(stats.gpuTimingReason));
     EXPECT_NEAR(-1.0, stats.gpuFrameMs, 1e-12);
 }
+
+TEST(renderer_repeated_initialize_tears_down_the_previous_device_and_timer) {
+    // Surface re-creation drives Renderer::initialize again on the same object. The previous GL
+    // device, including its timer ring, must be released first and the new device must render.
+    GlTimingRig rig(true, true);
+    EXPECT_TRUE(rig.ready);
+    const RenderStats first = rig.frame();
+    EXPECT_STREQ(std::string("missing"), std::string(first.gpuTimingState));
+    const int createdBefore = burhan_test::MockGl::instance().timerQueriesCreated;
+    EXPECT_EQ(rhi::kGpuTimerSlots, createdBefore);
+
+    std::string error;
+    EXPECT_TRUE(rig.renderer.initialize(rig.gl, sourceProviderFromDisk(), &error));
+    // The old ring was deleted once each, and a fresh ring was created for the new device.
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_EQ(2 * rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_TRUE(rig.renderer.device().capabilities().gpuTiming);
+
+    const RenderStats second = rig.frame();
+    EXPECT_STREQ(std::string("missing"), std::string(second.gpuTimingState));
+
+    rig.renderer.shutdown();
+    EXPECT_EQ(2 * rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+}

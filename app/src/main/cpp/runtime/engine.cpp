@@ -79,6 +79,9 @@ Status Engine::initializeGraphics(const GlApi& gl) {
     if (!initialized_) {
         return Status::failure("engine not initialized");
     }
+    // A surface created again without a surface destroy releases the previous GPU state first, so no
+    // asset or renderer resource is left referring to the old device (and its timer ring).
+    shutdownGraphics();
     glApi_ = gl;
     ShaderSourceProvider provider;
     FileSystem* assetFiles = config_.assetFiles;

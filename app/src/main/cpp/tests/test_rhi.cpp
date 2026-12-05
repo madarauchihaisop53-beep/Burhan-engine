@@ -16,6 +16,7 @@
 #include "rhi/gpu_timing.hpp"
 
 #include <map>
+#include <set>
 
 using namespace burhan;
 
@@ -895,11 +896,23 @@ TEST(rhi_msaa_targets_are_created_and_resolved_on_both_backends) {
 
 namespace {
 
+// Live backend registry. A timer that calls into a backend after it was destroyed is a
+// use-after-free; the sanitizer build catches the real access, and this counter makes the same
+// mistake visible in a plain build as well.
+std::set<const void*> gLiveTimerBackends;
+int gTimerCallsAfterDestroy = 0;
+
 // Scripted backend for the backend-neutral timer. A query's result exists only when a test marks
 // it ready, which lets each case control availability, disjoint events and creation failures.
 class FakeTimerBackend final : public rhi::GpuQueryBackend {
 public:
+    FakeTimerBackend() { gLiveTimerBackends.insert(this); }
+    ~FakeTimerBackend() override { gLiveTimerBackends.erase(this); }
+    FakeTimerBackend(const FakeTimerBackend&) = delete;
+    FakeTimerBackend& operator=(const FakeTimerBackend&) = delete;
+
     bool createQuery(uint32_t* id) override {
+        guard();
         if (failCreateAfter >= 0 && created >= failCreateAfter) {
             *id = 0;
             return false;
@@ -908,14 +921,25 @@ public:
         ++created;
         return true;
     }
-    void destroyQuery(uint32_t) override { ++destroyed; }
-    void beginElapsed(uint32_t) override { ++begins; }
-    void endElapsed() override { ++ends; }
+    void destroyQuery(uint32_t) override {
+        guard();
+        ++destroyed;
+    }
+    void beginElapsed(uint32_t) override {
+        guard();
+        ++begins;
+    }
+    void endElapsed() override {
+        guard();
+        ++ends;
+    }
     bool resultAvailable(uint32_t id) override {
+        guard();
         ++availabilityPolls;
         return ready.count(id) != 0;
     }
     uint64_t result(uint32_t id) override {
+        guard();
         ++resultReads;
         if (ready.count(id) == 0) {
             ++resultsWithoutAvailability;
@@ -924,6 +948,7 @@ public:
         return ready[id];
     }
     bool takeDisjoint() override {
+        guard();
         ++disjointChecks;
         const bool value = disjoint;
         disjoint = false;
@@ -942,6 +967,13 @@ public:
     int disjointChecks = 0;
     std::map<uint32_t, uint64_t> ready;
     bool disjoint = false;
+
+private:
+    void guard() {
+        if (gLiveTimerBackends.count(this) == 0) {
+            ++gTimerCallsAfterDestroy;
+        }
+    }
 };
 
 constexpr uint64_t kOneMs = 1000000;
@@ -1212,4 +1244,176 @@ TEST(gl_optional_timer_table_never_changes_the_required_result) {
     EXPECT_TRUE(burhan::loadGlTimerQueryApi(&timerOnly, burhan_test::mockTimerProcLoader));
     EXPECT_TRUE(timerOnly.timerQuery.complete());
     EXPECT_FALSE(timerOnly.complete());  // the required table is still empty here
+}
+
+// ---- P2-BART-2.1 lifecycle hardening (audit of repeated init, partial init and teardown) ----------
+
+namespace {
+
+// Enables the timer through the mock GL exactly as a real driver would advertise it. Must run
+// after installMockGl, which resets the mock state.
+void enableMockTimerDriver(GlApi* gl) {
+    burhan_test::installMockTimerQuery(gl);
+    burhan_test::MockGl::instance().extensions = "GL_OES_texture_float GL_EXT_disjoint_timer_query";
+    burhan_test::MockGl::instance().timerCounterBits = 36;
+}
+
+}  // namespace
+
+TEST(gl_device_repeated_initialize_is_rejected_and_keeps_the_timer_intact) {
+    // The lifecycle defect this guards against: a second initialize() on the same device used to
+    // replace the timer backend while GpuFrameTimer still pointed at the old one, so the next
+    // shutdown called into freed memory. The contract is now single-init: the second call fails
+    // without touching GL or the timer.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+    const int created = burhan_test::MockGl::instance().timerQueriesCreated;
+
+    std::string second;
+    EXPECT_FALSE(device.initialize(&second));
+    EXPECT_TRUE(second.find("already initialized") != std::string::npos);
+    EXPECT_EQ(created, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+
+    // The original timer is still the live one and still records frames.
+    rhi::GpuFrameTimer* timer = device.gpuFrameTimer();
+    EXPECT_TRUE(timer->capability().supported());
+    EXPECT_TRUE(timer->begin(1));
+    timer->end();
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerBegins);
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerEnds);
+}
+
+TEST(gl_device_destruction_with_a_pending_query_deletes_every_query_once) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        rhi::GpuFrameTimer* timer = device.gpuFrameTimer();
+        EXPECT_TRUE(timer->begin(7));
+        timer->end();  // query is now pending, not yet read
+    }
+    // Teardown ends nothing that is already closed, and deletes all ring slots exactly once.
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_destruction_with_an_open_query_ends_it_before_deleting) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_TRUE(device.gpuFrameTimer()->begin(3));  // deliberately not ended
+    }
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerEnds);
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_partial_timer_creation_is_rolled_back_and_safe_to_destroy) {
+    // The driver can create only two of the four query objects. Startup must still succeed with
+    // timing off, the two created objects must be deleted exactly once, and destruction must not
+    // delete anything else.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    burhan_test::MockGl::instance().timerCreateLimit = 2;
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_FALSE(device.capabilities().gpuTiming);
+        EXPECT_FALSE(device.gpuFrameTimer()->capability().supported());
+        EXPECT_STREQ(std::string("query object creation failed"),
+                     std::string(device.gpuFrameTimer()->capability().reason));
+        EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesCreated);
+        EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesDeleted);
+        EXPECT_FALSE(device.gpuFrameTimer()->begin(1));
+    }
+    EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_destruction_after_a_failed_timer_probe_touches_no_timer_objects) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    burhan_test::MockGl::instance().timerCreateFails = true;
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_FALSE(device.capabilities().gpuTiming);
+    }
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerBegins);
+}
+
+TEST(gl_device_failed_initialize_can_be_retried_once_the_table_is_complete) {
+    // A failed required-table check must leave the device retryable: no timer state, no
+    // initialized flag, and a second attempt with a complete table succeeds.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    const auto savedFinish = gl.Finish;
+    gl.Finish = nullptr;
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_FALSE(device.initialize(&error));
+    EXPECT_FALSE(device.gpuFrameTimer()->capability().supported());
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesCreated);
+
+    gl.Finish = savedFinish;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+}
+
+TEST(gpu_timer_backend_replacement_ends_and_releases_the_previous_backend_first) {
+    // Replacing a live timer's backend must not touch the old backend after the new one is in use:
+    // the open frame ends, every old query is deleted, and the new backend starts clean.
+    gTimerCallsAfterDestroy = 0;
+    FakeTimerBackend first;
+    FakeTimerBackend second;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&first, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    EXPECT_TRUE(timer.initialize(&second, 4, "EXT_disjoint_timer_query"));
+    EXPECT_EQ(1, first.ends);
+    EXPECT_EQ(4, first.destroyed);
+    EXPECT_EQ(4, second.created);
+    EXPECT_EQ(0, second.destroyed);
+    EXPECT_FALSE(timer.frameOpen());
+    EXPECT_TRUE(timer.begin(2));
+    timer.end();
+    EXPECT_EQ(1, second.begins);
+    timer.shutdown();
+    EXPECT_EQ(4, second.destroyed);
+    EXPECT_EQ(0, gTimerCallsAfterDestroy);
+}
+
+TEST(gpu_timer_shutdown_with_several_pending_queries_releases_each_once) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    for (uint64_t frame = 1; frame <= 3; ++frame) {
+        EXPECT_TRUE(timer.begin(frame));
+        timer.end();
+    }
+    EXPECT_EQ(0, backend.resultReads);  // nothing was ready, so nothing was read
+    timer.shutdown();
+    EXPECT_EQ(4, backend.destroyed);
+    EXPECT_EQ(0, backend.resultReads);
+    timer.shutdown();
+    EXPECT_EQ(4, backend.destroyed);
 }

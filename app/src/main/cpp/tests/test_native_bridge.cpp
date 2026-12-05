@@ -3,6 +3,7 @@
 #include <string>
 
 #include "editor_bridge/native_bridge.hpp"
+#include "rhi/gpu_timing.hpp"
 #include "mock_gl.hpp"
 #include "platform/file_system.hpp"
 #include "test_framework.hpp"
@@ -126,4 +127,39 @@ TEST(bridge_exposes_bart_statistics_and_hardware_profile) {
     EXPECT_TRUE(stats["bart"]["tier"].is_string());
     EXPECT_TRUE(stats["bart"].find("adaptations") != stats["bart"].end());
     engine.shutdown();
+}
+
+TEST(bridge_surface_recreation_releases_the_previous_device_and_timer_ring) {
+    // Android re-creates the surface after a background/foreground cycle, and can in principle
+    // create it twice without a destroy. Each device owns a timer ring; no ring may outlive its device.
+    // The first call into the mock proc loader resets the mock state, so prime it before configuring.
+    burhan_test::mockGlProcLoader("glFinish");
+    burhan_test::MockGl::instance().extensions = "GL_OES_texture_float GL_EXT_disjoint_timer_query";
+    burhan_test::MockGl::instance().timerCounterBits = 36;
+    const auto loader = [](const char* name) -> void* {
+        void* pointer = burhan_test::mockTimerProcLoader(name);
+        return pointer != nullptr ? pointer : burhan_test::mockGlProcLoader(name);
+    };
+
+    BridgeFixture fixture;
+    NativeBridge bridge;
+    EXPECT_TRUE(bridge.createEngine(&fixture.assets, &fixture.project)["ok"].get<bool>());
+    const int ring = rhi::kGpuTimerSlots;
+
+    EXPECT_TRUE(bridge.surfaceCreated(640, 360, loader, "mock")["ok"].get<bool>());
+    EXPECT_EQ(ring, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_TRUE(bridge.surfaceDestroyed()["ok"].get<bool>());
+    EXPECT_EQ(ring, burhan_test::MockGl::instance().timerQueriesDeleted);
+
+    EXPECT_TRUE(bridge.surfaceCreated(640, 360, loader, "mock")["ok"].get<bool>());
+    EXPECT_EQ(2 * ring, burhan_test::MockGl::instance().timerQueriesCreated);
+    // Created again with no destroy in between: the first device is released before the second.
+    EXPECT_TRUE(bridge.surfaceCreated(640, 360, loader, "mock")["ok"].get<bool>());
+    EXPECT_TRUE(bridge.graphicsReady());
+    EXPECT_EQ(2 * ring, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_EQ(3 * ring, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_TRUE(bridge.renderFrame(1.0 / 60.0)["ready"].get<bool>());
+
+    EXPECT_TRUE(bridge.surfaceDestroyed()["ok"].get<bool>());
+    EXPECT_EQ(3 * ring, burhan_test::MockGl::instance().timerQueriesDeleted);
 }

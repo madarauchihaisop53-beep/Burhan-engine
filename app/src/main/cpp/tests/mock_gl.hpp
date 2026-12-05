@@ -62,6 +62,7 @@ struct MockGl {
     std::string extensions = "OpenGL ES 3.0 Mock";
     int timerCounterBits = 36;
     bool timerCreateFails = false;
+    int timerCreateLimit = -1;      // >= 0: only this many query objects can be created
     bool timerResultReady = true;
     uint64_t timerNanoseconds = 1500000;
     int timerDisjointPending = 0;   // set by a test; GetIntegerv(GPU_DISJOINT) reads and clears it
@@ -149,7 +150,8 @@ inline void GetIntegerv(burhan::gl::Enum name, int* value) {
 // GL_EXT_disjoint_timer_query entry points. Each records what the driver was asked to do.
 inline void GenQueriesEXT(int count, uint32_t* ids) {
     for (int i = 0; i < count; ++i) {
-        ids[i] = m().timerCreateFails ? 0 : m().nextTimerQuery++;
+        const bool limited = m().timerCreateLimit >= 0 && m().timerQueriesCreated >= m().timerCreateLimit;
+        ids[i] = (m().timerCreateFails || limited) ? 0 : m().nextTimerQuery++;
         if (ids[i] != 0) {
             ++m().timerQueriesCreated;
         }

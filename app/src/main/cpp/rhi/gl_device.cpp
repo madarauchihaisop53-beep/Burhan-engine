@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <string_view>
 
 #include "core/log.hpp"
 #include "rhi/gl_cmd_list.hpp"
@@ -27,6 +26,15 @@ bool GlDevice::initialize(std::string* error) {
     if (gl_ == nullptr) {
         if (error != nullptr) {
             *error = "GL table is null";
+        }
+        return false;
+    }
+    // Single-init contract. A second call used to rebuild the timer backend underneath a live
+    // GpuFrameTimer (use-after-free on the next timer shutdown). Refusing here, before any GL call,
+    // leaves the device and its timer exactly as they were. Callers create a new device instead.
+    if (initialized_) {
+        if (error != nullptr) {
+            *error = "rhi device already initialized (single-init contract: create a new GlDevice)";
         }
         return false;
     }
@@ -146,6 +154,10 @@ private:
 //   4. the ring's query objects can be created.
 // None of these steps touches the required table, so a failure never blocks startup.
 void GlDevice::initGpuTiming() {
+    // The timer must stop using its backend before the backend is replaced or released. Every path
+    // below starts from "no timer, no backend", including a probe that runs after a failed attempt.
+    timer_.shutdown();
+    timerBackend_.reset();
     const std::string extensions = toString(gl_->GetString(gl::kExtensions));
     if (!rhi::hasExtensionToken(extensions, "GL_EXT_disjoint_timer_query")) {
         timer_.markUnsupported("GL_EXT_disjoint_timer_query not advertised");
@@ -337,8 +349,10 @@ void GlDevice::releaseAll() {
     if (gl_ == nullptr) {
         return;
     }
-    // Before the textures and buffers: ends an open timer query and deletes the query objects.
+    // Before the textures and buffers: ends an open timer query and deletes the query objects. The
+    // timer is shut down before its backend is released, so it never holds a dangling backend.
     timer_.shutdown();
+    timerBackend_.reset();
     // Collect first: erase() mutates the table we would otherwise be walking.
     for (uint32_t id : textures_.liveIds()) {
         const TextureSlot* slot = textures_.find(id);

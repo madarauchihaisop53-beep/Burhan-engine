@@ -109,6 +109,9 @@ void Renderer::setViewport(int width, int height) {
 }
 
 bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error) {
+    // Re-initialisation tears down the previous device first. Replacing ownedDevice_ directly would
+    // leave resources built on the old device referring to it.
+    shutdown();
     gl_ = &gl;
     // The table is never mutated through the device; it is a struct of function pointers.
     auto glDevice = std::make_unique<rhi::GlDevice>(const_cast<GlApi*>(gl_));
@@ -132,6 +135,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
 }
 
 bool Renderer::initialize(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error) {
+    shutdown();
     ownedDevice_.reset();
     gl_ = nullptr;
     if (!initializeDevice(device, provider, error)) {
