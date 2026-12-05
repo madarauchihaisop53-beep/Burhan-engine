@@ -14,6 +14,7 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
   `arena/13766739-burhan-engine`). PR #4 itself is not merged, closed, or modified.
 - Stacking: this branch's PR targets `arena/13766739-burhan-engine`, so the diff shows only the BART
   P2 change. When PR #4 is merged, the base can be retargeted to `main` with no content change.
+- P2-BART-2.2 is committed to the same branch, so it is also in PR #8 (head `3144845`, base `main`).
 - Nothing is merged by the agent. Owner review and merge are required.
 
 ## Phase status
@@ -36,7 +37,7 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 - With P2-BART-2.1: **234 cases, 0 failures**. After the lifecycle audit: **244 cases, 0 failures** on
   the plain, ASan+UBSan and TSan host builds, and `./scripts/verify-native.sh` exit 0 (see P2-BART-2.1).
 - With P2-BART-2.2: **265 cases, 0 failures** on the plain, ASan+UBSan and TSan host builds, and
-  `./scripts/verify-native.sh` exit 0 (see P2-BART-2.2).
+  `./scripts/verify-native.sh` exit 0 (see P2-BART-2.2). CI on `3144845` green.
 - The research report's "152" and this repo's older "188" figures are stale. Do not use them.
 
 ## P2-BART-2.4: HDR-correct spatial reconstruction (ledger `p2-bart-2-4-hdr-spatial`)
@@ -402,8 +403,8 @@ the engine is destroyed.
 | Lifecycle | Yes | The destructor releases the manager once, and never releases one that was never acquired. No listener exists, so no callback can run after destruction |
 | Mutation-checked | Yes | Reverting the cooldown gate and the clearing hold makes 12 governor assertions fail. The file was restored byte-for-byte and verified with `cmp` |
 | Shader-validated | Not applicable | No shader changed |
-| CI-tested | Pending | Recorded after the push (see the end of this section) |
-| Android build-validated | Pending | APK built by CI, not locally: the sandbox has no Android SDK |
+| CI-tested | Yes, on `3144845` | `sanitizers` success (ASan+UBSan, TSan, owner policy). `android-build` success: native tests, APK build and JVM tests, APK content check, upload, and prerelease `debug-3144845` with `app-debug.apk`. PR #8 checks all SUCCESS |
+| Android build-validated | Yes, by CI on `3144845` | APK built by GitHub Actions, not locally: the sandbox has no Android SDK. The `__ANDROID__` branch is type-checked through `verify-native.sh` |
 | Device-tested | **No** | No Android device has run the NDK thermal path |
 | Visually validated | **No** | Not applicable |
 | Performance-measured | **No** | No frame time or thermal reading has been captured |

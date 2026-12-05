@@ -1429,7 +1429,7 @@
       "started_at": "",
       "verified_at": "",
       "lifecycle_audit": "",
-      "verification": "Proposed. No implementation has landed yet."
+      "verification": "Implemented in 3144845 (PR #8). Host 265/265, 0 failures, on plain, ASan+UBSan and TSan. verify-native.sh exit 0 with Android compile check; check-gl-isolation, verify-agent-policy and ledger ok. CI on 3144845: sanitizers success; android-build success (native tests, APK build and JVM tests, APK content, prerelease debug-3144845). Mutation check: reverting the cooldown gate and clearing hold fails 12 governor assertions. NOT run: any Android device, thermal behaviour on hardware, performance. Status left at proposed: the owner approves packets."
     }
   ]
 }
