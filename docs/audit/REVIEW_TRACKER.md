@@ -40,7 +40,7 @@ tests have been re-run, and never APPROVED while a CRITICAL or HIGH finding is o
 | S5-003 | MEDIUM | `EventBus::~EventBus` waits on recursive mutex during destruction | `core/event.cpp` | **FIX VERIFIED** — lock removed, contract documented | not needed |
 | S5-004 | MEDIUM | `Result<T>` is a second result type on new public APIs | `core/error.hpp` | **FIX VERIFIED** — reduced to thin adapter; monadic API removed; static_assert guards | reported (API signatures unchanged) |
 | S5-005 | MEDIUM | `ConfigRegistry::save` non-atomic truncating write can corrupt config | `platform/file_system.cpp` | **FIX VERIFIED** — temp+rename; crash-simulation probe intact | not needed |
-| S5-006 | MEDIUM | Release artefacts during BART CI never exercise the integrated core | CI `android-build.yml` / `sanitizers.yml` | FINDINGS IDENTIFIED | no (CI config) |
+| S5-006 | MEDIUM | Release artefacts during BART CI never exercise the integrated core | `.github/workflows/sanitizers.yml` | **FIX VERIFIED** — `pull_request` trigger added; CI sanitizers run **success** | not needed (no permission change) |
 | S5-007 | LOW | `EventBus::shutdown()` never called by `Engine::shutdown()` | `runtime/engine.cpp`, `core/event.*` | **FIX VERIFIED** — shutdown()+reopen() lifecycle; 3 tests | not needed |
 | S5-008 | LOW | Tests assert `const Event&` lifetime only; missed the destroy-during-dispatch class | `tests/test_event.cpp` | **FIX VERIFIED** — old test corrected, destroy-during-dispatch + reopen tests added | not needed |
 | S5-009 | LOW | PR #8 title describes only BART although it also carries Core Task 1 | PR metadata | FINDINGS IDENTIFIED | yes (PR change) |
@@ -59,15 +59,43 @@ tests have been re-run, and never APPROVED while a CRITICAL or HIGH finding is o
 
 ---
 
-## Test evidence summary (independently executed) (this session)
+## Test evidence summary (independently executed)
 
-| Check | Where | Result | Executed by |
-| --- | --- | --- | --- |
-| Host suite (293 cases) | S5 branch `e08e98c` | 293 / 0 failures | Session 5, local |
-| Host suite (393 cases) | PR #10 `e9b4837` | 393 / 0 failures | Session 5, local |
-| ASan + UBSan (detect_leaks=1) | PR #10 `e9b4837` | 393 / 0 failures, 0 reports | Session 5, local |
-| TSan | PR #10 `e9b4837` | 393 / 0 failures, 0 reports | Session 5, local |
-| UAF probe (S5-001) | PR #10 `e9b4837` | **ASan heap-use-after-free; release build SIGSEGV (139)** | Session 5, local |
-| Logger race probe (S5-002) | PR #10 `e9b4837` | **TSan data race confirmed** | Session 5, local |
-| Android ARM64 / debug APK | CI only | see `AUDIT_2026-12-05.md` §G | GitHub CI, **not** Session 5 locally |
-| Physical device | — | **not run** | — |
+### Before the fixes (audit baseline)
+
+| Check | Where | Result |
+| --- | --- | --- |
+| Host suite | branch `e08e98c` | 293 / 0 failures |
+| Host suite | PR #10 `e9b4837` | 393 / 0 failures |
+| ASan + UBSan (leak detection on) | PR #10 `e9b4837` | 393 / 0, no reports |
+| TSan | PR #10 `e9b4837` | 393 / 0, no reports |
+| **UAF probe (S5-001)** | PR #10 `e9b4837` | **ASan heap-use-after-free; release SIGSEGV (139)** |
+| **Race probe (S5-002)** | PR #10 `e9b4837` | **TSan data race confirmed** |
+
+### After the fixes (commit `9f9f132`)
+
+| Check | Result |
+| --- | --- |
+| Host suite, `-O2` | **398 / 0 failures** |
+| ASan + UBSan, `detect_leaks=1` | **398 / 0**, no reports |
+| TSan | **398 / 0**, no reports |
+| UAF probe (ASan+UBSan) | passes (was heap-use-after-free) |
+| UAF probe (release `-O2`) | exit 0 (was 139 SIGSEGV) |
+| Race probe (TSan) | 0 warnings, 399 listener fires |
+| Config crash-simulation probe | destination intact, no `.tmp` left |
+| `verify-agent-policy.py`, `check-gl-isolation.py` | pass |
+| CMake sources/tests vs disk | 21/21 test files, 0 missing |
+
+### GitHub CI on `9f9f132` (reported by GitHub, not run locally)
+
+| Workflow | Run | Conclusion |
+| --- | --- | --- |
+| sanitizers | 47547070528 | **success** (TSan, ASan+UBSan, policy) |
+| android-build | 47547070502 | **success** (native tests, Build APK, Verify APK) |
+
+### Not executed — stated plainly
+
+- **Physical-device validation: none.** No phone was involved in this session.
+- Android ARM64/APK was built **by CI**, not by me locally; I verified the source
+  and test registration that CI consumes, and CI passed.
+- Gradle JVM unit tests ran in CI only.
