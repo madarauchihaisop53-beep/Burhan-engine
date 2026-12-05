@@ -14,14 +14,42 @@ namespace {
 constexpr const char* kTag = "Engine";
 }
 
-Engine::Engine() : tools_(createDefaultToolRegistry()) {}
+Engine::Engine() : tools_(createDefaultToolRegistry()) {
+    // The platform thermal source is always attached. Without NDK thermal support it reports Unknown,
+    // and BART behaves as it did before P2-BART-2.2.
+    renderer_.bart().setThermalProvider(&thermal_);
+    // Core architecture (Task 4): wire the owned bus/registry to the
+    // reporter (default: engine log) and register the built-in events.
+    errorReporter_.setHandler(&loggingHandler_);
+    eventBus_.setErrorReporter(&errorReporter_);
+    eventBus_.setTypeRegistry(&typeRegistry_);
+    typeRegistry_.setErrorReporter(&errorReporter_);
+    eventBus_.registerBuiltinEvents();
+    // Declare the built-in events to reflection so editor/AI tooling can
+    // enumerate them (and so the bus's advisory reflection check is quiet).
+    for (const EventDescriptor& descriptor : eventBus_.eventTypes()) {
+        const Result<void> reflected = reflectEventType(typeRegistry_, descriptor);
+        if (!reflected.ok()) {
+            BURHAN_WARN(kTag, "could not reflect event type " << descriptor.name << ": "
+                                                              << reflected.error().toString());
+        }
+    }
+}
 
 Engine::~Engine() { shutdown(); }
 
 Status Engine::initialize(const EngineConfig& config) {
     config_ = config;
     if (config_.projectFiles == nullptr) {
-        return Status::failure("engine requires a writable project filesystem");
+        // Critical: nothing downstream can work without a writable project
+        // filesystem. Reported so the lifecycle layer can react to
+        // errorReporter().hasCritical() instead of parsing strings.
+        const Error error = BURHAN_MAKE_ERROR(ErrorCode::InvalidArgument, ErrorCategory::Lifecycle,
+                                              Severity::Critical,
+                                              "engine requires a writable project filesystem", kTag)
+                                .withContext("Engine::initialize");
+        errorReporter_.report(error);
+        return toStatus(error);
     }
     if (!jobs_) {
         // Worker pool: max(1, cores - 1) threads, capped in JobSystem. Created here so every
@@ -72,6 +100,9 @@ Status Engine::initialize(const EngineConfig& config) {
     }
     initialized_ = true;
     BURHAN_INFO(kTag, "engine initialised with " << scene_.entityCount() << " entities");
+    EngineInitializedEvent initializedEvent;
+    initializedEvent.engineVersion = kEngineVersion;
+    eventBus_.publish(initializedEvent);
     return Status::success();
 }
 
@@ -79,6 +110,9 @@ Status Engine::initializeGraphics(const GlApi& gl) {
     if (!initialized_) {
         return Status::failure("engine not initialized");
     }
+    // A surface created again without a surface destroy releases the previous GPU state first, so no
+    // asset or renderer resource is left referring to the old device (and its timer ring).
+    shutdownGraphics();
     glApi_ = gl;
     ShaderSourceProvider provider;
     FileSystem* assetFiles = config_.assetFiles;
@@ -135,6 +169,8 @@ void Engine::shutdownGraphics() {
 }
 
 void Engine::shutdown() {
+    EngineShutdownEvent shutdownEvent;
+    eventBus_.publish(shutdownEvent);
     if (playing_) {
         stop();
     }
@@ -239,6 +275,13 @@ Status Engine::pause(bool paused) {
         skipSimulationFrames_ = 1;
     }
     BURHAN_INFO(kTag, std::string(paused ? "play mode paused" : "play mode resumed"));
+    if (paused) {
+        ApplicationPausedEvent pausedEvent;
+        eventBus_.publish(pausedEvent);
+    } else {
+        ApplicationResumedEvent resumedEvent;
+        eventBus_.publish(resumedEvent);
+    }
     return Status::success();
 }
 
@@ -439,6 +482,8 @@ RenderStats Engine::renderFrame() {
     // disguised as GPU time (the GPU timer is injected separately when the platform has one).
     renderer_.bartTelemetry().presentMs = timer_.rawDeltaSeconds() * 1000.0;
     renderer_.bartTelemetry().thermal = bart::ThermalState::Unknown;
+    // Thermal is polled once per frame at documented rates (P2-BART-2.2). The render below reads it.
+    thermal_.poll(platform::thermal::monotonicSeconds());
     lastStats_ = renderer_.render(renderCamera_, sun,
                                   std::span<const PointLight>(pointLights, lightCount), jobs_.get());
     return lastStats_;
@@ -472,6 +517,10 @@ Status Engine::loadScene() {
     undoStack_.clear();
     syncRenderSettings();
     BURHAN_INFO(kTag, "scene loaded: " << scene_.entityCount() << " entities");
+    SceneLoadedEvent loadedEvent;
+    loadedEvent.sceneName = scene_.name();
+    loadedEvent.entityCount = scene_.entityCount();
+    eventBus_.publish(loadedEvent);
     return Status::success();
 }
 
@@ -572,6 +621,14 @@ void Engine::createStarterScene() {
     BURHAN_INFO(kTag, "starter scene created");
 }
 
+namespace {
+// The state the BART controller actually reads from its provider (P2-BART-2.2). Reporting the
+// per-frame telemetry field instead would always show Unknown.
+bart::ThermalState providerThermalState(const bart::ThermalProvider* provider) {
+    return provider != nullptr ? provider->thermalState() : bart::ThermalState::Unknown;
+}
+}  // namespace
+
 Json Engine::statsJson() const {
     Json stats;
     stats["engine"] = "Burhan Engine";
@@ -618,8 +675,16 @@ Json Engine::statsJson() const {
         {"perceptualShadowsCulled", lastStats_.bartPerceptualShadowsCulled},
         {"adaptations", renderer_.bart().state().adaptations},
         {"thermalThrottles", renderer_.bart().state().thermalThrottles},
-        {"thermal", bart::thermalName(renderer_.bartTelemetry().thermal)},
-        {"gpuFrameMs", renderer_.bartTelemetry().gpuFrameMs},
+        {"thermal", bart::thermalName(providerThermalState(renderer_.bart().thermalProvider()))},
+        {"thermalSource", thermal_.diagnostics().supported ? "android-ndk" : "unsupported"},
+        {"thermalStatusRaw", thermal_.diagnostics().statusPolls > 0 ? Json(thermal_.diagnostics().lastStatusCode) : Json()},
+        {"thermalStatusErrors", thermal_.diagnostics().statusErrors},
+        {"thermalHeadroom", thermal_.thermalHeadroom().valid ? Json(thermal_.thermalHeadroom().value) : Json()},
+        {"thermalHeadroomForecastSeconds", thermal_.thermalHeadroom().forecastSeconds},
+        {"gpuFrameMs", lastStats_.gpuFrameMs},
+        {"gpuTimingState", lastStats_.gpuTimingState},
+        {"gpuTimingReason", lastStats_.gpuTimingReason},
+        {"frameTimeSource", renderer_.bartDecision().frameTimeSource},
         {"presentMs", renderer_.bartTelemetry().presentMs},
         {"srgbTextures", assets_.srgbTextureCount()},
         {"linearTextures", assets_.linearTextureCount()},
@@ -645,6 +710,19 @@ Json Engine::statsJson() const {
                            {"max", renderer_.settings().maxPointLights},
                            {"arenaOverflows", frameArena_.overflows()}};
     stats["fps"] = timer_.fps();
+    {
+        const EventBus::Stats eventStats = eventBus_.stats();
+        stats["events"] = Json{{"types", eventStats.eventTypes},
+                               {"subscribers", eventStats.subscribers},
+                               {"published", eventStats.published},
+                               {"dispatched", eventStats.dispatched},
+                               {"failed", eventStats.failed},
+                               {"dropped", eventStats.dropped},
+                               {"queued", eventStats.queued}};
+        stats["reflection"] = Json{{"types", typeRegistry_.typeCount()}};
+        stats["errors"] = Json{{"reported", errorReporter_.reportedCount()},
+                               {"hasCritical", errorReporter_.hasCritical()}};
+    }
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();
     stats["gpuTextures"] = assets_.gpuTextureCount();

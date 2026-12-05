@@ -157,6 +157,12 @@ struct RenderStats {
     bool shadowPass = false;
     int shadowCascades = 0;  // actually active cascade count this frame
     double cpuMilliseconds = 0.0;
+    // GPU frame timing (P2-BART-2.1). gpuFrameMs is negative unless the sample BART used was valid.
+    // gpuTimingState names the validity state for this frame's decision; gpuTimingReason says why
+    // timing is unsupported, and is empty otherwise.
+    double gpuFrameMs = -1.0;
+    std::string gpuTimingState = "unsupported";
+    std::string gpuTimingReason;
 };
 
 class Renderer {
@@ -460,6 +466,8 @@ private:
     // Per-object perceptual LOD decisions for the current frame (parallel to drawList_).
     std::vector<bart::PerceptualDecision> perceptualDecisions_;
     uint64_t bartFrameIndex_ = 0;
+    // Advances once per render() call and tags GPU timer queries (P2-BART-2.1).
+    uint64_t gpuFrameIndex_ = 0;
     float activeBartScale_ = 1.0f;
     bool bartActive_ = false;
 };

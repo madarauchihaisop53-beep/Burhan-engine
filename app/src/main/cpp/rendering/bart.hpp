@@ -77,19 +77,66 @@ enum class ThermalState : uint8_t {
 
 const char* thermalName(ThermalState state);
 
+// Validity of the GPU frame time BART is given (P2-BART-2.1). Only Valid feeds the controller; every
+// other state falls back to CPU submission time, and the state is reported so the fallback is visible.
+enum class GpuSampleState : uint8_t {
+    Unsupported,  // the platform cannot time GPU work (no EXT_disjoint_timer_query)
+    Missing,      // supported, but no sample has completed yet
+    Valid,        // completed, not disturbed by a disjoint event, and recent
+    Disjoint,     // a GPU disjoint event invalidated the sample; its value is discarded
+    Invalid,      // completed but implausible (zero or beyond the plausibility bound)
+    Stale,        // was valid, but is older than kGpuSampleMaxAgeFrames
+};
+
+inline const char* gpuSampleStateName(GpuSampleState state) {
+    switch (state) {
+        case GpuSampleState::Unsupported: return "unsupported";
+        case GpuSampleState::Missing: return "missing";
+        case GpuSampleState::Valid: return "valid";
+        case GpuSampleState::Disjoint: return "disjoint";
+        case GpuSampleState::Invalid: return "invalid";
+        case GpuSampleState::Stale: return "stale";
+    }
+    return "unsupported";
+}
+
+// A valid GPU sample older than this many frames is stale. The timer retires results about two
+// frames after they are issued, so 8 leaves room for a busy ring without trusting old data.
+inline constexpr uint64_t kGpuSampleMaxAgeFrames = 8;
+
 struct FrameTelemetry {
     double cpuFrameMs = 0.0;       // CPU submission time of the previous frame
-    double gpuFrameMs = -1.0;      // GPU time; negative = not available
-    double presentMs = -1.0;       // present/vsync interval; negative = not available
+    // GPU time of the latest sample, in ms. Set by the renderer only, and only when gpuState is Valid;
+    // otherwise negative. Nothing else may write this field, so an unverified value cannot reach
+    // the controller.
+    double gpuFrameMs = -1.0;
+    GpuSampleState gpuState = GpuSampleState::Unsupported;
+    uint64_t gpuSampleFrame = 0;   // frame index of the sample behind gpuState
+    // Present/vsync interval. Telemetry only: it is the display rate, not a cost, and the controller
+    // does not use it.
+    double presentMs = -1.0;       // negative = not available
     uint64_t frameIndex = 0;
     ThermalState thermal = ThermalState::Unknown;
 };
 
-// The platform implements this. The engine never guesses a temperature.
+// Advisory, dimensionless thermal headroom (P2-BART-2.2). `value` is a non-negative normalised
+// figure that the platform defines; 1.0 is its SEVERE-throttling threshold. It is NOT a temperature
+// and must never be converted to one. `forecastSeconds` is the horizon the platform was asked about.
+struct ThermalHeadroom {
+    bool valid = false;
+    float value = 0.0f;
+    int forecastSeconds = 0;
+};
+
+// The platform implements this. The engine never guesses a temperature. Thermal status is platform
+// throttling state; it is not battery, GPU or SoC temperature.
 class ThermalProvider {
 public:
     virtual ~ThermalProvider() = default;
     virtual ThermalState thermalState() const = 0;
+    // Optional. Providers without a headroom signal keep the default (invalid), which the controller
+    // treats as "no forecast", not as zero headroom.
+    virtual ThermalHeadroom thermalHeadroom() const { return {}; }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -115,6 +162,11 @@ struct AdaptiveSettings {
     float deadband = 0.08f;           // ignore small errors instead of oscillating
     int cooldownFrames = 8;           // frames between changes
     float thermalScalePenalty = 0.15f;
+    // Thermal governor (P2-BART-2.2). Throttling never cuts below thermalFloorScale; Critical may go
+    // down to minScale. Pressure must be absent (and no guard active) for thermalClearFrames before
+    // any recovery step, which is the hysteresis that stops throttle/recover oscillation.
+    float thermalFloorScale = 0.70f;
+    int thermalClearFrames = 90;
     float temporalHistoryWeight = 0.90f;
 };
 
@@ -127,6 +179,13 @@ struct AdaptiveState {
     uint64_t thermalThrottles = 0;
     uint64_t scaleIncreases = 0;
     uint64_t scaleDecreases = 0;
+    // Thermal governor memory (P2-BART-2.2). `framesSinceThermalGuard` saturates at
+    // kNoThermalHistory so a session that never saw thermal pressure is never held back.
+    // `thermalActedLevel` is the highest pressure level already answered in this episode
+    // (0 none, 1 Throttling, 2 Critical); a higher level may cut immediately, cooldown notwithstanding.
+    static constexpr int kNoThermalHistory = 1 << 30;
+    int framesSinceThermalGuard = kNoThermalHistory;
+    int thermalActedLevel = 0;
 };
 
 // The chosen frame workload. `renderScale` applies to both axes; the renderer computes integer
@@ -143,6 +202,8 @@ struct QualityDecision {
     // contact occlusion degrades gracefully rather than vanishing.
     bool reducedSsao = false;
     const char* reason = "steady";
+    // Which measurement drove this decision: "gpu" (a valid GPU sample), "cpu" (fallback) or "none".
+    const char* frameTimeSource = "none";
 };
 
 class AdaptiveController {

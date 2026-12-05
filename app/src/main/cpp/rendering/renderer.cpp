@@ -109,6 +109,9 @@ void Renderer::setViewport(int width, int height) {
 }
 
 bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider, std::string* error) {
+    // Re-initialisation tears down the previous device first. Replacing ownedDevice_ directly would
+    // leave resources built on the old device referring to it.
+    shutdown();
     gl_ = &gl;
     // The table is never mutated through the device; it is a struct of function pointers.
     auto glDevice = std::make_unique<rhi::GlDevice>(const_cast<GlApi*>(gl_));
@@ -132,6 +135,7 @@ bool Renderer::initialize(const GlApi& gl, const ShaderSourceProvider& provider,
 }
 
 bool Renderer::initialize(rhi::Device& device, const ShaderSourceProvider& provider, std::string* error) {
+    shutdown();
     ownedDevice_.reset();
     gl_ = nullptr;
     if (!initializeDevice(device, provider, error)) {
@@ -1738,6 +1742,47 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     const double start = monotonicSeconds();
     stats.submitted = static_cast<int>(drawList_.size());
 
+    // GPU timing (P2-BART-2.1). poll() retires earlier frames' queries without blocking, and the
+    // state BART sees is derived from the newest sample. Nothing here waits for the GPU.
+    rhi::GpuFrameTimer* gpuTimer = device_->gpuFrameTimer();
+    const uint64_t gpuFrame = ++gpuFrameIndex_;
+    bart::GpuSampleState gpuState = bart::GpuSampleState::Unsupported;
+    double gpuMs = -1.0;
+    uint64_t gpuSampleFrame = 0;
+    std::string gpuReason;
+    if (gpuTimer != nullptr) {
+        gpuTimer->poll();
+        if (gpuTimer->capability().supported()) {
+            const rhi::GpuTimingSample& sample = gpuTimer->latest();
+            gpuSampleFrame = sample.frameIndex;
+            switch (sample.status) {
+                case rhi::GpuTimingStatus::Pending: gpuState = bart::GpuSampleState::Missing; break;
+                case rhi::GpuTimingStatus::Disjoint: gpuState = bart::GpuSampleState::Disjoint; break;
+                case rhi::GpuTimingStatus::Invalid: gpuState = bart::GpuSampleState::Invalid; break;
+                case rhi::GpuTimingStatus::Unsupported: gpuState = bart::GpuSampleState::Unsupported; break;
+                case rhi::GpuTimingStatus::Valid: {
+                    const uint64_t age = gpuFrame > sample.frameIndex ? gpuFrame - sample.frameIndex : 0;
+                    if (age > bart::kGpuSampleMaxAgeFrames) {
+                        gpuState = bart::GpuSampleState::Stale;
+                    } else {
+                        gpuState = bart::GpuSampleState::Valid;
+                        gpuMs = sample.milliseconds();
+                    }
+                    break;
+                }
+            }
+        } else {
+            gpuReason = gpuTimer->capability().reason;
+        }
+    } else {
+        gpuReason = "backend has no GPU timer";
+    }
+    bartTelemetry_.gpuState = gpuState;
+    bartTelemetry_.gpuFrameMs = gpuMs;
+    bartTelemetry_.gpuSampleFrame = gpuSampleFrame;
+    stats.gpuTimingState = bart::gpuSampleStateName(gpuState);
+    stats.gpuTimingReason = gpuReason;
+
     // BART adapts once per frame from the previous frame's measured CPU cost. GPU/present timing
     // and thermal state are injected through bartTelemetry_ by the platform; unknown values are
     // never treated as measurements.
@@ -1854,6 +1899,12 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
 
     bartUseHistory_ = bartBackend_ == bart::ReconstructionBackend::Temporal &&
                       bartHistoryReady_ && bartHistoryValid_;
+    // GPU frame timing: the timed region is the GL work of this frame. GlCmdList issues calls as it
+    // records, so this bracket covers the scene, shadow and post passes. Begin is non-blocking; a
+    // frame that cannot start a query is counted as untimed and is not waited for. Presentation is
+    // outside this bracket, so the sample excludes the swap.
+    const bool gpuTimed =
+        gpuTimer != nullptr && gpuTimer->capability().supported() && gpuTimer->begin(gpuFrame);
     if (frameGraph_ != nullptr) {
         frameGraph_->execute(*cmdList_);
     }
@@ -1874,7 +1925,11 @@ RenderStats Renderer::render(const Camera& camera, const DirectionalLight& sun,
     }
 
     cmdList_->bindVertexArray(rhi::VertexArrayHandle{});
+    if (gpuTimed) {
+        gpuTimer->end();
+    }
 
+    stats.gpuFrameMs = gpuMs;
     stats.cpuMilliseconds = (monotonicSeconds() - start) * 1000.0;
     lastStats_ = stats;
     return stats;

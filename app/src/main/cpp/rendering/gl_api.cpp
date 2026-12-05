@@ -16,7 +16,21 @@ bool loadGlApi(GlApi* api, GlProcLoader loader) {
     }
     BURHAN_GL_FUNCTION_LIST(BURHAN_LOAD)
 #undef BURHAN_LOAD
+    // The optional timer table is resolved after the required one and never changes its result.
+    loadGlTimerQueryApi(api, loader);
     return allResolved;
+}
+
+bool loadGlTimerQueryApi(GlApi* api, GlProcLoader loader) {
+    if (api == nullptr || loader == nullptr) {
+        return false;
+    }
+#define BURHAN_LOAD_TIMER(name)                                                              \
+    api->timerQuery.name = reinterpret_cast<decltype(api->timerQuery.name)>(                 \
+        loader("gl" #name "EXT"));
+    BURHAN_GL_TIMER_QUERY_FUNCTION_LIST(BURHAN_LOAD_TIMER)
+#undef BURHAN_LOAD_TIMER
+    return api->timerQuery.complete();
 }
 
 bool GlApi::complete() const {

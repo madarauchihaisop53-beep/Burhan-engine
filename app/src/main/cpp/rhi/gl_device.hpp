@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "rhi/detail/resource_table.hpp"
+#include "rhi/gpu_timing.hpp"
 #include "rhi/rhi.hpp"
 
 namespace burhan {
@@ -59,6 +60,10 @@ public:
     DeviceStats stats() const override { return stats_; }
     void waitIdle() override;
 
+    // GPU frame timer over GL_EXT_disjoint_timer_query (P2-BART-2.1). Unsupported unless the probe in
+    // initialize() succeeds; capability().reason says why.
+    rhi::GpuFrameTimer* gpuFrameTimer() override { return &timer_; }
+
     // Test/diagnostic surface: the GL name behind a handle (0 when the handle is stale).
     gl::Handle nativeTexture(TextureHandle handle) const;
     gl::Handle nativeBuffer(BufferHandle handle) const;
@@ -101,6 +106,8 @@ private:
 
     static gl::Enum bufferTarget(BufferUsage usage);
     void queryCapabilities();
+    void initGpuTiming();
+    class GlTimerBackend;
 
     GlApi* gl_ = nullptr;
     Capabilities capabilities_{};
@@ -113,6 +120,8 @@ private:
     int uniformLocation(ShaderSlot& slot, const char* name);
     DeviceStats stats_{};
     bool initialized_ = false;
+    GpuFrameTimer timer_;
+    std::unique_ptr<GlTimerBackend> timerBackend_;
 };
 
 }  // namespace rhi

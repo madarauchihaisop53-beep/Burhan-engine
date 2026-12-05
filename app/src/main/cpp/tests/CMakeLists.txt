@@ -19,6 +19,9 @@ add_executable(burhan_tests
     test_rhi.cpp
     test_bart.cpp
     test_ssao.cpp
+    test_error.cpp
+    test_event.cpp
+    test_reflect.cpp
 )
 target_link_libraries(burhan_tests PRIVATE burhan_engine_core)
 target_compile_definitions(burhan_tests PRIVATE

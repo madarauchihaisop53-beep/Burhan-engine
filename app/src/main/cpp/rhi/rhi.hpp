@@ -23,6 +23,7 @@
 #include <string>
 
 #include "rendering/gl_api.hpp"
+#include "rhi/gpu_timing.hpp"
 
 namespace burhan {
 namespace rhi {
@@ -194,6 +195,8 @@ struct Capabilities {
     bool hdrColor = false;
     // Maximum MSAA sample count (0 = unsupported). Capability tiers pick 4x only when allowed.
     int maxSamples = 0;
+    // GPU frame timing is available (P2-BART-2.1). False means BART uses CPU submission time only.
+    bool gpuTiming = false;
 };
 
 struct DeviceStats {
@@ -274,6 +277,10 @@ public:
     // Blocks until the GPU no longer reads resources this device created. Both backends implement it
     // (GL: Finish). Called before tearing down anything the GPU may still reference.
     virtual void waitIdle() = 0;
+
+    // GPU frame timer (P2-BART-2.1). Never null for a backend that owns one; check
+    // capability().supported() before use. Null means the backend has no timing at all.
+    virtual GpuFrameTimer* gpuFrameTimer() = 0;
 };
 
 }  // namespace rhi
