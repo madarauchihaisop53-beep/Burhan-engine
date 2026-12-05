@@ -1362,7 +1362,8 @@
       ],
       "started_at": "2026-12-04T15:25:14Z",
       "verified_at": "2026-12-04",
-      "verification": "host 234/234 (0 failures); verify-native exit 0; check exit 0; isolation, policy, ledger gates ok; mutation checks caught by tests; no device evidence"
+      "lifecycle_audit": "Repeated GlDevice::initialize() (no single-init guard) rebuilt the timer backend while GpuFrameTimer still referenced the old one: confirmed by ASan SEGV in GpuFrameTimer::shutdown() before the fix. Not reachable from production (each surface creation builds a new device). Fixed: second initialize() rejected before any GL call; initGpuTiming and releaseAll shut the timer down before releasing its backend; Renderer::initialize and Engine::initializeGraphics release previous GPU state first. 10 new tests. Device behaviour remains unverified.",
+      "verification": "host 244/244 (0 failures) on plain, ASan+UBSan and TSan builds; verify-native exit 0 (244 cases); isolation, policy, skills and ledger gates ok; shader proxy 16/16; lifecycle audit: repeated GlDevice::initialize use-after-free confirmed under ASan and fixed (single-init contract, teardown order, renderer/engine re-init); mutation of the single-init guard caught; Android source type-check via host shim built; no device evidence"
     }
   ]
 }

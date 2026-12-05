@@ -24,7 +24,7 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 | 2. Verify research report against code | In progress. Verified items listed below. Unverified items listed as open |
 | 3. Baseline report | Host baseline recorded (below). Full report pending remaining verification |
 | 4. Packet plan | P2-BART-2.4 executed first, then P2-BART-2.1. Next: P2-BART-2.2 and P2-BART-2.3 (not started) |
-| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 implemented and host-tested (section below); device evidence pending |
+| 5. Implementation | P2-BART-2.4 done. P2-BART-2.1 implemented, host-tested and lifecycle-audited (section below); device evidence pending |
 | 6. Validation | Host, native gate, proxy shader check done. Device and GPU validation not possible here |
 | 7. Delivery | P2-BART-2.4 committed (`60953b7`) and open as PR #6, stacked on PR #4 (`arena/13766739-burhan-engine`). Not merged. CI pending |
 
@@ -33,7 +33,8 @@ Packet IDs use the `P2-BART-*` namespace. The older world-scale P2 roadmap in
 - Commit `03eca48` (pre-change), via `./scripts/build-host-tests.sh --run`: **205 cases, 0 failures**
   (g++ 12.2, `-O2`, 2 cores). Reproduced on a clean HEAD build.
 - `main` at `3089ce6` (P2-BART-2.4 merged): **209 cases, 0 failures**, re-run before P2-BART-2.1.
-- With P2-BART-2.1: **234 cases, 0 failures**. `./scripts/verify-native.sh` exit 0 (see P2-BART-2.1).
+- With P2-BART-2.1: **234 cases, 0 failures**. After the lifecycle audit: **244 cases, 0 failures** on
+  the plain, ASan+UBSan and TSan host builds, and `./scripts/verify-native.sh` exit 0 (see P2-BART-2.1).
 - The research report's "152" and this repo's older "188" figures are stale. Do not use them.
 
 ## P2-BART-2.4: HDR-correct spatial reconstruction (ledger `p2-bart-2-4-hdr-spatial`)
@@ -193,7 +194,8 @@ Telemetry states (`GpuSampleState`), derived each frame from the newest sample:
 | --- | --- | --- |
 | Implemented | Yes | Files and symbols in the table above |
 | Compiled | Yes | `build-host-tests.sh` (g++ 12.2) and `verify-native.sh` (CMake 4.5.1): no new warnings |
-| Host-tested | Yes | **234 cases, 0 failures** (209 before, +25 new). See the list below |
+| Host-tested | Yes | **244 cases, 0 failures** on the plain build, and the same on ASan+UBSan and TSan (209 before; +25 in the initial packet, +10 from the lifecycle audit). See the lists below |
+| Lifecycle regression | Yes | The audit test fails on a mutant with the single-init guard removed (4 assertions: second ring created, nothing deleted). Restored byte-identical. Before the fix, ASan+UBSan crashed on the same test |
 | Mutation-checked | Yes | (1) Removing the disjoint confirmation fails `gpu_timer_disjoint_after_a_read_invalidates_the_provisional_result` at both assertions. (2) Ignoring the validity state in the controller fails `bart_controller_falls_back_to_cpu_for_every_unusable_gpu_state` at each fallback assertion. Both reverted and re-verified |
 | Shader-validated | Not applicable | No shader changed in this packet |
 | CI-tested | Yes, on `22be6dd` | `android-build` success (push and pull_request); `sanitizers` success (push, ASan+UBSan and TSan) |
@@ -233,6 +235,78 @@ unmeasured.
   been checked against a real CPU-bound scene.
 - Staleness (8 frames) and the EMA constants are reasoned defaults. They are not tuned.
 - Per-pass GPU timing, and any use of GPU time by the P2-BART-2.3 governor, are out of scope.
+
+### Lifecycle audit: repeated init and teardown
+
+Question. Can `GlDevice::initGpuTiming()` replace `timerBackend_` while `GpuFrameTimer` still points at
+the previous backend, so that a later shutdown uses a dangling pointer?
+
+Finding: **confirmed. Reachable through the public API, not from production code.**
+`GlDevice::initialize()` had no single-init guard. A second call ran `initGpuTiming()`, which destroyed
+the old backend (`unique_ptr` move-assignment) before `GpuFrameTimer::initialize()` called `shutdown()`
+on it. The renderer never re-initializes a device it owns: each surface creation builds a new
+`GlDevice`, so the defect was latent.
+
+Reproduction, before the fix. The ASan+UBSan build, running only
+`gl_device_repeated_initialize_is_rejected_and_keeps_the_timer_intact` against the unfixed code, stopped
+with `SEGV` in `burhan::rhi::GpuFrameTimer::shutdown()`, reached through
+`GlDevice::initialize` -> `initGpuTiming` -> `GpuFrameTimer::initialize`. The test was written before the fix.
+
+Fix (minimal; no change to the architecture):
+
+- `GlDevice::initialize()` returns an error on a second call, before any GL call. The single-init
+  contract is enforced, not only documented.
+- `initGpuTiming()` shuts the timer down and resets the backend first, so every probe starts from
+  "no timer, no backend".
+- `releaseAll()` releases the timer backend after the timer has shut down.
+- `Renderer::initialize()` (both overloads) calls `shutdown()` first. Before, a repeated call replaced
+  `ownedDevice_` while renderer resources still referred to the old device.
+- `Engine::initializeGraphics()` calls `shutdownGraphics()` first, so a surface created twice does not
+  leave asset GPU resources on the old device.
+- Removed the unused `<string_view>` include from `gl_device.cpp`.
+
+Partial initialization and teardown, reviewed and tested:
+
+- A failure before the timer probe leaves the device retryable.
+- A partial query creation is rolled back, and each created object is deleted exactly once.
+- Destruction after a failed probe touches no timer object.
+- Destruction with a pending or open query ends the open query, then deletes each ring object once.
+- Replacing the backend of a live `GpuFrameTimer` ends and deletes the old backend's queries before the
+  new backend is used.
+
+Rest of the timer path, reviewed. No change was needed:
+
+- Polling issues no GL call when nothing is in flight. A result is read only after
+  `QUERY_RESULT_AVAILABLE`, and it is published only after the next poll's disjoint check is clean.
+- `GetQueryObjectuivEXT` is deliberately absent from the table. The code reads only the 64-bit result
+  (`GetQueryObjectui64vEXT`).
+- `GPU_DISJOINT_EXT` is read with core `GetIntegerv` and the extension token. It is read only while a
+  query is in flight.
+- The render bracket has no early return between `begin` and `end` (checked). A future early return
+  would leave a query open, and `begin` would then refuse every later frame. This is a hazard to keep
+  in mind, not a current defect.
+- A supported timer with no completed sample reports `missing`, not `unsupported` (tested).
+
+Limits of this audit:
+
+- Single-init is a contract on `GlDevice`, enforced by an error. The ordering in `initGpuTiming` is
+  defence in depth. No public path reaches it with a live backend once the guard is in place.
+- The renderer and engine re-initialization tests check timer-ring accounting and that frames still
+  render. They do not observe the release of individual asset or shader GL objects.
+- The GL mock is not a driver. Nothing here shows that a real Mali or Adreno driver deletes queries or
+  reports disjoint events the way the mock models them.
+
+New host tests (10, from the audit):
+
+- `test_rhi.cpp` (8): repeated `initialize()` is rejected and the timer stays intact; destruction with a
+  pending query deletes each ring object once; destruction with an open query ends it first; partial
+  query creation is rolled back; destruction after a failed probe touches no timer object; a failed
+  initialize can be retried; backend replacement ends and releases the previous backend first; shutdown
+  with several pending queries releases each once.
+- `test_renderer.cpp` (1): repeated `Renderer::initialize` tears down the previous device and its timer
+  ring, and the new device renders.
+- `test_native_bridge.cpp` (1): surface re-creation, including a second creation with no destroy in
+  between, releases every timer ring, and rendering still works.
 
 ### Device procedure (required before any performance claim)
 

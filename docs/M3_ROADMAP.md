@@ -153,7 +153,7 @@ the CI keeps call-order tests. Stated in the phase report either way.
 | **P1.9 BART** | ◐ | adaptive/perceptual/reconstruction/asset/hardware systems implemented and host-verified; device A/B evidence remains |
 | **P1.10 SSAO** (directive numbering) | ◐ | directive P1.10 = screen-space AO: depth prepass, half-res view-space AO, bilateral upsample, ambient-only compositing, BART one-tier reduction; host-verified; device cost + visual sign-off remain ([SSAO.md](SSAO.md)) |
 | **P2-BART-2.4 HDR spatial reconstruction** (BART programme; not world-scale P2) | ◐ | `bart_spatial.frag` no longer clamps linear HDR to [0,1] before post (report D2); float CPU reference added; host 209/209, proxy shader check 16/16; no device, visual or performance evidence yet ([BART_P2_IMPLEMENTATION.md](BART_P2_IMPLEMENTATION.md)) |
-| **P2-BART-2.1 GPU timing/telemetry** | ○ | planned; optional EXT_disjoint_timer_query table, no fake timings ([BART_P2_IMPLEMENTATION.md](BART_P2_IMPLEMENTATION.md)) |
+| **P2-BART-2.1 GPU timing/telemetry** | ◐ | `GL_EXT_disjoint_timer_query` provider over an optional `GlApi` table, bounded non-blocking query ring, validity states and BART telemetry. Lifecycle audit: single-init contract and teardown order, with 10 new tests; host 244/244 on plain, ASan+UBSan and TSan builds. No device or performance evidence ([BART_P2_IMPLEMENTATION.md](BART_P2_IMPLEMENTATION.md)) |
 | P1.10 IBL | ✲ | not started |
 
 **P1.9 BART** is a dedicated adaptive-graphics milestone, not a rename of bloom and not BART-99.

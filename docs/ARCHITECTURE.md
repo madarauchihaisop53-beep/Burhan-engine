@@ -83,6 +83,29 @@ recording mock. The renderer is a forward PBR pipeline:
 Every draw is submitted through `Renderer::submit`; statistics (`drawCalls`, `triangles`,
 `culled`) drive both the editor HUD and the tests.
 
+### GPU frame timing and device lifecycle (P2-BART-2.1)
+
+GPU time is a separate, optional signal. `rhi/gpu_timing.hpp` is header-only and holds no GL: a
+`GpuFrameTimer` ring over an abstract `GpuQueryBackend`, with the validity states
+`unsupported / pending / valid / disjoint / invalid` and a staleness rule applied by the renderer.
+`GlDevice` implements the port over `GL_EXT_disjoint_timer_query`, through the optional
+`GlTimerQueryApi` table. That table is resolved separately from the required `GlApi` list, so
+startup never depends on it. Timing is enabled only when the extension token, every optional entry
+point, a non-zero `TIME_ELAPSED` counter width and the query objects are all present. Otherwise the
+device reports the specific reason and runs without GPU time. No value is ever fabricated, and
+BART falls back to CPU submission time.
+
+Lifecycle contract:
+
+- A `GlDevice` is initialised once. A second `initialize()` returns an error before touching GL or
+  the timer. The renderer creates a new device on each surface creation, so the contract never
+  blocks a real path.
+- The timer is shut down before its backend is replaced or released. Teardown ends any open query
+  and deletes every ring object exactly once. Destroying a device after a failed initialisation
+  touches no timer objects.
+- `Renderer::initialize` and `Engine::initializeGraphics` release the previous GPU state before
+  creating new state, so a repeated surface creation does not leave resources on the old device.
+
 ## Scene, undo, persistence
 
 Entities are `EntityId → Entity` records with optional components (mesh, material, light,
