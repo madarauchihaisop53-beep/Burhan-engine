@@ -1482,7 +1482,7 @@
       "started_at": "",
       "verified_at": "",
       "lifecycle_audit": "",
-      "verification": "Implemented on arena/7d296173-burhan-engine (PR #8). Host 293/293, 0 failures, on plain, ASan+UBSan, TSan and verify-native.sh (Android compile check on jni_bridge.cpp and android_platform.cpp). Mutation checks: removing the registry drain crashes with SIGSEGV; removing the failed stage from rollback fails 5 assertions. NOT run: Gradle and NDK builds, any Android device, activity recreation on hardware, performance. Status left at proposed: the owner approves packets."
+      "verification": "Implemented on arena/7d296173-burhan-engine (PR #8). Host 293/293, 0 failures, on plain, ASan+UBSan, TSan and verify-native.sh (Android compile check on jni_bridge.cpp and android_platform.cpp). Mutation checks: removing the registry drain crashes with SIGSEGV; removing the failed stage from rollback fails 5 assertions. CI on 106a167: android-build success (native tests, APK build and JVM unit tests, APK contents, wrapper smoke test; this is the first Kotlin compile of the change) and sanitizers success (ASan+UBSan, TSan, owner policy). NOT run: any Android device, activity recreation on hardware, performance. Status left at proposed: the owner approves packets."
     }
   ]
 }
