@@ -473,13 +473,12 @@ TEST(memory_stats_aggregate_across_arenas_and_survive_reset_of_peaks) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Engine lifecycle primitives (Core Architecture Task 1): state machine, app lifecycle, init graph,
-// operation gate and the JNI handle registry. Engine-level behaviour is in test_native_bridge.cpp.
+// Engine lifecycle primitives: state machine, app lifecycle, operation gate and JNI handle
+// registry. Dependency-ordered module init is tested in test_module.cpp; Engine integration
+// is in test_native_bridge.cpp.
 // ---------------------------------------------------------------------------------------------
 
 namespace {
-
-using burhan::EngineState;
 
 const EngineState kAllEngineStates[] = {EngineState::Uninitialized, EngineState::Initializing,
                                         EngineState::Initialized,   EngineState::Running,
@@ -505,32 +504,6 @@ bool isAllowedEdge(EngineState from, EngineState to) {
         }
     }
     return false;
-}
-
-std::string joinNames(const std::vector<std::string>& names) {
-    std::string out;
-    for (const std::string& name : names) {
-        out += (out.empty() ? "" : ",") + name;
-    }
-    return out;
-}
-
-// Records every init and teardown call so ordering can be asserted exactly.
-struct StageLog {
-    std::vector<std::string> events;
-};
-
-InitStage recordingStage(const std::string& name, std::vector<std::string> deps, StageLog* log,
-                         bool fail = false) {
-    InitStage stage;
-    stage.name = name;
-    stage.dependsOn = std::move(deps);
-    stage.init = [log, name, fail] {
-        log->events.push_back("init:" + name);
-        return fail ? Status::failure(name + " injected") : Status::success();
-    };
-    stage.teardown = [log, name] { log->events.push_back("down:" + name); };
-    return stage;
 }
 
 }  // namespace
@@ -607,134 +580,6 @@ TEST(app_lifecycle_is_idempotent_and_independent_of_engine_state) {
     // App events never move the engine state by themselves.
     EngineLifecycle lifecycle;
     EXPECT_TRUE(lifecycle.state() == EngineState::Uninitialized);
-}
-
-TEST(init_graph_plans_by_dependency_with_registration_tie_break) {
-    StageLog log;
-    InitGraph graph;
-    EXPECT_TRUE(graph.add(recordingStage("scene", {"assets", "scripting"}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("jobs", {}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("physics", {}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("scripting", {"physics"}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("assets", {}, &log)).ok);
-    std::vector<std::string> order;
-    EXPECT_TRUE(graph.plan(&order).ok);
-    // Among ready stages the earliest registered goes first; dependencies always win.
-    EXPECT_STREQ("jobs,physics,scripting,assets,scene", joinNames(order));
-    // Planning is pure: the same registrations give the same plan every time.
-    std::vector<std::string> again;
-    EXPECT_TRUE(graph.plan(&again).ok);
-    EXPECT_STREQ(joinNames(order), joinNames(again));
-}
-
-TEST(init_graph_rejects_bad_registrations_cycles_and_unknown_dependencies) {
-    StageLog log;
-    InitGraph graph;
-    InitStage nameless = recordingStage("", {}, &log);
-    EXPECT_FALSE(graph.add(std::move(nameless)).ok);
-    InitStage noInit = recordingStage("noinit", {}, &log);
-    noInit.init = nullptr;
-    EXPECT_FALSE(graph.add(std::move(noInit)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
-    EXPECT_FALSE(graph.add(recordingStage("a", {}, &log)).ok);  // duplicate name
-
-    InitGraph unknown;
-    EXPECT_TRUE(unknown.add(recordingStage("x", {"missing"}, &log)).ok);
-    EXPECT_FALSE(unknown.plan(nullptr).ok);
-
-    InitGraph self;
-    EXPECT_TRUE(self.add(recordingStage("loop", {"loop"}, &log)).ok);
-    EXPECT_FALSE(self.plan(nullptr).ok);
-
-    InitGraph cycle;
-    EXPECT_TRUE(cycle.add(recordingStage("p", {"q"}, &log)).ok);
-    EXPECT_TRUE(cycle.add(recordingStage("q", {"p"}, &log)).ok);
-    EXPECT_TRUE(cycle.add(recordingStage("free", {}, &log)).ok);
-    std::vector<std::string> order;
-    const Status planned = cycle.plan(&order);
-    EXPECT_FALSE(planned.ok);
-    EXPECT_TRUE(planned.error.find("p, q") != std::string::npos);  // names the cycle, not the free stage
-    EXPECT_TRUE(log.events.empty());  // nothing ever ran
-}
-
-TEST(init_graph_runs_stages_in_order_and_reports_success) {
-    StageLog log;
-    InitGraph graph;
-    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("b", {"a"}, &log)).ok);
-    const InitReport report = graph.run();
-    EXPECT_TRUE(report.ok);
-    EXPECT_STREQ("init:a,init:b", joinNames(log.events));
-    EXPECT_EQ(2u, report.stages.size());
-    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Ok);
-    EXPECT_TRUE(report.stages[1].outcome == StageOutcome::Ok);
-    EXPECT_TRUE(report.rolledBack.empty());
-}
-
-TEST(init_graph_failure_rolls_back_started_stages_in_reverse_and_skips_the_rest) {
-    StageLog log;
-    InitGraph graph;
-    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("b", {"a"}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("c", {"b"}, &log, /*fail=*/true)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("d", {"c"}, &log)).ok);
-    const InitReport report = graph.run();
-    EXPECT_FALSE(report.ok);
-    EXPECT_STREQ("c", report.failedStage);
-    // The failed stage is torn down too: it may have partly initialised.
-    EXPECT_STREQ("init:a,init:b,init:c,down:c,down:b,down:a", joinNames(log.events));
-    EXPECT_STREQ("c,b,a", joinNames(report.rolledBack));
-    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Ok);
-    EXPECT_TRUE(report.stages[2].outcome == StageOutcome::Failed);
-    EXPECT_TRUE(report.stages[3].outcome == StageOutcome::NotRun);
-    EXPECT_STREQ("stage 'c' failed: c injected", report.error);
-    // Rollback already happened, so a later teardown must not tear anything down a second time.
-    EXPECT_TRUE(graph.teardown().empty());
-    EXPECT_EQ(6u, log.events.size());
-}
-
-TEST(init_graph_teardown_is_reverse_ordered_and_idempotent) {
-    StageLog log;
-    InitGraph graph;
-    EXPECT_TRUE(graph.add(recordingStage("jobs", {}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("scripts", {"jobs"}, &log)).ok);
-    EXPECT_TRUE(graph.add(recordingStage("scene", {"scripts"}, &log)).ok);
-    EXPECT_TRUE(graph.run().ok);
-    const std::vector<std::string> first = graph.teardown();
-    EXPECT_STREQ("scene,scripts,jobs", joinNames(first));  // dependents first
-    EXPECT_STREQ("init:jobs,init:scripts,init:scene,down:scene,down:scripts,down:jobs", joinNames(log.events));
-    // Repeated shutdown: no second teardown, no crash.
-    EXPECT_TRUE(graph.teardown().empty());
-    EXPECT_FALSE(graph.hasStarted());
-    EXPECT_EQ(6u, log.events.size());
-}
-
-TEST(init_graph_marks_stages_with_warnings_as_degraded) {
-    InitGraph graph;
-    InitStage stage;
-    stage.name = "scripting";
-    stage.init = [&graph] {
-        graph.warn("lua unavailable");
-        return Status::success();
-    };
-    EXPECT_TRUE(graph.add(std::move(stage)).ok);
-    const InitReport report = graph.run();
-    EXPECT_TRUE(report.ok);  // degraded is still a successful start
-    EXPECT_TRUE(report.stages[0].outcome == StageOutcome::Degraded);
-    EXPECT_EQ(1u, report.stages[0].warnings.size());
-    graph.warn("outside run is ignored");
-    EXPECT_EQ(1u, graph.lastReport().stages[0].warnings.size());
-    graph.teardown();
-}
-
-TEST(init_graph_refuses_registration_while_stages_are_started) {
-    StageLog log;
-    InitGraph graph;
-    EXPECT_TRUE(graph.add(recordingStage("a", {}, &log)).ok);
-    EXPECT_TRUE(graph.run().ok);
-    EXPECT_FALSE(graph.add(recordingStage("late", {}, &log)).ok);
-    graph.teardown();
-    EXPECT_TRUE(graph.add(recordingStage("late", {}, &log)).ok);  // allowed again once torn down
 }
 
 TEST(operation_gate_refuses_new_work_after_close_and_drains_in_flight) {

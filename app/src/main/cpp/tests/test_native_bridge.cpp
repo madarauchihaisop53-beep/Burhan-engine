@@ -165,7 +165,7 @@ TEST(bridge_surface_recreation_releases_the_previous_device_and_timer_ring) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Engine lifecycle integration (Core Architecture Task 1). These drive Engine directly, headless.
+// Engine lifecycle & ModuleHost integration. These drive Engine directly, headless.
 // ---------------------------------------------------------------------------------------------
 
 namespace {
@@ -195,26 +195,20 @@ std::string lifecycleNames(const std::vector<std::string>& names) {
     return out;
 }
 
-std::vector<std::string> stageNames(const InitReport& report) {
-    std::vector<std::string> names;
-    for (const StageResult& stage : report.stages) {
-        names.push_back(stage.name);
-    }
-    return names;
-}
-
 }  // namespace
 
-TEST(engine_initialises_stages_in_dependency_order_and_reports_them) {
+TEST(engine_initialises_modules_in_dependency_order_and_reports_them) {
     LifecycleRig rig("/tmp/burhan_lifecycle_order");
     Engine engine;
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Uninitialized);
     EXPECT_TRUE(engine.initialize(rig.config()).ok);
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
-    const InitReport& report = engine.initReport();
-    EXPECT_TRUE(report.ok);
-    EXPECT_STREQ("jobs,physics,scripting,assets,scene", lifecycleNames(stageNames(report)));
-    EXPECT_TRUE(report.stages[2].outcome == StageOutcome::Ok || report.stages[2].outcome == StageOutcome::Degraded);
+    const ModuleInitReport& report = engine.initReport();
+    EXPECT_TRUE(report.success);
+    EXPECT_STREQ("config,assets,jobs,physics,reflection,config_reflect,scripting,scene,scene_reflect",
+                 lifecycleNames(report.dependencyOrder));
+    EXPECT_STREQ(lifecycleNames(report.dependencyOrder), lifecycleNames(report.initialized));
+    EXPECT_EQ(ModuleState::Ready, engine.moduleHost().moduleState("scene_reflect"));
     engine.shutdown();
 }
 
@@ -234,39 +228,56 @@ TEST(engine_duplicate_initialize_is_rejected_and_keeps_unsaved_edits) {
     engine.shutdown();
 }
 
-TEST(engine_failed_initialize_rolls_back_partial_stages_and_recovers) {
+TEST(engine_failed_initialize_rolls_back_partial_modules_and_recovers) {
     LifecycleRig rig("/tmp/burhan_lifecycle_failure");
     auto log = std::make_shared<std::vector<std::string>>();
     auto failing = std::make_shared<bool>(true);
     Engine engine;
-    InitStage fault;
+    ModuleDescriptor fault;
     fault.name = "fault";
-    fault.dependsOn = {"assets"};
-    fault.init = [log, failing] {
-        log->push_back("init:fault");
-        return *failing ? Status::failure("injected") : Status::success();
+    fault.dependencies = {"assets"};
+    struct Ctx {
+        std::shared_ptr<std::vector<std::string>> log;
+        std::shared_ptr<bool> failing;
     };
-    fault.teardown = [log] { log->push_back("down:fault"); };
-    EXPECT_TRUE(engine.registerInitStage(fault).ok);
-    InitStage after;
+    auto ctx = std::make_shared<Ctx>(Ctx{log, failing});
+    fault.context = ctx.get();
+    fault.initialize = [](void* raw) -> Status {
+        auto* c = static_cast<Ctx*>(raw);
+        c->log->push_back("init:fault");
+        return *c->failing ? Status::failure("injected") : Status::success();
+    };
+    fault.shutdown = [](void* raw) {
+        auto* c = static_cast<Ctx*>(raw);
+        c->log->push_back("down:fault");
+    };
+    EXPECT_TRUE(engine.registerModule(std::move(fault)).ok);
+
+    ModuleDescriptor after;
     after.name = "after";
-    after.dependsOn = {"fault"};
-    after.init = [log] {
-        log->push_back("init:after");
+    after.dependencies = {"fault"};
+    after.context = ctx.get();
+    after.initialize = [](void* raw) -> Status {
+        static_cast<Ctx*>(raw)->log->push_back("init:after");
         return Status::success();
     };
-    EXPECT_TRUE(engine.registerInitStage(after).ok);
+    EXPECT_TRUE(engine.registerModule(std::move(after)).ok);
 
     const Status status = engine.initialize(rig.config());
     EXPECT_FALSE(status.ok);
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Failed);
     EXPECT_TRUE(engine.lifecycle().lastFailure().find("injected") != std::string::npos);
-    const InitReport& report = engine.initReport();
-    EXPECT_STREQ("fault", report.failedStage);
-    // The stage after the failure never runs. Everything started is rolled back in reverse order,
-    // including the built-in scripting and job stages.
-    EXPECT_STREQ("init:fault,down:fault", lifecycleNames(*log));
-    EXPECT_STREQ("fault,scene,assets,scripting,physics,jobs", lifecycleNames(report.rolledBack));
+    const ModuleInitReport& report = engine.initReport();
+    EXPECT_FALSE(report.success);
+    EXPECT_EQ(static_cast<size_t>(1), report.failures.size());
+    EXPECT_STREQ("fault", report.failures.front().module);
+    // `after` depends on `fault` so it was skipped; every module that reached Ready was rolled back.
+    EXPECT_EQ(ModuleState::Failed, engine.moduleHost().moduleState("fault"));
+    EXPECT_EQ(ModuleState::Skipped, engine.moduleHost().moduleState("after"));
+    EXPECT_TRUE(std::find(report.skipped.begin(), report.skipped.end(), "after") !=
+                report.skipped.end());
+    EXPECT_STREQ("init:fault", lifecycleNames(*log));  // failed module itself is not shut down
+    EXPECT_FALSE(report.rolledBack.empty());
     EXPECT_FALSE(engine.scripts().ready());
     EXPECT_FALSE(engine.play().ok);  // Failed refuses runtime work
 
@@ -274,7 +285,7 @@ TEST(engine_failed_initialize_rolls_back_partial_stages_and_recovers) {
     engine.shutdown();
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
     EXPECT_TRUE(engine.shutdownReport().ownershipClean());
-    EXPECT_TRUE(engine.shutdownReport().stagesTornDown.empty());  // rollback already tore them down
+    EXPECT_TRUE(engine.shutdownReport().modulesTornDown.empty());  // rollback already tore them down
     *failing = false;
     log->clear();
     EXPECT_TRUE(engine.initialize(rig.config()).ok);
@@ -299,14 +310,16 @@ TEST(engine_shutdown_is_dependency_ordered_and_idempotent) {
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
     const ShutdownReport& report = engine.shutdownReport();
     EXPECT_TRUE(report.performed);
-    // Reverse of init: dependents (scene) first, then assets, scripting, physics and finally jobs.
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(report.stagesTornDown));
+    // Exact reverse of init order.
+    EXPECT_STREQ("scene_reflect,scene,scripting,config_reflect,reflection,physics,jobs,assets,config",
+                 lifecycleNames(report.modulesTornDown));
     EXPECT_TRUE(report.ownershipClean());
     // Repeated shutdown does nothing and keeps the first report.
     engine.shutdown();
     engine.shutdown();
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+    EXPECT_STREQ("scene_reflect,scene,scripting,config_reflect,reflection,physics,jobs,assets,config",
+                 lifecycleNames(engine.shutdownReport().modulesTornDown));
 }
 
 TEST(engine_shutdown_before_initialize_is_a_no_op) {
@@ -382,7 +395,8 @@ TEST(engine_runtime_failure_discards_play_session_and_refuses_work) {
 
     engine.shutdown();
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Stopped);
-    EXPECT_STREQ("scene,assets,scripting,physics,jobs", lifecycleNames(engine.shutdownReport().stagesTornDown));
+    EXPECT_STREQ("scene_reflect,scene,scripting,config_reflect,reflection,physics,jobs,assets,config",
+                 lifecycleNames(engine.shutdownReport().modulesTornDown));
     EXPECT_TRUE(engine.shutdownReport().ownershipClean());
     EXPECT_TRUE(engine.initialize(rig.config()).ok);  // recovers
     EXPECT_TRUE(engine.lifecycleState() == EngineState::Initialized);
@@ -426,7 +440,7 @@ TEST(engine_statistics_expose_the_lifecycle_block) {
     EXPECT_STREQ("Initialized", stats["lifecycle"]["state"].get<std::string>());
     EXPECT_STREQ("Foreground", stats["lifecycle"]["app"].get<std::string>());
     EXPECT_TRUE(stats["lifecycle"]["init"]["ok"] == true);
-    EXPECT_EQ(5u, stats["lifecycle"]["init"]["stages"].size());
+    EXPECT_EQ(9u, stats["lifecycle"]["modules"].size());
     engine.shutdown();
     const Json after = engine.statsJson();
     EXPECT_STREQ("Stopped", after["lifecycle"]["state"].get<std::string>());

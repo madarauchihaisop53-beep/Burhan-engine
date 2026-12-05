@@ -116,7 +116,7 @@ polled every 0.5 s, and headroom every 1.5 s. No listeners are used. Host builds
 which reports `Unknown`. Thermal status is platform throttling state, not temperature. Headroom is a
 dimensionless advisory channel. Both are described in `docs/BART.md` §3a.
 
-### Engine lifecycle (Core Architecture Task 1)
+### Engine lifecycle & ModuleHost
 
 The engine's lifecycle is an explicit state machine, not a set of flags. It is defined in
 `runtime/engine_lifecycle.hpp`, which is header-only and platform-free. The states are
@@ -135,25 +135,30 @@ the state unchanged and counted. Full rules are in the table below.
 | Stopped | Initializing (re-initialise) |
 | Failed | Stopping (only teardown is accepted) |
 
-- **Initialisation** is an `InitGraph` of named stages with declared `dependsOn` edges. Among ready
-  stages the earliest registered runs first, so the order is deterministic. Unknown dependencies,
-  self-dependencies and cycles are rejected before any state changes. The built-in plan is `jobs`,
-  `physics`, `scripting`, `assets`, `scene`. Subsystems declare their own stages with
-  `Engine::registerInitStage()` while the engine is Uninitialized or Stopped.
-- **Failure** rolls back every stage that started, in reverse order, including the one that failed.
-  A stage's teardown must therefore tolerate partial state. The engine then enters `Failed` and
-  records the reason. Recovery is `shutdown()` followed by `initialize()`.
+- **Unified module initialization (`module/module_host.hpp`)**: `Engine` uses a single
+  dependency-ordered `ModuleHost` (replacing the earlier `InitGraph` prototype) with
+  lexicographic Kahn topological resolution, cycle-witness diagnostics, per-module `warnings`
+  telemetry, and `ErrorReporter` integration. Unknown dependencies, self-dependencies, and cycles
+  are rejected before any state changes. The built-in module graph resolves deterministically to:
+  `config -> assets -> jobs -> physics -> reflection -> config_reflect -> scripting -> scene -> scene_reflect`.
+  Subsystems can register additional modules via `Engine::registerModule()` while the engine is
+  `Uninitialized` or `Stopped`.
+- **Failure & rollback**: if any module fails during `initialize()`, `ModuleHost` skips
+  dependents of the failing module, rolls back all modules that completed `Ready` in exact reverse
+  dependency order, records errors via `ErrorReporter`, and leaves the engine in `Failed`.
+  Recovery is `shutdown()` followed by `initialize()`.
 - **Duplicate initialise** is rejected while the engine is live. A silent re-init would reload the
   scene from disk and discard unsaved edits.
-- **Shutdown** is idempotent. It ends any play session (restoring the editor scene), releases GPU
-  resources, then tears the init graph down in reverse order: `scene`, `assets`, `scripting`,
-  `physics`, `jobs`. `ShutdownReport` reads back what was released, and `ownershipClean()` is false
-  if anything was still held. Shutdown from `Failed` is the recovery path.
+- **Shutdown** is idempotent. It publishes `EngineShutdownEvent` and clears queued events, ends
+  any play session (restoring the editor scene), releases GPU resources, then tears down all
+  `Ready` modules in exact reverse dependency order (`scene_reflect` through `config`, persisting
+  `config/user.cfg.json` when `User`-scope settings were modified and unlocking startup config).
+  `ShutdownReport` reads back what was released, and `ownershipClean()` is false if anything was
+  still held. Shutdown from `Failed` is the recovery path.
 - **Operations after shutdown** are refused and counted. This covers `play`, `saveScene`,
   `loadScene`, `initializeGraphics` and `update` (a no-op). `renderFrame` returns empty stats.
-- **Runtime failure**: `Engine::failRuntime(reason)` moves a live engine to `Failed` and discards
-  any play-session changes. No subsystem reports a fatal fault automatically yet, so this is the
-  hook for platform code.
+- **Runtime failure**: `Engine::failRuntime(reason)` records a `Critical` error via `ErrorReporter`,
+  moves a live engine to `Failed`, and discards any play-session changes.
 - **Graphics** is orthogonal to the state machine. `initializeGraphics` can fail without the
   engine failing: the engine stays usable headless and `graphicsReady()` stays false.
 - **Application lifecycle** is a separate `AppLifecycle` (Foreground, Background). It is an input,
@@ -173,7 +178,7 @@ the state unchanged and counted. Full rules are in the table below.
 
 Known limitations: parallel work is synchronous, so the `JobSystem` has no outstanding async jobs
 to track. Any future async job must enter the `OperationGate` of the object it uses. Failure
-injection is exercised through `InitGraph` and `registerInitStage()`, not through real GL or
+injection is exercised through `ModuleHost` and `registerModule()`, not through real GL or
 filesystem faults. `docs/BART.md` and this section do not claim device validation.
 
 ## Scene, undo, persistence

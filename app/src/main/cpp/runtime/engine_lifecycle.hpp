@@ -1,4 +1,4 @@
-// Engine lifecycle primitives (Core Architecture Task 1).
+// Engine lifecycle primitives.
 //
 // Everything here is header-only and platform-free, so it can be tested on the host and reused by
 // future subsystems without touching CMake. It provides:
@@ -6,22 +6,19 @@
 //   EngineLifecycle  explicit engine state machine with a fixed transition table
 //   AppLifecycle     application foreground/background state. Deliberately separate from
 //                    EngineState: app events are inputs the engine may react to, not engine states.
-//   InitGraph        named init stages with declared dependencies, deterministic ordering,
-//                    rollback of started stages on failure, and reverse-order teardown
 //   OperationGate    admission control for work that may arrive on another thread. Closing the
 //                    gate refuses new work and waits for in-flight work to finish.
 //
+// Dependency-ordered module initialization and teardown are unified in module/module_host.hpp.
 // See docs/ARCHITECTURE.md ("Engine lifecycle") for the contract and the transition rules.
 #pragma once
 
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "core/result.hpp"
 
@@ -178,224 +175,6 @@ public:
 private:
     AppState state_ = AppState::Foreground;
     uint64_t changes_ = 0;
-};
-
-// ---------------------------------------------------------------------------------------------
-// Init graph
-// ---------------------------------------------------------------------------------------------
-
-// One initialisation unit. `dependsOn` names stages that must complete first. `teardown` runs during
-// shutdown, or during rollback when `init` was started but did not succeed. A failed stage may have
-// partly initialised, so teardown MUST tolerate partial state and MUST be idempotent.
-struct InitStage {
-    std::string name;
-    std::vector<std::string> dependsOn;
-    std::function<Status()> init;
-    std::function<void()> teardown;  // optional
-};
-
-enum class StageOutcome : uint8_t {
-    NotRun,    // never reached (an earlier stage failed)
-    Ok,
-    Degraded,  // completed, with warnings recorded through InitGraph::warn()
-    Failed,
-};
-
-inline const char* stageOutcomeName(StageOutcome outcome) noexcept {
-    switch (outcome) {
-        case StageOutcome::NotRun: return "not-run";
-        case StageOutcome::Ok: return "ok";
-        case StageOutcome::Degraded: return "degraded";
-        case StageOutcome::Failed: return "failed";
-    }
-    return "unknown";
-}
-
-struct StageResult {
-    std::string name;
-    StageOutcome outcome = StageOutcome::NotRun;
-    std::string message;
-    std::vector<std::string> warnings;
-};
-
-struct InitReport {
-    bool ok = false;
-    std::string failedStage;
-    std::string error;
-    std::vector<StageResult> stages;      // in execution (plan) order
-    std::vector<std::string> rolledBack;  // teardown order used for rollback; empty on success
-};
-
-class InitGraph {
-public:
-    // Registers a stage. Rejects empty or duplicate names, a missing init function, and registration
-    // while stages are started.
-    Status add(InitStage stage) {
-        if (stage.name.empty()) {
-            return Status::failure("init stage needs a name");
-        }
-        if (!stage.init) {
-            return Status::failure("init stage '" + stage.name + "' has no init function");
-        }
-        if (hasStarted()) {
-            return Status::failure("cannot register init stage '" + stage.name + "' while stages are started");
-        }
-        for (const InitStage& existing : stages_) {
-            if (existing.name == stage.name) {
-                return Status::failure("duplicate init stage '" + stage.name + "'");
-            }
-        }
-        stages_.push_back(std::move(stage));
-        return Status::success();
-    }
-
-    // Deterministic execution order. Among stages whose dependencies are satisfied, the earliest
-    // registered runs first, so identical registrations always produce an identical plan. Unknown
-    // dependencies, self-dependencies and cycles are rejected. Writes stage names to `order` if non-null.
-    Status plan(std::vector<std::string>* order) const {
-        std::vector<std::size_t> indices;
-        const Status built = buildOrder(&indices);
-        if (!built) {
-            return built;
-        }
-        if (order != nullptr) {
-            order->clear();
-            for (std::size_t index : indices) {
-                order->push_back(stages_[index].name);
-            }
-        }
-        return Status::success();
-    }
-
-    // Runs every stage in plan order. On the first failure the remaining stages stay NotRun, every
-    // started stage (including the failed one) is torn down in reverse order, and the report says so.
-    InitReport run() {
-        report_ = InitReport{};
-        started_.clear();
-        current_ = kNone;
-        std::vector<std::size_t> order;
-        const Status built = buildOrder(&order);
-        if (!built) {
-            report_.error = built.error;
-            return report_;
-        }
-        report_.stages.reserve(order.size());
-        for (std::size_t index : order) {
-            StageResult result;
-            result.name = stages_[index].name;
-            report_.stages.push_back(std::move(result));
-        }
-        for (std::size_t position = 0; position < order.size(); ++position) {
-            const std::size_t index = order[position];
-            started_.push_back(index);
-            current_ = position;
-            const Status status = stages_[index].init();
-            current_ = kNone;
-            StageResult& result = report_.stages[position];
-            if (!status) {
-                result.outcome = StageOutcome::Failed;
-                result.message = status.error;
-                report_.failedStage = stages_[index].name;
-                report_.error = "stage '" + stages_[index].name + "' failed: " + status.error;
-                report_.rolledBack = teardown();
-                return report_;
-            }
-            result.outcome = result.warnings.empty() ? StageOutcome::Ok : StageOutcome::Degraded;
-            result.message = status.error;  // empty on success; kept for symmetry with failures
-        }
-        report_.ok = true;
-        return report_;
-    }
-
-    // Records a warning against the stage currently inside init. Ignored outside run().
-    void warn(const std::string& message) {
-        if (current_ != kNone && current_ < report_.stages.size()) {
-            report_.stages[current_].warnings.push_back(message);
-        }
-    }
-
-    // Tears down every stage started by the last run(), in reverse plan order, so dependents go
-    // first. Idempotent: once torn down, a second call does nothing. Returns names in teardown order.
-    std::vector<std::string> teardown() {
-        std::vector<std::string> names;
-        for (auto it = started_.rbegin(); it != started_.rend(); ++it) {
-            const InitStage& stage = stages_[*it];
-            if (stage.teardown) {
-                stage.teardown();
-            }
-            names.push_back(stage.name);
-        }
-        started_.clear();
-        return names;
-    }
-
-    bool hasStarted() const { return !started_.empty(); }
-    const InitReport& lastReport() const { return report_; }
-    std::size_t size() const { return stages_.size(); }
-
-private:
-    static constexpr std::size_t kNone = static_cast<std::size_t>(-1);
-
-    Status buildOrder(std::vector<std::size_t>* order) const {
-        const std::size_t count = stages_.size();
-        std::vector<std::vector<std::size_t>> deps(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            for (const std::string& name : stages_[i].dependsOn) {
-                if (name == stages_[i].name) {
-                    return Status::failure("init stage '" + name + "' depends on itself");
-                }
-                std::size_t found = kNone;
-                for (std::size_t j = 0; j < count; ++j) {
-                    if (stages_[j].name == name) {
-                        found = j;
-                        break;
-                    }
-                }
-                if (found == kNone) {
-                    return Status::failure("init stage '" + stages_[i].name + "' depends on unknown stage '" +
-                                           name + "'");
-                }
-                deps[i].push_back(found);
-            }
-        }
-        std::vector<bool> placed(count, false);
-        order->clear();
-        while (order->size() < count) {
-            bool progressed = false;
-            for (std::size_t i = 0; i < count && !progressed; ++i) {
-                if (placed[i]) {
-                    continue;
-                }
-                bool ready = true;
-                for (std::size_t dep : deps[i]) {
-                    if (!placed[dep]) {
-                        ready = false;
-                        break;
-                    }
-                }
-                if (ready) {
-                    placed[i] = true;
-                    order->push_back(i);
-                    progressed = true;
-                }
-            }
-            if (!progressed) {
-                std::string cycle;
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (!placed[i]) {
-                        cycle += (cycle.empty() ? "" : ", ") + stages_[i].name;
-                    }
-                }
-                return Status::failure("init dependency cycle among: " + cycle);
-            }
-        }
-        return Status::success();
-    }
-
-    std::vector<InitStage> stages_;
-    std::vector<std::size_t> started_;  // indices into stages_, in start order
-    InitReport report_;
-    std::size_t current_ = kNone;  // position in report_.stages while a stage runs
 };
 
 // ---------------------------------------------------------------------------------------------
