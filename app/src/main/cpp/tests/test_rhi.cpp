@@ -13,6 +13,10 @@
 #include "rhi/null_device.hpp"
 #include "rhi/rhi.hpp"
 #include "test_framework.hpp"
+#include "rhi/gpu_timing.hpp"
+
+#include <map>
+#include <set>
 
 using namespace burhan;
 
@@ -884,4 +888,532 @@ TEST(rhi_msaa_targets_are_created_and_resolved_on_both_backends) {
     EXPECT_EQ(2, burhan_test::MockGl::instance().blitFramebufferCalls);
     (void)glColor;
     (void)glDepth;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU frame timing (P2-BART-2.1)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Live backend registry. A timer that calls into a backend after it was destroyed is a
+// use-after-free; the sanitizer build catches the real access, and this counter makes the same
+// mistake visible in a plain build as well.
+std::set<const void*> gLiveTimerBackends;
+int gTimerCallsAfterDestroy = 0;
+
+// Scripted backend for the backend-neutral timer. A query's result exists only when a test marks
+// it ready, which lets each case control availability, disjoint events and creation failures.
+class FakeTimerBackend final : public rhi::GpuQueryBackend {
+public:
+    FakeTimerBackend() { gLiveTimerBackends.insert(this); }
+    ~FakeTimerBackend() override { gLiveTimerBackends.erase(this); }
+    FakeTimerBackend(const FakeTimerBackend&) = delete;
+    FakeTimerBackend& operator=(const FakeTimerBackend&) = delete;
+
+    bool createQuery(uint32_t* id) override {
+        guard();
+        if (failCreateAfter >= 0 && created >= failCreateAfter) {
+            *id = 0;
+            return false;
+        }
+        *id = next++;
+        ++created;
+        return true;
+    }
+    void destroyQuery(uint32_t) override {
+        guard();
+        ++destroyed;
+    }
+    void beginElapsed(uint32_t) override {
+        guard();
+        ++begins;
+    }
+    void endElapsed() override {
+        guard();
+        ++ends;
+    }
+    bool resultAvailable(uint32_t id) override {
+        guard();
+        ++availabilityPolls;
+        return ready.count(id) != 0;
+    }
+    uint64_t result(uint32_t id) override {
+        guard();
+        ++resultReads;
+        if (ready.count(id) == 0) {
+            ++resultsWithoutAvailability;
+            return 0;
+        }
+        return ready[id];
+    }
+    bool takeDisjoint() override {
+        guard();
+        ++disjointChecks;
+        const bool value = disjoint;
+        disjoint = false;
+        return value;
+    }
+
+    int failCreateAfter = -1;
+    uint32_t next = 1;
+    int created = 0;
+    int destroyed = 0;
+    int begins = 0;
+    int ends = 0;
+    int availabilityPolls = 0;
+    int resultReads = 0;
+    int resultsWithoutAvailability = 0;
+    int disjointChecks = 0;
+    std::map<uint32_t, uint64_t> ready;
+    bool disjoint = false;
+
+private:
+    void guard() {
+        if (gLiveTimerBackends.count(this) == 0) {
+            ++gTimerCallsAfterDestroy;
+        }
+    }
+};
+
+constexpr uint64_t kOneMs = 1000000;
+
+}  // namespace
+
+TEST(gpu_timer_is_unsupported_without_a_backend) {
+    rhi::GpuFrameTimer timer;
+    EXPECT_FALSE(timer.initialize(nullptr, 4, "none"));
+    EXPECT_FALSE(timer.capability().supported());
+    EXPECT_STREQ(std::string("no GPU query backend"), std::string(timer.capability().reason));
+    EXPECT_FALSE(timer.begin(1));
+    timer.poll();
+    timer.end();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Unsupported);
+    EXPECT_TRUE(timer.latest().milliseconds() < 0.0);
+}
+
+TEST(gpu_timer_partial_creation_failure_destroys_what_it_created) {
+    FakeTimerBackend backend;
+    backend.failCreateAfter = 1;  // first query succeeds, second fails
+    rhi::GpuFrameTimer timer;
+    EXPECT_FALSE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_EQ(1, backend.created);
+    EXPECT_EQ(1, backend.destroyed);
+    EXPECT_FALSE(timer.capability().supported());
+    EXPECT_STREQ(std::string("query object creation failed"), std::string(timer.capability().reason));
+}
+
+TEST(gpu_timer_publishes_valid_only_after_the_disjoint_check_confirms_it) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    backend.ready[1] = static_cast<uint64_t>(2.5 * kOneMs);
+
+    timer.poll();  // harvest: the result is read, but not yet trusted
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Pending);
+    timer.poll();  // the next disjoint check confirms the provisional result
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Valid);
+    EXPECT_EQ(1, static_cast<int>(timer.latest().frameIndex));
+    EXPECT_NEAR(2.5, timer.latest().milliseconds(), 1e-9);
+}
+
+TEST(gpu_timer_never_reads_a_result_that_is_not_yet_available) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    for (int poll = 0; poll < 5; ++poll) {
+        timer.poll();
+    }
+    EXPECT_EQ(0, backend.resultReads);
+    EXPECT_EQ(0, backend.resultsWithoutAvailability);
+    EXPECT_TRUE(backend.availabilityPolls > 0);
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Pending);
+}
+
+TEST(gpu_timer_rejects_zero_and_implausible_durations) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    backend.ready[1] = 0;
+    timer.poll();
+    timer.poll();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Invalid);
+    EXPECT_EQ(-1, static_cast<int>(timer.latest().milliseconds()));
+
+    EXPECT_TRUE(timer.begin(2));
+    timer.end();
+    backend.ready[1] = rhi::kMaxPlausibleGpuNanoseconds + 1;
+    timer.poll();
+    timer.poll();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Invalid);
+    EXPECT_EQ(0, static_cast<int>(timer.stats().valid));
+    EXPECT_EQ(2, static_cast<int>(timer.stats().invalid));
+}
+
+TEST(gpu_timer_disjoint_while_pending_discards_the_sample_unread) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    backend.ready[1] = kOneMs;  // available, but the GPU was disjoint, so it must not be read
+    backend.disjoint = true;
+    timer.poll();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Disjoint);
+    EXPECT_EQ(0, backend.resultReads);
+    EXPECT_EQ(1, static_cast<int>(timer.stats().disjoint));
+    EXPECT_EQ(1, static_cast<int>(timer.stats().disjointEvents));
+    EXPECT_TRUE(timer.latest().milliseconds() < 0.0);
+}
+
+TEST(gpu_timer_disjoint_after_a_read_invalidates_the_provisional_result) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    backend.ready[1] = 3 * kOneMs;
+    timer.poll();  // read into the provisional state
+    EXPECT_EQ(1, backend.resultReads);
+    backend.disjoint = true;  // the event lands between the read and its confirmation
+    timer.poll();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Disjoint);
+    EXPECT_TRUE(timer.latest().milliseconds() < 0.0);
+}
+
+TEST(gpu_timer_ring_exhaustion_counts_untimed_frames_without_blocking) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 2, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    EXPECT_TRUE(timer.begin(2));
+    timer.end();
+    // Both slots are still waiting for results that never arrive. The third frame is not timed, and
+    // the call returns at once rather than waiting for the GPU.
+    EXPECT_FALSE(timer.begin(3));
+    EXPECT_EQ(1, static_cast<int>(timer.stats().framesUntimed));
+    EXPECT_EQ(2, timer.stats().inFlight);
+    EXPECT_EQ(2, timer.stats().maxInFlight);
+    EXPECT_EQ(2, backend.begins);
+}
+
+TEST(gpu_timer_rejects_a_second_begin_while_a_frame_is_open) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    EXPECT_FALSE(timer.begin(2));  // one TIME_ELAPSED query may be active at a time
+    EXPECT_EQ(1, static_cast<int>(timer.stats().framesUntimed));
+    EXPECT_EQ(1, backend.begins);
+    timer.end();
+    EXPECT_TRUE(timer.begin(3));
+    EXPECT_EQ(2, backend.begins);
+}
+
+TEST(gpu_timer_keeps_the_newest_frame_when_completions_arrive_out_of_order) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.end();
+    EXPECT_TRUE(timer.begin(2));
+    timer.end();
+    backend.ready[2] = 4 * kOneMs;  // frame 2 finishes first
+    timer.poll();
+    timer.poll();
+    EXPECT_EQ(2, static_cast<int>(timer.latest().frameIndex));
+    backend.ready[1] = 9 * kOneMs;  // frame 1 finishes late
+    timer.poll();
+    timer.poll();
+    EXPECT_EQ(2, static_cast<int>(timer.latest().frameIndex));
+    EXPECT_NEAR(4.0, timer.latest().milliseconds(), 1e-9);
+}
+
+TEST(gpu_timer_disjoint_before_the_first_frame_is_not_attributed_to_it) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    backend.disjoint = true;  // happened while nothing was timed
+    EXPECT_TRUE(timer.begin(1));
+    EXPECT_EQ(1, static_cast<int>(timer.stats().disjointEvents));
+    timer.end();
+    backend.ready[1] = 5 * kOneMs;
+    timer.poll();
+    timer.poll();
+    EXPECT_TRUE(timer.latest().status == rhi::GpuTimingStatus::Valid);
+    EXPECT_EQ(0, static_cast<int>(timer.stats().disjoint));
+}
+
+TEST(gpu_timer_shutdown_with_an_open_frame_ends_it_and_releases_every_query) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    timer.shutdown();
+    EXPECT_EQ(1, backend.ends);
+    EXPECT_EQ(4, backend.destroyed);
+    EXPECT_FALSE(timer.frameOpen());
+    EXPECT_FALSE(timer.capability().supported());
+    EXPECT_FALSE(timer.begin(2));
+    timer.shutdown();  // idempotent
+    EXPECT_EQ(4, backend.destroyed);
+}
+
+TEST(gpu_timer_mark_unsupported_records_the_specific_cause) {
+    rhi::GpuFrameTimer timer;
+    timer.markUnsupported("GL_EXT_disjoint_timer_query not advertised");
+    EXPECT_FALSE(timer.capability().supported());
+    EXPECT_STREQ(std::string("GL_EXT_disjoint_timer_query not advertised"),
+                 std::string(timer.capability().reason));
+    EXPECT_FALSE(timer.begin(1));
+}
+
+TEST(gpu_extension_token_match_is_exact_not_a_substring) {
+    EXPECT_FALSE(rhi::hasExtensionToken("GL_EXT_disjoint_timer_query_webgl2 GL_OES_x",
+                                        "GL_EXT_disjoint_timer_query"));
+    EXPECT_TRUE(rhi::hasExtensionToken("GL_OES_x GL_EXT_disjoint_timer_query",
+                                       "GL_EXT_disjoint_timer_query"));
+    EXPECT_TRUE(rhi::hasExtensionToken("GL_EXT_disjoint_timer_query\nGL_OES_x",
+                                       "GL_EXT_disjoint_timer_query"));
+    EXPECT_FALSE(rhi::hasExtensionToken("", "GL_EXT_disjoint_timer_query"));
+}
+
+TEST(gl_timer_probe_enables_timing_only_when_every_precondition_holds) {
+    struct Scenario {
+        bool advertise;
+        bool table;
+        int counterBits;
+        bool createFails;
+        bool expectSupported;
+        const char* expectedReason;
+    };
+    const Scenario scenarios[] = {
+        {false, false, 36, false, false, "GL_EXT_disjoint_timer_query not advertised"},
+        {true, false, 36, false, false, "GL_EXT_disjoint_timer_query entry points missing"},
+        {true, true, 0, false, false, "TIME_ELAPSED reports zero query counter bits"},
+        {true, true, 36, true, false, "query object creation failed"},
+        {true, true, 36, false, true, ""},
+    };
+    for (const Scenario& scenario : scenarios) {
+        GlApi gl;
+        burhan_test::installMockGl(&gl);
+        if (scenario.table) {
+            burhan_test::installMockTimerQuery(&gl);
+        }
+        burhan_test::MockGl::instance().extensions =
+            scenario.advertise ? "GL_OES_texture_float GL_EXT_disjoint_timer_query" : "GL_OES_texture_float";
+        burhan_test::MockGl::instance().timerCounterBits = scenario.counterBits;
+        burhan_test::MockGl::instance().timerCreateFails = scenario.createFails;
+
+        rhi::GlDevice device(&gl);
+        std::string error;
+        // Startup never depends on the timer: every scenario initializes.
+        EXPECT_TRUE(device.initialize(&error));
+        const rhi::GpuTimingCapability& capability = device.gpuFrameTimer()->capability();
+        EXPECT_EQ(scenario.expectSupported, capability.supported());
+        EXPECT_EQ(scenario.expectSupported, device.capabilities().gpuTiming);
+        if (!scenario.expectSupported) {
+            EXPECT_STREQ(std::string(scenario.expectedReason), std::string(capability.reason));
+        } else {
+            EXPECT_STREQ(std::string("EXT_disjoint_timer_query"), std::string(capability.mechanism));
+        }
+    }
+}
+
+TEST(gl_optional_timer_table_never_changes_the_required_result) {
+    // Required table from the normal loader, timer table absent: the device is complete and starts.
+    GlApi gl;
+    EXPECT_TRUE(burhan::loadGlApi(&gl, burhan_test::mockGlProcLoader));
+    EXPECT_TRUE(gl.complete());
+    EXPECT_FALSE(gl.timerQuery.complete());
+    burhan_test::installMockGl(&gl);
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_FALSE(device.capabilities().gpuTiming);
+
+    // The timer table resolves on its own, under the EXT-suffixed names.
+    GlApi timerOnly;
+    EXPECT_TRUE(burhan::loadGlTimerQueryApi(&timerOnly, burhan_test::mockTimerProcLoader));
+    EXPECT_TRUE(timerOnly.timerQuery.complete());
+    EXPECT_FALSE(timerOnly.complete());  // the required table is still empty here
+}
+
+// ---- P2-BART-2.1 lifecycle hardening (audit of repeated init, partial init and teardown) ----------
+
+namespace {
+
+// Enables the timer through the mock GL exactly as a real driver would advertise it. Must run
+// after installMockGl, which resets the mock state.
+void enableMockTimerDriver(GlApi* gl) {
+    burhan_test::installMockTimerQuery(gl);
+    burhan_test::MockGl::instance().extensions = "GL_OES_texture_float GL_EXT_disjoint_timer_query";
+    burhan_test::MockGl::instance().timerCounterBits = 36;
+}
+
+}  // namespace
+
+TEST(gl_device_repeated_initialize_is_rejected_and_keeps_the_timer_intact) {
+    // The lifecycle defect this guards against: a second initialize() on the same device used to
+    // replace the timer backend while GpuFrameTimer still pointed at the old one, so the next
+    // shutdown called into freed memory. The contract is now single-init: the second call fails
+    // without touching GL or the timer.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+    const int created = burhan_test::MockGl::instance().timerQueriesCreated;
+
+    std::string second;
+    EXPECT_FALSE(device.initialize(&second));
+    EXPECT_TRUE(second.find("already initialized") != std::string::npos);
+    EXPECT_EQ(created, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+
+    // The original timer is still the live one and still records frames.
+    rhi::GpuFrameTimer* timer = device.gpuFrameTimer();
+    EXPECT_TRUE(timer->capability().supported());
+    EXPECT_TRUE(timer->begin(1));
+    timer->end();
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerBegins);
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerEnds);
+}
+
+TEST(gl_device_destruction_with_a_pending_query_deletes_every_query_once) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        rhi::GpuFrameTimer* timer = device.gpuFrameTimer();
+        EXPECT_TRUE(timer->begin(7));
+        timer->end();  // query is now pending, not yet read
+    }
+    // Teardown ends nothing that is already closed, and deletes all ring slots exactly once.
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_destruction_with_an_open_query_ends_it_before_deleting) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_TRUE(device.gpuFrameTimer()->begin(3));  // deliberately not ended
+    }
+    EXPECT_EQ(1, burhan_test::MockGl::instance().timerEnds);
+    EXPECT_EQ(rhi::kGpuTimerSlots, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_partial_timer_creation_is_rolled_back_and_safe_to_destroy) {
+    // The driver can create only two of the four query objects. Startup must still succeed with
+    // timing off, the two created objects must be deleted exactly once, and destruction must not
+    // delete anything else.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    burhan_test::MockGl::instance().timerCreateLimit = 2;
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_FALSE(device.capabilities().gpuTiming);
+        EXPECT_FALSE(device.gpuFrameTimer()->capability().supported());
+        EXPECT_STREQ(std::string("query object creation failed"),
+                     std::string(device.gpuFrameTimer()->capability().reason));
+        EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesCreated);
+        EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesDeleted);
+        EXPECT_FALSE(device.gpuFrameTimer()->begin(1));
+    }
+    EXPECT_EQ(2, burhan_test::MockGl::instance().timerQueriesDeleted);
+}
+
+TEST(gl_device_destruction_after_a_failed_timer_probe_touches_no_timer_objects) {
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    burhan_test::MockGl::instance().timerCreateFails = true;
+    {
+        rhi::GlDevice device(&gl);
+        std::string error;
+        EXPECT_TRUE(device.initialize(&error));
+        EXPECT_FALSE(device.capabilities().gpuTiming);
+    }
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesCreated);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesDeleted);
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerBegins);
+}
+
+TEST(gl_device_failed_initialize_can_be_retried_once_the_table_is_complete) {
+    // A failed required-table check must leave the device retryable: no timer state, no
+    // initialized flag, and a second attempt with a complete table succeeds.
+    GlApi gl;
+    burhan_test::installMockGl(&gl);
+    enableMockTimerDriver(&gl);
+    const auto savedFinish = gl.Finish;
+    gl.Finish = nullptr;
+    rhi::GlDevice device(&gl);
+    std::string error;
+    EXPECT_FALSE(device.initialize(&error));
+    EXPECT_FALSE(device.gpuFrameTimer()->capability().supported());
+    EXPECT_EQ(0, burhan_test::MockGl::instance().timerQueriesCreated);
+
+    gl.Finish = savedFinish;
+    EXPECT_TRUE(device.initialize(&error));
+    EXPECT_TRUE(device.capabilities().gpuTiming);
+}
+
+TEST(gpu_timer_backend_replacement_ends_and_releases_the_previous_backend_first) {
+    // Replacing a live timer's backend must not touch the old backend after the new one is in use:
+    // the open frame ends, every old query is deleted, and the new backend starts clean.
+    gTimerCallsAfterDestroy = 0;
+    FakeTimerBackend first;
+    FakeTimerBackend second;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&first, 4, "EXT_disjoint_timer_query"));
+    EXPECT_TRUE(timer.begin(1));
+    EXPECT_TRUE(timer.initialize(&second, 4, "EXT_disjoint_timer_query"));
+    EXPECT_EQ(1, first.ends);
+    EXPECT_EQ(4, first.destroyed);
+    EXPECT_EQ(4, second.created);
+    EXPECT_EQ(0, second.destroyed);
+    EXPECT_FALSE(timer.frameOpen());
+    EXPECT_TRUE(timer.begin(2));
+    timer.end();
+    EXPECT_EQ(1, second.begins);
+    timer.shutdown();
+    EXPECT_EQ(4, second.destroyed);
+    EXPECT_EQ(0, gTimerCallsAfterDestroy);
+}
+
+TEST(gpu_timer_shutdown_with_several_pending_queries_releases_each_once) {
+    FakeTimerBackend backend;
+    rhi::GpuFrameTimer timer;
+    EXPECT_TRUE(timer.initialize(&backend, 4, "EXT_disjoint_timer_query"));
+    for (uint64_t frame = 1; frame <= 3; ++frame) {
+        EXPECT_TRUE(timer.begin(frame));
+        timer.end();
+    }
+    EXPECT_EQ(0, backend.resultReads);  // nothing was ready, so nothing was read
+    timer.shutdown();
+    EXPECT_EQ(4, backend.destroyed);
+    EXPECT_EQ(0, backend.resultReads);
+    timer.shutdown();
+    EXPECT_EQ(4, backend.destroyed);
 }

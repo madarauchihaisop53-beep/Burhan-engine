@@ -19,6 +19,8 @@ class NullCmdList;
 class NullDevice final : public Device {
 public:
     explicit NullDevice(Capabilities caps = defaultCapabilities());
+    // The null backend has no GPU, so there is no timer to hand out.
+    GpuFrameTimer* gpuFrameTimer() override { return nullptr; }
 
     static Capabilities defaultCapabilities();
 

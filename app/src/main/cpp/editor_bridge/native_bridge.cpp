@@ -21,6 +21,10 @@ Json NativeBridge::createEngine(FileSystem* assetFiles, FileSystem* projectFiles
     if (assetFiles == nullptr || projectFiles == nullptr) {
         return Json{{"ok", false}, {"error", "asset and project file systems are required"}};
     }
+    if (session_ != nullptr) {
+        // Replacing a live session would destroy an engine that other calls may still be using.
+        return Json{{"ok", false}, {"error", "engine already created"}};
+    }
     session_ = std::make_unique<EditorSession>();
     EngineConfig config;
     config.assetFiles = assetFiles;

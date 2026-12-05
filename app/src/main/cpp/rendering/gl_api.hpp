@@ -99,6 +99,39 @@ namespace burhan {
     X(DrawBuffers)                 \
     X(ReadPixels)
 
+// Optional GL_EXT_disjoint_timer_query entry points (P2-BART-2.1). These are resolved under their
+// EXT-suffixed names and are deliberately NOT part of BURHAN_GL_FUNCTION_LIST: a device without the
+// extension must still start. Absence only disables GPU timing; see rhi/gl_device.cpp for the probe.
+#define BURHAN_GL_TIMER_QUERY_FUNCTION_LIST(X) \
+    X(GenQueries)                              \
+    X(DeleteQueries)                           \
+    X(BeginQuery)                              \
+    X(EndQuery)                                \
+    X(GetQueryiv)                              \
+    X(GetQueryObjectiv)                        \
+    X(GetQueryObjectui64v)
+
+struct GlTimerQueryApi {
+    void (*GenQueries)(gl::Sizei, gl::Uint*) = nullptr;
+    void (*DeleteQueries)(gl::Sizei, const gl::Uint*) = nullptr;
+    void (*BeginQuery)(gl::Enum, gl::Uint) = nullptr;
+    void (*EndQuery)(gl::Enum) = nullptr;
+    void (*GetQueryiv)(gl::Enum, gl::Enum, gl::Int*) = nullptr;
+    void (*GetQueryObjectiv)(gl::Uint, gl::Enum, gl::Int*) = nullptr;
+    void (*GetQueryObjectui64v)(gl::Uint, gl::Enum, uint64_t*) = nullptr;
+
+    // True only when every optional timer entry point resolved.
+    bool complete() const {
+#define BURHAN_TIMER_CHECK(name) \
+        if (this->name == nullptr) { \
+            return false; \
+        }
+        BURHAN_GL_TIMER_QUERY_FUNCTION_LIST(BURHAN_TIMER_CHECK)
+#undef BURHAN_TIMER_CHECK
+        return true;
+    }
+};
+
 struct GlApi {
     // state
     void (*Enable)(gl::Enum) = nullptr;
@@ -196,6 +229,9 @@ struct GlApi {
     void (*DrawBuffers)(gl::Sizei, const gl::Enum*) = nullptr;
     void (*ReadPixels)(gl::Int, gl::Int, gl::Sizei, gl::Sizei, gl::Enum, gl::Enum, void*) = nullptr;
 
+    // Optional GPU timer queries. Never consulted by complete(); check timerQuery.complete().
+    GlTimerQueryApi timerQuery;
+
     // True when every entry point the renderer needs is resolved.
     bool complete() const;
     // Names of the missing entry points (empty when complete()).
@@ -207,6 +243,10 @@ using GlProcLoader = void* (*)(const char* name);
 // Fills `api` by resolving every used entry point through `loader`.
 // Returns false when at least one symbol could not be resolved.
 bool loadGlApi(GlApi* api, GlProcLoader loader);
+
+// Resolves the optional timer-query entry points into api->timerQuery. Returns false, and leaves
+// timerQuery incomplete, when any of them is missing. Callers treat that as "no GPU timing".
+bool loadGlTimerQueryApi(GlApi* api, GlProcLoader loader);
 
 // Vendor / renderer / version strings for the editor's device info panel.
 struct GlDeviceInfo {

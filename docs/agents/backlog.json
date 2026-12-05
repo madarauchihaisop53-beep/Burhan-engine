@@ -1281,6 +1281,155 @@
       "started_at": "2026-12-04T14:56:12Z",
       "verified_at": "2026-12-04",
       "verification": "host: build-host-tests.sh --run 209/209 (baseline 205 at 03eca48), g++ 12.2 on sandbox; verify-native.sh (cmake 4.5.1 via venv) configure+build+209/209, exit 0, shader step skipped (no glslangValidator); proxy shader check 16/16 OK incl. negative control (@webgpu/glslang 0.0.15, mechanical ES3.10 adapter, NOT a GLES driver compile); check-gl-isolation ok; verify-agent-policy ok; ledger ok. NOT run: device, visual, performance, CI workflow (pending PR)."
+    },
+    {
+      "id": "p2-bart-2-1-gpu-timing",
+      "area": "rendering",
+      "title": "P2-BART-2.1: GPU timing and telemetry foundation (EXT_disjoint_timer_query)",
+      "objective": "Give BART a genuine, asynchronous GPU frame-time signal. A CPU timer around render() measures submission, not GPU execution, so it cannot feed the quality governor as GPU time. Implement a capability-detected timer-query provider: GL_EXT_disjoint_timer_query through an OPTIONAL GlApi table (startup stays gated only by the required table), a bounded query ring that never blocks the frame, explicit validity states (Unsupported, Pending, Valid, Disjoint, Invalid, Stale), GPU_DISJOINT handling with a two-phase confirmation, and BART telemetry that distinguishes valid, missing, unsupported, disjoint, invalid and stale samples. No fake GPU values, no CPU time relabelled as GPU time, no change to the quality governor beyond rejecting unusable samples. Per-pass timing is out of scope (extension point only). Results are nanoseconds on the wire and milliseconds in telemetry. Host-test evidence only; device evidence is a later, separate requirement.",
+      "status": "done",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/cpp/rhi/gpu_timing.hpp",
+        "app/src/main/cpp/rhi/rhi.hpp",
+        "app/src/main/cpp/rhi/null_device.hpp",
+        "app/src/main/cpp/rhi/gl_device.hpp",
+        "app/src/main/cpp/rhi/gl_device.cpp",
+        "app/src/main/cpp/rendering/gl_api.hpp",
+        "app/src/main/cpp/rendering/gl_api.cpp",
+        "app/src/main/cpp/rendering/gl_types.hpp",
+        "app/src/main/cpp/rendering/renderer.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/rendering/bart.hpp",
+        "app/src/main/cpp/rendering/bart_impl.hpp",
+        "app/src/main/cpp/runtime/engine.hpp",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/tests/test_rhi.cpp",
+        "app/src/main/cpp/tests/test_bart.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "app/src/main/cpp/tests/test_native_bridge.cpp",
+        "app/src/main/cpp/tests/mock_gl.hpp",
+        "docs/BART.md",
+        "docs/BART_P2_IMPLEMENTATION.md",
+        "docs/M3_ROADMAP.md",
+        "docs/ARCHITECTURE.md"
+      ],
+      "depends_on": [
+        "p2-bart-2-4-hdr-spatial"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "GL isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "agent policy gate",
+          "command": "python3 scripts/verify-agent-policy.py"
+        },
+        {
+          "what": "ledger consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "timing core is header-only with no GL API symbols or headers",
+          "command": "! grep -qE 'GlApi|GLES|gl_api|gl[A-Z][A-Za-z]*\\(' app/src/main/cpp/rhi/gpu_timing.hpp"
+        },
+        {
+          "what": "optional timer table is separate from the required list",
+          "command": "grep -q 'BURHAN_GL_TIMER_QUERY_FUNCTION_LIST' app/src/main/cpp/rendering/gl_api.hpp"
+        }
+      ],
+      "deliverables": [
+        "rhi/gpu_timing.hpp: capability, status, sample, backend port and bounded GpuFrameTimer",
+        "GlApi optional GlTimerQueryApi table, loaded without affecting startup gating",
+        "GlDevice probes extension token, entry points and counter bits; owns the query ring",
+        "Device virtual timing surface with unsupported defaults (NullDevice unchanged)",
+        "Renderer brackets the frame with begin/end, polls without blocking, feeds BART and stats",
+        "BART telemetry validity model (state, sample frame) and controller staleness/disjoint rejection",
+        "host tests for all 15 required lifecycle and failure cases plus mock-GL integration",
+        "documentation: mechanism, ring, disjoint policy, fallbacks, overhead, device procedure"
+      ],
+      "risks": [
+        "no physical device: the EXT path is unverified on any real Mali/Adreno driver; GPU numbers are unmeasured",
+        "the frame's GPU time excludes the swap/compositor; the sample lags 2 frames by design",
+        "GL_EXT_disjoint_timer_query availability on the Galaxy A17 5G is unknown until device capability is read",
+        "driver bugs in timer queries are only found on device; default is off unless BART or the explicit setting enables it"
+      ],
+      "started_at": "2026-12-04T15:25:14Z",
+      "verified_at": "2026-12-04",
+      "lifecycle_audit": "Repeated GlDevice::initialize() (no single-init guard) rebuilt the timer backend while GpuFrameTimer still referenced the old one: confirmed by ASan SEGV in GpuFrameTimer::shutdown() before the fix. Not reachable from production (each surface creation builds a new device). Fixed: second initialize() rejected before any GL call; initGpuTiming and releaseAll shut the timer down before releasing its backend; Renderer::initialize and Engine::initializeGraphics release previous GPU state first. 10 new tests. Device behaviour remains unverified.",
+      "verification": "host 244/244 (0 failures) on plain, ASan+UBSan and TSan builds; verify-native exit 0 (244 cases); isolation, policy, skills and ledger gates ok; shader proxy 16/16; lifecycle audit: repeated GlDevice::initialize use-after-free confirmed under ASan and fixed (single-init contract, teardown order, renderer/engine re-init); mutation of the single-init guard caught; Android source type-check via host shim built; no device evidence"
+    },
+    {
+      "id": "p2-bart-2-2-native-thermal",
+      "area": "rendering",
+      "title": "P2-BART-2.2: Native Android thermal intelligence (NDK thermal status and headroom)",
+      "objective": "Give BART a real, platform-owned thermal signal on Android without simulated or fabricated values. Add a header-only Android thermal adapter that implements the existing bart::ThermalProvider by resolving the NDK AThermal_* symbols at runtime (dlsym on libandroid.so, so minSdk 26 stays intact and an absent symbol means unsupported). Map AThermalStatus to the existing ThermalState enum without converting to any temperature. Poll status and headroom on the engine thread at documented rate limits; do not use thermal listeners, whose callbacks would need lifetime guarding and do not replace polling. Expose headroom as a separate advisory channel. Fix the governor: thermal cuts are cooldown-gated except for a first escalation, floors bound thermal reductions, a clearing hysteresis holds pressure before any recovery, and recovery is gradual. Report only the outputs that are actually consumed (renderScale, SSAO tier, lodBias); reducedPost, reducedShadows, shadowResolutionScale and textureMipBias are not wired and are not claimed as thermal controls. Host tests only in this packet; device evidence is a later, separate requirement.",
+      "status": "proposed",
+      "approval": "none",
+      "blocked_reason": "",
+      "owned_paths": [
+        "app/src/main/cpp/platform/android_thermal.hpp",
+        "app/src/main/cpp/rendering/bart.hpp",
+        "app/src/main/cpp/rendering/bart_impl.hpp",
+        "app/src/main/cpp/rendering/renderer.cpp",
+        "app/src/main/cpp/runtime/engine.hpp",
+        "app/src/main/cpp/runtime/engine.cpp",
+        "app/src/main/cpp/tests/test_bart.cpp",
+        "app/src/main/cpp/tests/test_renderer.cpp",
+        "docs/BART.md",
+        "docs/BART_P2_IMPLEMENTATION.md",
+        "docs/M3_ROADMAP.md",
+        "docs/ARCHITECTURE.md",
+        "docs/agents/backlog.json"
+      ],
+      "depends_on": [
+        "p2-bart-2-1-gpu-timing"
+      ],
+      "acceptance": [
+        {
+          "what": "host suite",
+          "command": "./scripts/build-host-tests.sh --run"
+        },
+        {
+          "what": "GL isolation gate",
+          "command": "python3 scripts/check-gl-isolation.py"
+        },
+        {
+          "what": "agent policy gate",
+          "command": "python3 scripts/verify-agent-policy.py"
+        },
+        {
+          "what": "ledger consistent",
+          "command": "python3 scripts/agent-task.py validate"
+        },
+        {
+          "what": "adapter is header-only and performs no GL or JNI calls",
+          "command": "! grep -qE 'GlApi|GLES|gl_api|jni|JNIEnv' app/src/main/cpp/platform/android_thermal.hpp"
+        }
+      ],
+      "deliverables": [
+        "Header-only Android thermal adapter (bart::ThermalProvider) with runtime-resolved AThermal_* symbols and an injectable native API table for host tests",
+        "Thermal status mapping and separate headroom channel (dimensionless, no temperature)",
+        "Governor fixes: cooldown-gated thermal cuts with first-escalation exception, floors, clearing hysteresis, gradual recovery",
+        "Host tests for every listed scenario, including unsupported API, NaN headroom, error status, rate limiting and release",
+        "Documentation of consumed versus unconsumed outputs and of device-unverified behaviour"
+      ],
+      "risks": [
+        "NDK thermal status is platform-level skin/SoC throttling, not a temperature. It must never be shown or logged as degrees Celsius.",
+        "Headroom semantics vary by OEM; 1.0 is documented as the SEVERE threshold. Headroom is advisory only in this packet.",
+        "Android 8 to 10 (API 26 to 29) have no AThermal_* symbols and get no thermal signal. This is a compatibility limit, not a fallback to fake values.",
+        "Physical device behaviour is unverified. Host tests use injected fakes of the native API."
+      ],
+      "started_at": "",
+      "verified_at": "",
+      "lifecycle_audit": "",
+      "verification": "Implemented in 3144845 (PR #8). Host 265/265, 0 failures, on plain, ASan+UBSan and TSan. verify-native.sh exit 0 with Android compile check; check-gl-isolation, verify-agent-policy and ledger ok. CI on 3144845: sanitizers success; android-build success (native tests, APK build and JVM tests, APK content, prerelease debug-3144845). Mutation check: reverting the cooldown gate and clearing hold fails 12 governor assertions. NOT run: any Android device, thermal behaviour on hardware, performance. Status left at proposed: the owner approves packets."
     }
   ]
 }
