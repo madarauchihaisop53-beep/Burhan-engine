@@ -395,3 +395,46 @@ TEST(reflect_concurrent_lookups_and_registrations_are_thread_safe) {
     EXPECT_EQ(0, errors.load());
     EXPECT_TRUE(reg.typeCount() >= 160);
 }
+
+TEST(reflect_reports_errors_through_error_reporter_and_supports_name_inheritance_and_diagnostics) {
+    TypeRegistry reg;
+    CollectingErrorHandler collector;
+    ErrorReporter reporter;
+    reporter.setHandler(&collector);
+    reg.setErrorReporter(&reporter);
+
+    TypeInfo base;
+    base.name = "burhan::test::BaseEntity";
+    base.kind = TypeKind::Class;
+    base.size = 8;
+    base.alignment = 4;
+    EXPECT_TRUE(reg.registerType(base).ok());
+
+    TypeInfo derived;
+    derived.name = "burhan::test::DerivedEntity";
+    derived.kind = TypeKind::Class;
+    derived.size = 16;
+    derived.alignment = 4;
+    derived.baseTypes.push_back(BaseRelation{hashTypeName(base.name), nullptr, nullptr});
+    EXPECT_TRUE(reg.registerType(derived).ok());
+
+    EXPECT_TRUE(reg.isDerivedFrom("burhan::test::DerivedEntity", "burhan::test::BaseEntity"));
+    EXPECT_FALSE(reg.isDerivedFrom("burhan::test::BaseEntity", "burhan::test::DerivedEntity"));
+    EXPECT_FALSE(reg.unregisterType(hashTypeName(base.name)).ok);  // blocked by derived type
+    EXPECT_TRUE(reg.unregisterType(hashTypeName(derived.name)).ok);
+    EXPECT_TRUE(reg.unregisterType(hashTypeName(base.name)).ok);
+
+    // Duplicate/invalid registration reports Reflection error to ErrorReporter.
+    TypeInfo dup;
+    dup.name = "burhan::test::DupType";
+    dup.kind = TypeKind::Struct;
+    dup.size = 4;
+    dup.alignment = 4;
+    EXPECT_TRUE(reg.registerType(dup).ok());
+    EXPECT_FALSE(reg.registerType(dup).ok());
+    EXPECT_TRUE(collector.count() >= 1);
+    EXPECT_EQ(static_cast<int32_t>(ErrorCategory::Reflection),
+              static_cast<int32_t>(collector.errors().back().category));
+    EXPECT_TRUE(reg.diagnostics().find("TypeRegistry") != std::string::npos);
+    EXPECT_TRUE(&TypeRegistry::global() == &TypeRegistry::instance());
+}

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 #include "core/log.hpp"
 #include "core/version.hpp"
@@ -28,136 +29,424 @@ int parseSsaoQualityName(const std::string& quality) {
     if (quality == "high") return 3;
     return 0;
 }
+
+// Rough heap footprint of a scene snapshot, for the status readout only. Entity and
+// material payloads are dominated by fixed-size structs plus their strings/vectors;
+// meshes and textures are referenced by AssetId and are never duplicated.
+std::size_t estimateSceneBytes(const Scene& scene) {
+    std::size_t bytes = 0;
+    for (EntityId id : scene.allEntities()) {
+        const Entity* entity = scene.find(id);
+        if (entity == nullptr) {
+            continue;
+        }
+        bytes += sizeof(Entity) + entity->name.size();
+        bytes += entity->children.size() * sizeof(EntityId);
+        if (entity->script.has_value()) {
+            bytes += entity->script->scriptPath.size();
+        }
+    }
+    bytes += scene.materials().size() * sizeof(PbrMaterial);
+    return bytes;
 }
+
+// The state the BART controller actually reads from its provider (P2-BART-2.2). Reporting the
+// per-frame telemetry field instead would always show Unknown.
+bart::ThermalState providerThermalState(const bart::ThermalProvider* provider) {
+    return provider != nullptr ? provider->thermalState() : bart::ThermalState::Unknown;
+}
+
+}  // namespace
 
 Engine::Engine() : tools_(createDefaultToolRegistry()) {
     // The platform thermal source is always attached. Without NDK thermal support it reports Unknown,
     // and BART behaves as it did before P2-BART-2.2.
     renderer_.bart().setThermalProvider(&thermal_);
+
+    // Wire core infrastructure: error reporting, event bus, reflection, config, and module host.
+    errorReporter_.setHandler(&loggingHandler_);
+    eventBus_.setErrorReporter(&errorReporter_);
+    eventBus_.setTypeRegistry(&typeRegistry_);
+    typeRegistry_.setErrorReporter(&errorReporter_);
+    configRegistry_.setErrorReporter(&errorReporter_);
+    moduleHost_.setErrorReporter(&errorReporter_);
+    eventBus_.registerBuiltinEvents();
+
+    registerBuiltinModules();
 }
 
 Engine::~Engine() { shutdown(); }
 
-Status Engine::initialize(const EngineConfig& config) {
-    config_ = config;
-    if (config_.projectFiles == nullptr) {
-        return Status::failure("engine requires a writable project filesystem");
-    }
+void Engine::registerBuiltinModules() {
+    auto addModule = [this](ModuleDescriptor desc) {
+        const Status status = moduleHost_.registerModule(std::move(desc));
+        if (!status) {
+            BURHAN_ERROR(kTag, "built-in module rejected: " << status.error);
+        }
+    };
 
-    // Phase 0: explicit deterministic reflection registration order (core -> scene -> config)
-    // and startup runtime configuration before subsystems initialize.
-    configListener_.reset();
-    configReflection_.unbind();
-    configRegistry_.unlockStartup();
-
-    if (const Status s = reflect::registerCoreReflectionTypes(typeRegistry_); !s) {
-        BURHAN_WARN(kTag, "core reflection registration issue: " << s.error);
-    }
-    if (const Status s = scene::registerSceneReflectionTypes(typeRegistry_); !s) {
-        BURHAN_WARN(kTag, "scene reflection registration issue: " << s.error);
-    }
-    if (const Status s = config::registerEngineDefaultConfig(configRegistry_); !s) {
-        BURHAN_WARN(kTag, "default config registration issue: " << s.error);
-    }
-    configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/platform.cfg.json",
-                                       config::ConfigScope::Platform);
-    configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/project.cfg.json",
-                                       config::ConfigScope::Project);
-    configRegistry_.loadOrKeepDefaults(*config_.projectFiles, "config/user.cfg.json",
-                                       config::ConfigScope::User);
-
-    Logger::instance().setMinLevel(
-        parseLogLevelName(configRegistry_.getOr<std::string>("core.logLevel", "debug")));
-
-    if (const auto sceneSnap = configRegistry_.inspect("scene.defaultPath");
-        sceneSnap && !sceneSnap->isDefault && config_.defaultScenePath == "scene/main.bsn") {
-        config_.defaultScenePath = configRegistry_.getOr<std::string>("scene.defaultPath",
-                                                                      config_.defaultScenePath);
-    }
-    if (const auto assetSnap = configRegistry_.inspect("assets.indexPath");
-        assetSnap && !assetSnap->isDefault && config_.assetIndexPath == "assets.index.json") {
-        config_.assetIndexPath = configRegistry_.getOr<std::string>("assets.indexPath",
-                                                                    config_.assetIndexPath);
-    }
-
-    if (!jobs_) {
-        // Worker pool: max(1, cores - 1) threads, capped in JobSystem. Created here so every
-        // subsystem built afterwards can borrow it.
-        const uint32_t workers = static_cast<uint32_t>(
-            std::max<int64_t>(0, configRegistry_.getOr<int64_t>("jobs.workerCount", 0)));
-        jobs_ = std::make_unique<JobSystem>(workers);
-    }
-    if (const Status s = configReflection_.bind(configRegistry_, typeRegistry_); !s) {
-        BURHAN_WARN(kTag, "config reflection binding issue: " << s.error);
-    }
-    if (const Status s = typeRegistry_.validateRegistry(); !s) {
-        BURHAN_WARN(kTag, "reflection registry validation issue: " << s.error);
-    }
-    configRegistry_.lockStartup();
-
-    configListener_ = config::ConfigRegistry::ScopedListener(
-        &configRegistry_,
-        configRegistry_.addListener([this](const config::ConfigChangeEvent& event) {
-            if (event.key == "core.logLevel") {
-                if (auto lvl = event.newValue.asString()) {
-                    Logger::instance().setMinLevel(parseLogLevelName(*lvl));
-                }
-            } else if (graphicsReady_ &&
-                       (event.category == "renderer" || event.category == "bart" ||
-                        event.category == "editor")) {
-                applyConfigToRenderer();
+    // 1. config: baseline defaults + layered platform/project/user overrides + live listener.
+    {
+        ModuleDescriptor d;
+        d.name = "config";
+        d.displayName = "Runtime Configuration";
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            self->configListener_.reset();
+            self->configRegistry_.unlockStartup();
+            if (const Status s = config::registerEngineDefaultConfig(self->configRegistry_); !s) {
+                return s;
             }
-        }));
-    assets_.setFileSystem(config_.projectFiles);
-    scripts_.setFileSystem(config_.projectFiles);
-    scripts_.setPhysics(&physics_);
-    std::string luaError;
-    if (!scripts_.initialize(&luaError)) {
-        BURHAN_ERROR(kTag, "scripting unavailable: " << luaError);
-    }
-    assets_.setFileSystem(config_.projectFiles);
-    config_.projectFiles->createDirectories(config_.scriptsDirectory);
+            self->configRegistry_.loadOrKeepDefaults(
+                *self->config_.projectFiles, "config/platform.cfg.json",
+                config::ConfigScope::Platform);
+            self->configRegistry_.loadOrKeepDefaults(
+                *self->config_.projectFiles, "config/project.cfg.json",
+                config::ConfigScope::Project);
+            self->configRegistry_.loadOrKeepDefaults(
+                *self->config_.projectFiles, "config/user.cfg.json",
+                config::ConfigScope::User);
 
-    // Register built-in meshes so scene tools can reference them by name.
-    for (const char* name : {"cube", "sphere", "plane", "cylinder"}) {
-        assets_.registerBuiltinMesh(name);
+            Logger::instance().setMinLevel(parseLogLevelName(
+                self->configRegistry_.getOr<std::string>("core.logLevel", "debug")));
+
+            if (const auto sceneSnap = self->configRegistry_.inspect("scene.defaultPath");
+                sceneSnap && !sceneSnap->isDefault &&
+                self->config_.defaultScenePath == "scene/main.bsn") {
+                self->config_.defaultScenePath = self->configRegistry_.getOr<std::string>(
+                    "scene.defaultPath", self->config_.defaultScenePath);
+            }
+            if (const auto assetSnap = self->configRegistry_.inspect("assets.indexPath");
+                assetSnap && !assetSnap->isDefault &&
+                self->config_.assetIndexPath == "assets.index.json") {
+                self->config_.assetIndexPath = self->configRegistry_.getOr<std::string>(
+                    "assets.indexPath", self->config_.assetIndexPath);
+            }
+
+            self->configListener_ = config::ConfigRegistry::ScopedListener(
+                &self->configRegistry_,
+                self->configRegistry_.addListener([self](const config::ConfigChangeEvent& event) {
+                    if (event.key == "core.logLevel") {
+                        if (auto lvl = event.newValue.asString()) {
+                            Logger::instance().setMinLevel(parseLogLevelName(*lvl));
+                        }
+                    } else if (self->graphicsReady() &&
+                               (event.category == "renderer" || event.category == "bart" ||
+                                event.category == "editor")) {
+                        self->applyConfigToRenderer();
+                    }
+                }));
+            return Status::success();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->configListener_.reset();
+            if (self->config_.projectFiles != nullptr &&
+                self->configRegistry_.hasDirtyUserScope()) {
+                const Status saved = self->configRegistry_.save(
+                    *self->config_.projectFiles, "config/user.cfg.json",
+                    config::ConfigScope::User, false);
+                if (saved) {
+                    self->configRegistry_.clearDirtyUserScope();
+                } else {
+                    BURHAN_WARN(kTag, "could not persist user config: " << saved.error);
+                }
+            }
+            self->configRegistry_.unlockStartup();
+        };
+        addModule(std::move(d));
     }
 
-    // Restore the project asset index when present.
-    const Status indexStatus = assets_.loadIndex(config_.assetIndexPath);
-    if (!indexStatus) {
-        BURHAN_DEBUG(kTag, "no asset index yet (" << indexStatus.error << ")");
-    } else {
-        // The index stores ids and paths, not geometry. Without re-parsing the model files, a
-        // scene saved with an imported model reloads with its entities but no mesh data, and the
-        // model silently disappears - which is exactly what "the asset vanishes after restart"
-        // looked like. Registration is by path, so the saved asset ids stay valid.
-        assets_.restoreModelData();
+    // 2. reflection: core primitive/math types + reflected EventBus event descriptors.
+    {
+        ModuleDescriptor d;
+        d.name = "reflection";
+        d.displayName = "Core Reflection";
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            if (!self->typeRegistry_.isModuleRegistered("core")) {
+                if (const Status s = reflect::registerCoreReflectionTypes(self->typeRegistry_); !s) {
+                    return s;
+                }
+            }
+            for (const EventDescriptor& descriptor : self->eventBus_.eventTypes()) {
+                if (!self->typeRegistry_.hasType(descriptor.name)) {
+                    const Result<void> reflected = reflectEventType(self->typeRegistry_, descriptor);
+                    if (!reflected.ok()) {
+                        BURHAN_WARN(kTag, "could not reflect event type "
+                                              << descriptor.name << ": "
+                                              << reflected.error().toString());
+                        self->moduleHost_.warn(
+                            "reflection",
+                            "could not reflect event type " + descriptor.name + ": " +
+                                reflected.error().message);
+                    }
+                }
+            }
+            return Status::success();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->typeRegistry_.unregisterModule("events");
+            self->typeRegistry_.unregisterModule("core");
+        };
+        addModule(std::move(d));
     }
 
-    if (!config_.projectFiles->exists(config_.defaultScenePath)) {
-        createStarterScene();
-        const Status saved = saveScene();
-        if (!saved) {
-            BURHAN_WARN(kTag, "could not write starter scene: " << saved.error);
+    // 3. config_reflect: binds ConfigRegistry schema into TypeRegistry.
+    {
+        ModuleDescriptor d;
+        d.name = "config_reflect";
+        d.displayName = "Config Reflection Binding";
+        d.dependencies = {"config", "reflection"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            if (const Status s =
+                    self->configReflection_.bind(self->configRegistry_, self->typeRegistry_);
+                !s) {
+                return s;
+            }
+            return self->typeRegistry_.validateRegistry();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->configReflection_.unbind();
+        };
+        addModule(std::move(d));
+    }
+
+    // 4. jobs: worker pool configured by jobs.workerCount.
+    {
+        ModuleDescriptor d;
+        d.name = "jobs";
+        d.displayName = "Job System";
+        d.dependencies = {"config"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            if (!self->jobs_) {
+                const uint32_t workers = static_cast<uint32_t>(std::max<int64_t>(
+                    0, self->configRegistry_.getOr<int64_t>("jobs.workerCount", 0)));
+                self->jobs_ = std::make_unique<JobSystem>(workers);
+            }
+            return Status::success();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->jobs_.reset();
+        };
+        addModule(std::move(d));
+    }
+
+    // 5. physics: simulation world.
+    {
+        ModuleDescriptor d;
+        d.name = "physics";
+        d.displayName = "Physics World";
+        d.dependencies = {"config"};
+        d.context = this;
+        d.initialize = [](void*) -> Status { return Status::success(); };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->physics_.clear();
+        };
+        addModule(std::move(d));
+    }
+
+    // 6. scripting: Lua gameplay runtime (degrades gracefully if unavailable).
+    {
+        ModuleDescriptor d;
+        d.name = "scripting";
+        d.displayName = "Scripting System";
+        d.dependencies = {"physics"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            self->scripts_.setFileSystem(self->config_.projectFiles);
+            self->scripts_.setPhysics(&self->physics_);
+            std::string luaError;
+            if (!self->scripts_.initialize(&luaError)) {
+                BURHAN_ERROR(kTag, "scripting unavailable: " << luaError);
+                self->moduleHost_.warn("scripting", "scripting unavailable: " + luaError);
+            }
+            self->config_.projectFiles->createDirectories(self->config_.scriptsDirectory);
+            return Status::success();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->scripts_.shutdown();
+        };
+        addModule(std::move(d));
+    }
+
+    // 7. assets: built-in meshes & project asset index. GPU resources released in shutdownGraphics().
+    {
+        ModuleDescriptor d;
+        d.name = "assets";
+        d.displayName = "Asset Database";
+        d.dependencies = {"config"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            self->assets_.setFileSystem(self->config_.projectFiles);
+            for (const char* name : {"cube", "sphere", "plane", "cylinder"}) {
+                self->assets_.registerBuiltinMesh(name);
+            }
+            const Status indexStatus = self->assets_.loadIndex(self->config_.assetIndexPath);
+            if (!indexStatus) {
+                BURHAN_DEBUG(kTag, "no asset index yet (" << indexStatus.error << ")");
+            } else {
+                self->assets_.restoreModelData();
+            }
+            return Status::success();
+        };
+        addModule(std::move(d));
+    }
+
+    // 8. scene: load existing default scene or create starter scene.
+    {
+        ModuleDescriptor d;
+        d.name = "scene";
+        d.displayName = "Scene";
+        d.dependencies = {"assets", "scripting", "config"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            if (!self->config_.projectFiles->exists(self->config_.defaultScenePath)) {
+                self->createStarterScene();
+                const Status saved = self->saveScene();
+                if (!saved) {
+                    BURHAN_WARN(kTag, "could not write starter scene: " << saved.error);
+                    self->moduleHost_.warn("scene", "could not write starter scene: " + saved.error);
+                }
+                self->saveAssetIndex();
+            } else {
+                const Status loaded = self->loadScene();
+                if (!loaded) {
+                    BURHAN_WARN(kTag, ": falling back to starter scene (" << loaded.error << ")");
+                    self->moduleHost_.warn("scene", "falling back to starter scene: " + loaded.error);
+                    self->scene_.clear();
+                    self->createStarterScene();
+                }
+            }
+            return Status::success();
+        };
+        addModule(std::move(d));
+    }
+
+    // 9. scene_reflect: registers scene types into TypeRegistry.
+    {
+        ModuleDescriptor d;
+        d.name = "scene_reflect";
+        d.displayName = "Scene Reflection";
+        d.dependencies = {"reflection", "scene"};
+        d.context = this;
+        d.initialize = [](void* ctx) -> Status {
+            auto* self = static_cast<Engine*>(ctx);
+            if (!self->typeRegistry_.isModuleRegistered("scene")) {
+                if (const Status s = scene::registerSceneReflectionTypes(self->typeRegistry_); !s) {
+                    return s;
+                }
+            }
+            return self->typeRegistry_.validateRegistry();
+        };
+        d.shutdown = [](void* ctx) {
+            auto* self = static_cast<Engine*>(ctx);
+            self->typeRegistry_.unregisterModule("scene");
+        };
+        addModule(std::move(d));
+    }
+}
+
+Status Engine::registerModule(ModuleDescriptor descriptor) {
+    if (lifecycle_.state() != EngineState::Uninitialized &&
+        lifecycle_.state() != EngineState::Stopped) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure(std::string("modules can only be registered while the engine is "
+                                           "Uninitialized or Stopped (state: ") +
+                               engineStateName(lifecycle_.state()) + ")");
+    }
+    return moduleHost_.registerModule(std::move(descriptor));
+}
+
+Status Engine::initialize(const EngineConfig& config) {
+    const EngineState state = lifecycle_.state();
+    if (state == EngineState::Initialized || state == EngineState::Running ||
+        state == EngineState::Paused) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure("engine already initialized");
+    }
+    if (state == EngineState::Failed) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure("engine is Failed; call shutdown() before initialize()");
+    }
+    if (state != EngineState::Uninitialized && state != EngineState::Stopped) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure(std::string("engine cannot initialize while ") +
+                               engineStateName(state));
+    }
+    // Precondition checks happen before any state change, so a bad config leaves the engine untouched.
+    if (config.projectFiles == nullptr) {
+        const Error error = BURHAN_MAKE_ERROR(ErrorCode::InvalidArgument, ErrorCategory::Lifecycle,
+                                              Severity::Critical,
+                                              "engine requires a writable project filesystem", kTag)
+                                .withContext("Engine::initialize");
+        errorReporter_.report(error);
+        return toStatus(error);
+    }
+
+    const ModuleDependencyResolution planned = moduleHost_.resolution();
+    if (!planned.ok) {
+        std::string msg = "invalid engine module graph";
+        if (!planned.missingDependencies.empty()) {
+            msg += ": missing " + planned.missingDependencies.front();
+        } else if (!planned.cyclePath.empty()) {
+            msg += ": cycle " + planned.cyclePath;
+        } else if (!planned.declarationErrors.empty()) {
+            msg += ": " + planned.declarationErrors.front();
         }
-        saveAssetIndex();
-    } else {
-        const Status loaded = loadScene();
-        if (!loaded) {
-            BURHAN_WARN(kTag, ": falling back to starter scene (" << loaded.error << ")");
-            scene_.clear();
-            createStarterScene();
-        }
+        errorReporter_.report(Error::make(ErrorCode::DependencyError, ErrorCategory::Dependency,
+                                          Severity::Error, msg, kTag));
+        return Status::failure(std::move(msg));
     }
-    initialized_ = true;
+
+    config_ = config;
+    const Status began = lifecycle_.transition(EngineState::Initializing);
+    if (!began) {
+        return began;
+    }
+
+    const ModuleInitReport report = moduleHost_.initializeAll();
+    if (!report.success) {
+        std::string err = report.summary();
+        if (!report.failures.empty()) {
+            err = "module '" + report.failures.front().module + "' failed: " +
+                  report.failures.front().message;
+        }
+        lifecycle_.fail(err);
+        BURHAN_ERROR(kTag, "engine initialisation failed and was rolled back: " << err);
+        return Status::failure(err);
+    }
+
+    configRegistry_.lockStartup();
+    lifecycle_.transition(EngineState::Initialized);
     BURHAN_INFO(kTag, "engine initialised with " << scene_.entityCount() << " entities");
+
+    EngineInitializedEvent initializedEvent;
+    initializedEvent.engineVersion = kEngineVersion;
+    eventBus_.publish(initializedEvent);
+
     return Status::success();
 }
 
 Status Engine::initializeGraphics(const GlApi& gl) {
-    if (!initialized_) {
-        return Status::failure("engine not initialized");
+    if (!lifecycle_.live()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure(std::string("engine not initialized (state: ") +
+                               engineStateName(lifecycle_.state()) + ")");
     }
     // A surface created again without a surface destroy releases the previous GPU state first, so no
     // asset or renderer resource is left referring to the old device (and its timer ring).
@@ -175,10 +464,15 @@ Status Engine::initializeGraphics(const GlApi& gl) {
     std::string error;
     if (!renderer_.initialize(gl, provider, &error)) {
         BURHAN_ERROR(kTag, "renderer initialisation failed: " << error);
+        errorReporter_.report(Error::make(ErrorCode::Internal, ErrorCategory::Runtime,
+                                          Severity::Error, error, kTag,
+                                          "Engine::initializeGraphics"));
         return Status::failure(error);
     }
     renderer_.setTextureLookup(
-        [this](AssetId id, TextureRole role) { return assets_.texture(renderer_.device(), id, role, nullptr); });
+        [this](AssetId id, TextureRole role) {
+            return assets_.texture(renderer_.device(), id, role, nullptr);
+        });
     // Real LOD provider: BART asks for a lower-detail mesh only when perception says the authored
     // geometry cannot be resolved. AssetDatabase generates and caches the actual reduced mesh.
     renderer_.setLodProvider([this](const DrawItem& item, int lod) -> const GpuMesh* {
@@ -219,21 +513,49 @@ void Engine::shutdownGraphics() {
 }
 
 void Engine::shutdown() {
-    if (playing_) {
-        stop();
+    const EngineState state = lifecycle_.state();
+    if (state == EngineState::Uninitialized || state == EngineState::Stopped ||
+        state == EngineState::Stopping) {
+        return;  // idempotent: nothing to release, or teardown is already running
     }
-    configListener_.reset();
-    configReflection_.unbind();
-    configRegistry_.unlockStartup();
+    if (state == EngineState::Initializing) {
+        lifecycle_.noteRejectedOperation();
+        BURHAN_ERROR(kTag, "shutdown() called during initialisation; ignored");
+        return;
+    }
+    if (!lifecycle_.transition(EngineState::Stopping)) {
+        return;
+    }
+
+    EngineShutdownEvent shutdownEvent;
+    eventBus_.publish(shutdownEvent);
+    eventBus_.clearQueue();
+
+    if (playing_) {
+        endPlaySession();
+    }
     runtimeScene_.reset();
     hasSnapshot_ = false;
     snapshotBytesEstimate_ = 0;
     shutdownGraphics();
-    scripts_.shutdown();
-    physics_.clear();
-    // Workers are joined before the subsystems they might reference are gone.
-    jobs_.reset();
-    initialized_ = false;
+
+    const ModuleShutdownReport modReport = moduleHost_.shutdownAll();
+    ShutdownReport report;
+    report.performed = true;
+    report.modulesTornDown = modReport.shutdownOrder;
+    report.graphicsReleased = !graphicsReady_;
+    report.snapshotReleased = !hasSnapshot_ && !runtimeScene_.has_value();
+    report.jobsReleased = jobs_ == nullptr;
+    report.scriptsReleased = !scripts_.ready();
+    report.configUnlocked = !configRegistry_.isStartupLocked();
+    lastShutdownReport_ = report;
+    if (!report.ownershipClean()) {
+        BURHAN_ERROR(kTag, "shutdown finished with resources still held");
+    }
+
+    lifecycle_.transition(EngineState::Stopped);
+    BURHAN_INFO(kTag, "engine shut down (" << report.modulesTornDown.size()
+                                           << " modules torn down)");
 }
 
 void Engine::resizeViewport(int width, int height) {
@@ -257,33 +579,11 @@ void Engine::syncRenderSettings() {
     renderer_.setSettings(settings);
 }
 
-namespace {
-
-// Rough heap footprint of a scene snapshot, for the status readout only. Entity and
-// material payloads are dominated by fixed-size structs plus their strings/vectors;
-// meshes and textures are referenced by AssetId and are never duplicated.
-std::size_t estimateSceneBytes(const Scene& scene) {
-    std::size_t bytes = 0;
-    for (EntityId id : scene.allEntities()) {
-        const Entity* entity = scene.find(id);
-        if (entity == nullptr) {
-            continue;
-        }
-        bytes += sizeof(Entity) + entity->name.size();
-        bytes += entity->children.size() * sizeof(EntityId);
-        if (entity->script.has_value()) {
-            bytes += entity->script->scriptPath.size();
-        }
-    }
-    bytes += scene.materials().size() * sizeof(PbrMaterial);
-    return bytes;
-}
-
-}  // namespace
-
 Status Engine::play() {
-    if (!initialized_) {
-        return Status::failure("engine not initialized");
+    if (!lifecycle_.live()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure(std::string("engine not initialized (state: ") +
+                               engineStateName(lifecycle_.state()) + ")");
     }
     if (playing_) {
         return Status::failure("already in play mode");
@@ -291,6 +591,10 @@ Status Engine::play() {
     if (hasSnapshot_) {
         // Defensive: a stale snapshot means a previous session never stopped.
         return Status::failure("play mode state is inconsistent; stop first");
+    }
+    const Status entered = lifecycle_.transition(EngineState::Running);
+    if (!entered) {
+        return entered;
     }
     const double startMs = monotonicSeconds();
     // Value copy of the same Scene type: bit-exact transforms, ids, hierarchy, materials,
@@ -320,12 +624,23 @@ Status Engine::pause(bool paused) {
     if (paused_ == paused) {
         return Status::success();  // idempotent: repeated presses cannot wedge the mode
     }
+    const Status moved = lifecycle_.transition(paused ? EngineState::Paused : EngineState::Running);
+    if (!moved) {
+        return moved;
+    }
     paused_ = paused;
     if (!paused_) {
         // Resuming: burn one frame with dt = 0 so a clamped delta is never spent at once.
         skipSimulationFrames_ = 1;
     }
     BURHAN_INFO(kTag, std::string(paused ? "play mode paused" : "play mode resumed"));
+    if (paused) {
+        ApplicationPausedEvent pausedEvent;
+        eventBus_.publish(pausedEvent);
+    } else {
+        ApplicationResumedEvent resumedEvent;
+        eventBus_.publish(resumedEvent);
+    }
     return Status::success();
 }
 
@@ -343,8 +658,22 @@ Status Engine::stop() {
     if (!playing_) {
         return Status::failure("not in play mode");
     }
-    // Tear the runtime down first: scripts lose their instances and physics loses its
-    // bodies before the scene is replaced, so nothing keeps a pointer into a moved scene.
+    const Status stopping = lifecycle_.transition(EngineState::Stopping);
+    if (!stopping) {
+        return stopping;
+    }
+    const bool restored = endPlaySession();
+    lifecycle_.transition(EngineState::Initialized);
+    if (!restored) {
+        BURHAN_ERROR(kTag, "stop without a runtime snapshot; runtime changes were discarded");
+        return Status::failure("no runtime snapshot to restore");
+    }
+    BURHAN_INFO(kTag, "play mode stopped; editor scene restored (" << scene_.entityCount()
+                                                                  << " entities)");
+    return Status::success();
+}
+
+bool Engine::endPlaySession() {
     scripts_.resetInstances(scene_);
     physics_.clear();
     playing_ = false;
@@ -352,12 +681,12 @@ Status Engine::stop() {
     skipSimulationFrames_ = 0;
     camera_.clearPoseOverride();
     playTime_ = 0.0;
+    autoPausedByApp_ = false;
     if (!runtimeScene_.has_value()) {
         snapshotBytesEstimate_ = 0;
         hasSnapshot_ = false;
-        BURHAN_ERROR(kTag, "stop without a runtime snapshot; runtime changes were discarded");
         updateRenderCamera();
-        return Status::failure("no runtime snapshot to restore");
+        return false;
     }
     // Move-assign: the restore cannot fail, and the live scene is never left half-written.
     scene_ = std::move(*runtimeScene_);
@@ -366,9 +695,97 @@ Status Engine::stop() {
     snapshotBytesEstimate_ = 0;
     syncRenderSettings();
     updateRenderCamera();
-    BURHAN_INFO(kTag, "play mode stopped; editor scene restored (" << scene_.entityCount()
-                                                                  << " entities)");
+    return true;
+}
+
+Status Engine::setAppState(AppState state) {
+    if (!app_.set(state)) {
+        return Status::success();
+    }
+    if (state == AppState::Background) {
+        if (lifecycle_.state() == EngineState::Running) {
+            const Status paused = pause(true);
+            if (!paused) {
+                return paused;
+            }
+            autoPausedByApp_ = true;
+            BURHAN_INFO(kTag, "app backgrounded: play session paused");
+        }
+        return Status::success();
+    }
+    if (autoPausedByApp_) {
+        autoPausedByApp_ = false;
+        if (lifecycle_.state() == EngineState::Paused) {
+            BURHAN_INFO(kTag, "app foregrounded: play session resumed");
+            return resume();
+        }
+    }
     return Status::success();
+}
+
+Status Engine::failRuntime(std::string reason) {
+    if (!lifecycle_.live()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure(std::string("runtime fault reported while engine is ") +
+                               engineStateName(lifecycle_.state()));
+    }
+    if (playing_) {
+        endPlaySession();
+    }
+    BURHAN_ERROR(kTag, "engine failed: " << reason);
+    errorReporter_.report(Error::make(ErrorCode::Internal, ErrorCategory::Lifecycle,
+                                      Severity::Critical, reason, kTag, "Engine::failRuntime"));
+    return lifecycle_.fail(std::move(reason));
+}
+
+Json Engine::lifecycleJson() const {
+    const ModuleInitReport& init = moduleHost_.lastInitReport();
+    Json modules = Json::array();
+    for (const ModuleInfo& info : moduleHost_.registry().snapshot()) {
+        Json entry{{"name", info.descriptor.name},
+                   {"state", moduleStateName(info.state)},
+                   {"initCalls", info.initCalls},
+                   {"shutdownCalls", info.shutdownCalls}};
+        if (!info.lastError.empty()) {
+            entry["lastError"] = info.lastError;
+        }
+        if (!info.warnings.empty()) {
+            Json warnings = Json::array();
+            for (const std::string& w : info.warnings) {
+                warnings.push_back(w);
+            }
+            entry["warnings"] = std::move(warnings);
+        }
+        modules.push_back(std::move(entry));
+    }
+    Json rolledBack = Json::array();
+    for (const std::string& name : init.rolledBack) {
+        rolledBack.push_back(name);
+    }
+    Json torn = Json::array();
+    for (const std::string& name : lastShutdownReport_.modulesTornDown) {
+        torn.push_back(name);
+    }
+    std::string failedModule;
+    if (!init.failures.empty()) {
+        failedModule = init.failures.front().module;
+    }
+    return Json{{"state", engineStateName(lifecycle_.state())},
+                {"app", appStateName(app_.state())},
+                {"transitions", lifecycle_.transitions()},
+                {"rejectedTransitions", lifecycle_.rejectedTransitions()},
+                {"rejectedOperations", lifecycle_.rejectedOperations()},
+                {"lastFailure", lifecycle_.lastFailure()},
+                {"autoPausedByApp", autoPausedByApp_},
+                {"modules", std::move(modules)},
+                {"init", Json{{"ok", init.success},
+                              {"failedModule", std::move(failedModule)},
+                              {"orderError", init.orderError},
+                              {"order", init.dependencyOrder},
+                              {"rolledBack", std::move(rolledBack)}}},
+                {"shutdown", Json{{"performed", lastShutdownReport_.performed},
+                                  {"ownershipClean", lastShutdownReport_.ownershipClean()},
+                                  {"modulesTornDown", std::move(torn)}}}};
 }
 
 void Engine::applyPoseFromSceneCamera() {
@@ -396,7 +813,7 @@ void Engine::applyPoseFromSceneCamera() {
 void Engine::update(double deltaSeconds) {
     BURHAN_PROFILE("sim");
     timer_.tick();
-    if (!playing_ || paused_) {
+    if (!lifecycle_.live() || !playing_ || paused_) {
         return;
     }
     // Guard against negative/NaN deltas and against a long stall (backgrounding, a
@@ -426,7 +843,7 @@ void Engine::updateRenderCamera() {
 }
 
 RenderStats Engine::renderFrame() {
-    if (!graphicsReady_) {
+    if (!graphicsReady()) {
         return RenderStats{};
     }
     BURHAN_PROFILE("render");
@@ -434,7 +851,6 @@ RenderStats Engine::renderFrame() {
     updateRenderCamera();
     renderer_.beginFrame();
 
-    scene_.selected();
     const EntityId selected = scene_.selected();
     AABB selectionBounds;
 
@@ -525,6 +941,9 @@ RenderStats Engine::renderFrame() {
     // FrameTimer's raw delta is the measured present/vsync interval. It is supplied as such, not
     // disguised as GPU time (the GPU timer is injected separately when the platform has one).
     renderer_.bartTelemetry().presentMs = timer_.rawDeltaSeconds() * 1000.0;
+    // The per-frame thermal field is only a fallback for telemetry injected without a provider. The
+    // engine never writes it, and BART reads the platform provider first (see bart_impl.hpp), so it
+    // stays Unknown here by design. Resetting it each frame keeps stale values from leaking through.
     renderer_.bartTelemetry().thermal = bart::ThermalState::Unknown;
     // Thermal is polled once per frame at documented rates (P2-BART-2.2). The render below reads it.
     thermal_.poll(platform::thermal::monotonicSeconds());
@@ -537,6 +956,10 @@ Status Engine::saveScene() {
     if (config_.projectFiles == nullptr) {
         return Status::failure("no project filesystem");
     }
+    if (!lifecycle_.operational()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure("engine is not initialised");
+    }
     const Status status = SceneSerializer::save(scene_, *config_.projectFiles, config_.defaultScenePath);
     if (status) {
         BURHAN_INFO(kTag, "scene saved to " << config_.defaultScenePath);
@@ -547,6 +970,10 @@ Status Engine::saveScene() {
 Status Engine::loadScene() {
     if (config_.projectFiles == nullptr) {
         return Status::failure("no project filesystem");
+    }
+    if (!lifecycle_.operational()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure("engine is not initialised");
     }
     if (playing_) {
         // Replacing the scene under a live snapshot would resurrect the old scene on stop.
@@ -561,6 +988,10 @@ Status Engine::loadScene() {
     undoStack_.clear();
     syncRenderSettings();
     BURHAN_INFO(kTag, "scene loaded: " << scene_.entityCount() << " entities");
+    SceneLoadedEvent loadedEvent;
+    loadedEvent.sceneName = scene_.name();
+    loadedEvent.entityCount = scene_.entityCount();
+    eventBus_.publish(loadedEvent);
     return Status::success();
 }
 
@@ -579,6 +1010,10 @@ Status Engine::saveAssetIndex() {
     if (config_.projectFiles == nullptr) {
         return Status::failure("no project filesystem");
     }
+    if (!lifecycle_.operational()) {
+        lifecycle_.noteRejectedOperation();
+        return Status::failure("engine is not initialised");
+    }
     return assets_.saveIndex(config_.assetIndexPath);
 }
 
@@ -594,7 +1029,11 @@ Status Engine::saveConfig(config::ConfigScope scope, bool includeDefaults) {
     } else if (scope == config::ConfigScope::Platform) {
         path = "config/platform.cfg.json";
     }
-    return configRegistry_.save(*config_.projectFiles, path, scope, includeDefaults);
+    const Status status = configRegistry_.save(*config_.projectFiles, path, scope, includeDefaults);
+    if (status && scope == config::ConfigScope::User) {
+        configRegistry_.clearDirtyUserScope();
+    }
+    return status;
 }
 
 void Engine::applyConfigToRenderer() {
@@ -707,14 +1146,6 @@ void Engine::createStarterScene() {
     BURHAN_INFO(kTag, "starter scene created");
 }
 
-namespace {
-// The state the BART controller actually reads from its provider (P2-BART-2.2). Reporting the
-// per-frame telemetry field instead would always show Unknown.
-bart::ThermalState providerThermalState(const bart::ThermalProvider* provider) {
-    return provider != nullptr ? provider->thermalState() : bart::ThermalState::Unknown;
-}
-}  // namespace
-
 Json Engine::statsJson() const {
     Json stats;
     stats["engine"] = "Burhan Engine";
@@ -799,6 +1230,18 @@ Json Engine::statsJson() const {
                                {"modules", typeRegistry_.registeredModules()}};
     stats["config"] = Json{{"entries", configRegistry_.entryCount()},
                            {"startupLocked", configRegistry_.isStartupLocked()}};
+    {
+        const EventBus::Stats eventStats = eventBus_.stats();
+        stats["events"] = Json{{"types", eventStats.eventTypes},
+                               {"subscribers", eventStats.subscribers},
+                               {"published", eventStats.published},
+                               {"dispatched", eventStats.dispatched},
+                               {"failed", eventStats.failed},
+                               {"dropped", eventStats.dropped},
+                               {"queued", eventStats.queued}};
+        stats["errors"] = Json{{"reported", errorReporter_.reportedCount()},
+                               {"hasCritical", errorReporter_.hasCritical()}};
+    }
     stats["fps"] = timer_.fps();
     stats["graphicsReady"] = graphicsReady_;
     stats["gpuMeshes"] = assets_.gpuMeshCount();
@@ -810,6 +1253,7 @@ Json Engine::statsJson() const {
                             {"version", renderer_.deviceInfo().version},
                             {"maxTextureSize", renderer_.deviceInfo().maxTextureSize}};
     }
+    stats["lifecycle"] = lifecycleJson();
     return stats;
 }
 

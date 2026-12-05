@@ -68,45 +68,31 @@ Subsystems register their own types explicitly via `registerModule(moduleName, c
 
 ## 4. `Engine` Lifecycle Integration (`runtime/engine.{hpp,cpp}`)
 
-`Engine::initialize` integrates both systems cleanly into the existing startup sequence without altering the public JNI or `EditorSession` initialization contracts:
-1. Register default configuration options (`registerEngineDefaultConfig(configRegistry_)`).
-2. Load layered optional config files from `FileSystem` if present (`config/platform.cfg.json` -> `config/project.cfg.json` -> `config/user.cfg.json`); missing files leave safe defaults intact and perform no disk writes during initialization.
-3. Apply `core.logLevel` and initial renderer settings (`applyConfigToRenderer()`).
-4. Lock `StartupOnly` config options (`configRegistry_.lockStartup()`).
-5. Register reflection modules in deterministic dependency order:
-   - `"core"` (`reflect::registerCoreReflectionTypes`)
-   - `"scene"` (`scene::registerSceneReflectionTypes`)
-   - `"config"` (`configReflection_.bind(configRegistry_, typeRegistry_)`)
-6. Register a live `configListener_` for `"core.logLevel"` and `"renderer.*"` keys so runtime config updates propagate immediately to `Log::setMinLevel` and `Renderer::setConfig`.
-7. On `Engine::shutdown()`: unregisters the config listener, unbinds `configReflection_`, unlocks `StartupOnly` state, and clears `typeRegistry_` cleanly in reverse order.
+`Engine::initialize` integrates both systems cleanly through the unified `ModuleHost` dependency graph (`config -> assets -> jobs -> physics -> reflection -> config_reflect -> scripting -> scene -> scene_reflect`):
+1. `"config"` module registers default options (`registerEngineDefaultConfig`), loads layered optional config files (`config/platform.cfg.json` -> `config/project.cfg.json` -> `config/user.cfg.json`) preserving defaults when absent, applies `core.logLevel`, and attaches `configListener_` for live `"core.logLevel"` and `"renderer.*"`/`"bart.*"`/`"editor.*"` updates.
+2. `"reflection"` module registers core primitive/math types (`reflect::registerCoreReflectionTypes`) and reflects `EventBus` descriptors (`reflectEventType`).
+3. `"config_reflect"` (depends on `"config"`, `"reflection"`) binds `ConfigReflectionBinding` and validates `TypeRegistry`.
+4. `"scene_reflect"` (depends on `"reflection"`, `"scene"`) registers scene types (`scene::registerSceneReflectionTypes`) and validates `TypeRegistry`.
+5. `Engine::initialize()` locks `StartupOnly` config options (`configRegistry_.lockStartup()`) once all modules initialize cleanly, and `Engine::shutdown()` runs `ModuleHost::shutdownAll()` in exact reverse dependency order, persisting `config/user.cfg.json` only when `User`-scoped settings were modified (`hasDirtyUserScope()`), unbinding `configReflection_`, unlocking startup config, and unregistering reflected modules cleanly.
 
 ---
 
-## 5. Parallel Session Coordination Notes
+## 5. Unified Core Integration & Subsystem Adapters
 
-- **No competing module registry or lifecycle manager**: Registration uses `TypeRegistry::registerModule` / `unregisterModule` and hooks into the existing `Engine::initialize` / `Engine::shutdown` methods without introducing a second module registry or lifecycle state machine.
-- **Coordination with PR #9 (`arena/58330837-burhan-engine`, `module/module_host.hpp`) and the Engine Lifecycle session**:
-  - PR #9 introduces `ModuleRegistry` / `ModuleHost` (`module/module_registry.hpp`, `module/module_graph.hpp`, `module/module_host.hpp`, `docs/MODULE_REGISTRY.md`) and intentionally leaves `Engine` untouched for the parallel Engine Initialization/Shutdown/Lifecycle session.
-  - Because this branch (`arena/a158c979-burhan-engine`) does not duplicate `ModuleHost`, our `Engine::initialize` / `Engine::shutdown` hooks act as an isolated, minimal integration point that can be lifted directly into `ModuleHost` modules when the lifecycle session lands:
-    1. `config` module (no dependencies): registers default options, loads optional `config/{platform,project,user}.cfg.json`, applies `core.logLevel`, and locks `StartupOnly` keys once startup phase completes.
-    2. `reflection` / `core` module (no dependencies): initializes `TypeRegistry` and registers `core` primitive/GLM types.
-    3. `scene` module (depends on `reflection`): invokes `scene::registerSceneReflectionTypes`.
-    4. `config_reflect` module (depends on `config`, `reflection`): binds `ConfigReflectionBinding`.
-  - File overlap with PR #9 is limited to `app/src/main/cpp/tests/CMakeLists.txt` (appending test filenames).
-- **Adapters for future/parallel subsystems**: Subsystems such as `memory`, `jobs`, `rhi`, `assets`, `physics`, `audio`, `input`, `editor`, and `bart` already have config namespaces registered in `ConfigRegistry`. Parallel sessions owning those subsystems can:
-  - Read `engine.config()` at their own init stage (or subscribe via `addKeyListener`) without modifying `core/config.*`.
-  - Register their own types under an isolated module name via `engine.typeRegistry().registerModule("physics", ...)` without touching `core/reflect.*` or `scene/scene_reflection.*`.
-- **Protected-path note**: Per `docs/agents/protected-paths.txt`, adding headers matching `app/src/main/cpp/core/*.hpp` (`reflect.hpp`, `config.hpp`, `config_reflect.hpp`) and wiring sources in `app/src/main/cpp/CMakeLists.txt` and `app/src/main/cpp/tests/CMakeLists.txt` is explicitly surfaced for owner/PR review.
+- **Integrated with PR #8 (`EngineLifecycle`/`AppLifecycle`/`OperationGate`/`HandleRegistry`), PR #9 (`ModuleHost`), and PR #11 (`ErrorReporter`/`EventBus`)**: See `docs/CORE_ARCHITECTURE.md` and `docs/ARCHITECTURE.md` for full traceability.
+- **Canonical reflection (`burhan::reflect::TypeRegistry`)**: Retains PR #10's zero-RTTI FNV-1a registry and integrates `TypeKind::Event`, `ErrorReporter*` (`ErrorCategory::Reflection`), `isDerivedFrom(name, name)`, `diagnostics()`, and `TypeRegistry::global()`.
+- **Adapters for future/parallel subsystems**: Subsystems such as `memory`, `jobs`, `rhi`, `assets`, `physics`, `audio`, `input`, `editor`, and `bart` already have config namespaces registered in `ConfigRegistry` and can register types under isolated module names via `engine.typeRegistry().registerModule(...)`.
+- **Protected-path note**: Per `docs/agents/protected-paths.txt`, adding headers in `app/src/main/cpp/core/` and `app/src/main/cpp/runtime/` and wiring sources in `app/src/main/cpp/CMakeLists.txt` and `app/src/main/cpp/tests/CMakeLists.txt` is explicitly surfaced for owner/PR review.
 
 ---
 
 ## 6. Verification Scope & Environment Boundaries
 
 - **Verified locally (host Linux `g++ 12.2.0`, C++20)**:
-  - `./scripts/build-host-tests.sh --run`: 281/281 test cases passed (including new reflection, config, concurrency, and `Engine` lifecycle integration tests).
-  - AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer (`--sanitize=address,undefined`): 281/281 passed, 0 leaks, 0 UB.
-  - ThreadSanitizer (`--sanitize=thread`): 281/281 passed, 0 data races.
-  - Policy & ledger checks: `scripts/check-gl-isolation.py`, `scripts/verify-agent-policy.py`, `scripts/agent-task.py validate` passed.
+  - `./scripts/build-host-tests.sh` + `./build-host/burhan_tests`: 393/393 test cases passed (including all lifecycle, module, error, event, reflection, config, BART, RHI, renderer, physics, scripting, and bridge tests).
+  - AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer (`--sanitize=address,undefined`): 393/393 passed, 0 leaks, 0 UB.
+  - ThreadSanitizer (`--sanitize=thread`): 393/393 passed, 0 data races.
+  - Policy & ledger checks: `scripts/check-gl-isolation.py`, `scripts/verify-agent-policy.py`, `scripts/agent-task.py validate`, `scripts/verify-skills.py` passed.
 - **Not run locally (tools absent in container)**:
   - CMake host build (`scripts/verify-native.sh` — `cmake` / `glslangValidator` not installed).
   - ARM64 cross-compile ABI check (`scripts/verify-arm64-abi.sh` — `zig` not installed).

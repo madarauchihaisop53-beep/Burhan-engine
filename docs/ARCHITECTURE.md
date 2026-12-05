@@ -116,6 +116,63 @@ polled every 0.5 s, and headroom every 1.5 s. No listeners are used. Host builds
 which reports `Unknown`. Thermal status is platform throttling state, not temperature. Headroom is a
 dimensionless advisory channel. Both are described in `docs/BART.md` §3a.
 
+### Engine lifecycle & ModuleHost
+
+The engine's lifecycle is an explicit state machine, not a set of flags. It is defined in
+`runtime/engine_lifecycle.hpp`, which is header-only and platform-free. The states are
+`Uninitialized`, `Initializing`, `Initialized`, `Running`, `Paused`, `Stopping`, `Stopped` and
+`Failed`. Every transition goes through one table, and an invalid transition is rejected with
+the state unchanged and counted. Full rules are in the table below.
+
+| From | Allowed to |
+| --- | --- |
+| Uninitialized | Initializing |
+| Initializing | Initialized, Failed |
+| Initialized | Running, Stopping, Failed |
+| Running | Paused, Stopping, Failed |
+| Paused | Running, Stopping, Failed |
+| Stopping | Initialized (play session ended), Stopped (engine shut down) |
+| Stopped | Initializing (re-initialise) |
+| Failed | Stopping (only teardown is accepted) |
+
+- **Unified module initialization (`module/module_host.hpp`)**: `Engine` uses a single
+  dependency-ordered `ModuleHost` (replacing the earlier `InitGraph` prototype) with
+  lexicographic Kahn topological resolution, cycle-witness diagnostics, per-module `warnings`
+  telemetry, and `ErrorReporter` integration. Unknown dependencies, self-dependencies, and cycles
+  are rejected before any state changes. The built-in module graph resolves deterministically to:
+  `config -> assets -> jobs -> physics -> reflection -> config_reflect -> scripting -> scene -> scene_reflect`.
+  Subsystems can register additional modules via `Engine::registerModule()` while the engine is
+  `Uninitialized` or `Stopped`.
+- **Failure & rollback**: if any module fails during `initialize()`, `ModuleHost` skips
+  dependents of the failing module, rolls back all modules that completed `Ready` in exact reverse
+  dependency order, records errors via `ErrorReporter`, and leaves the engine in `Failed`.
+  Recovery is `shutdown()` followed by `initialize()`.
+- **Duplicate initialise** is rejected while the engine is live. A silent re-init would reload the
+  scene from disk and discard unsaved edits.
+- **Shutdown** is idempotent. It publishes `EngineShutdownEvent` and clears queued events, ends
+  any play session (restoring the editor scene), releases GPU resources, then tears down all
+  `Ready` modules in exact reverse dependency order (`scene_reflect` through `config`, persisting
+  `config/user.cfg.json` when `User`-scope settings were modified and unlocking startup config).
+  `ShutdownReport` reads back what was released, and `ownershipClean()` is false if anything was
+  still held. Shutdown from `Failed` is the recovery path.
+- **Operations after shutdown** are refused and counted. This covers `play`, `saveScene`,
+  `loadScene`, `initializeGraphics` and `update` (a no-op). `renderFrame` returns empty stats.
+- **Runtime failure**: `Engine::failRuntime(reason)` records a `Critical` error via `ErrorReporter`,
+  moves a live engine to `Failed`, and discards any play-session changes.
+- **Graphics** is orthogonal to the state machine. `initializeGraphics` can fail without the
+  engine failing: the engine stays usable headless and `graphicsReady()` stays false.
+- **Application lifecycle** is a separate `AppLifecycle` (Foreground, Background). It is an input,
+  not an engine state. Backgrounding a running session pauses it, and foregrounding resumes only a
+  pause that the app caused. A pause the user requested survives backgrounding. The editor reaches
+  this through the `appLifecycle` command (`docs/EDITOR_COMMANDS.md`).
+- **Cross-thread work** is covered by `OperationGate` (enter/leave, closeAndDrain). The JNI layer
+  stores engines in `editor_bridge/engine_handle_registry.hpp`, a `HandleRegistry` that gives each
+  engine a never-reused id. A call on a stale or destroyed handle gets an empty lease, and a destroy
+  waits for in-flight calls (such as a GL-thread render) before freeing the engine.
+- **Android**: the editor's `ViewModel` owns the native engine. It survives configuration changes
+  and activity recreation, and it is released in `onCleared()`. The activity no longer destroys
+  the engine in `onDestroy()`. This is host-tested through the engine and not yet device-tested.
+
 ## Scene, undo, persistence
 
 Entities are `EntityId → Entity` records with optional components (mesh, material, light,

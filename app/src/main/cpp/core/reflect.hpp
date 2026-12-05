@@ -38,6 +38,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "core/error.hpp"
 #include "core/json.hpp"
 #include "core/result.hpp"
 
@@ -94,6 +95,7 @@ enum class TypeKind : uint8_t {
     Enum = 3,
     Component = 4,
     Config = 5,
+    Event = 6,
 };
 
 const char* typeKindName(TypeKind kind) noexcept;
@@ -509,6 +511,11 @@ public:
 
     // Engine-wide default registry. Standalone registries may also be constructed for tests.
     static TypeRegistry& instance();
+    static TypeRegistry& global() { return instance(); }
+
+    // Optional structured error reporting sink (non-owning; must outlive registry).
+    void setErrorReporter(ErrorReporter* reporter);
+    void report(const Error& error) const;
 
     // Registers a validated type definition. Fails on empty names, duplicate names/ids,
     // hash collisions, invalid constraints, self/cyclic inheritance, or duplicate members.
@@ -538,6 +545,7 @@ public:
 
     // Inheritance inspection and safe pointer casting.
     bool isDerivedFrom(TypeId derived, TypeId base) const;
+    bool isDerivedFrom(std::string_view derivedName, std::string_view baseName) const;
     template <typename Derived, typename Base>
     bool isDerivedFrom() const {
         return isDerivedFrom(typeIdOf<Derived>(), typeIdOf<Base>());
@@ -570,10 +578,12 @@ public:
 
     // Verifies that all registered base types and property/method parameter types exist and no cycles exist.
     Status validateRegistry() const;
+    std::string diagnostics() const;
 
     void clear();
 
 private:
+    void reportFailure(ErrorCode code, std::string message) const;
     bool isDerivedFromLocked(TypeId derived, TypeId base) const;
     const void* castUpLocked(const void* ptr, TypeId fromType, TypeId toBaseType) const;
 
@@ -582,6 +592,7 @@ private:
     std::unordered_map<std::string, TypeId> nameIndex_;
     std::vector<std::string> moduleOrder_;
     uint64_t nextOrder_ = 1;
+    ErrorReporter* reporter_ = nullptr;
 };
 
 template <typename T>

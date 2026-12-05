@@ -1,12 +1,14 @@
 // Engine runtime: owns every subsystem and drives one frame.
 //
 //   Engine
-//     ├── Scene + UndoStack          (single source of truth for content)
-//     ├── AssetDatabase              (import, caches, GPU upload)
-//     ├── Renderer                   (forward PBR, shadows, gizmos)
-//     ├── PhysicsWorld               (interim rigid body solver)
-//     ├── ScriptSystem               (Lua gameplay)
-//     └── ToolRegistry               (AI operations on the same data)
+//     ├── Lifecycle & ModuleHost   (explicit FSM + dependency-ordered module init/shutdown)
+//     ├── Core Infrastructure      (ErrorReporter, EventBus, TypeRegistry, ConfigRegistry)
+//     ├── Scene + UndoStack        (single source of truth for content)
+//     ├── AssetDatabase            (import, caches, GPU upload)
+//     ├── Renderer + BART          (forward PBR, shadows, SSAO, GPU timing, thermal governor)
+//     ├── PhysicsWorld             (interim rigid body solver)
+//     ├── ScriptSystem             (Lua gameplay)
+//     └── ToolRegistry             (AI operations on the same data)
 //
 // The editor (EditorSession) and the AI agent both speak to the engine through this
 // object; the runtime game loop uses the same update/render path in play mode.
@@ -22,18 +24,22 @@
 #include "assets/asset_database.hpp"
 #include "core/config.hpp"
 #include "core/config_reflect.hpp"
+#include "core/error.hpp"
+#include "core/event.hpp"
 #include "core/jobs.hpp"
 #include "core/json.hpp"
 #include "core/memory.hpp"
 #include "core/reflect.hpp"
 #include "core/result.hpp"
 #include "core/time.hpp"
+#include "module/module_host.hpp"
 #include "physics/physics_world.hpp"
 #include "platform/android_thermal.hpp"
 #include "platform/file_system.hpp"
+#include "rendering/bart.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/renderer.hpp"
-#include "rendering/bart.hpp"
+#include "runtime/engine_lifecycle.hpp"
 #include "scene/commands.hpp"
 #include "scene/scene.hpp"
 #include "scripting/script_system.hpp"
@@ -49,23 +55,65 @@ struct EngineConfig {
     std::string scriptsDirectory = "scripts";
 };
 
+// What shutdown() actually released. Each flag is read back from the live state after teardown,
+// so a leak shows up as `ownershipClean() == false` instead of being assumed away.
+struct ShutdownReport {
+    bool performed = false;
+    std::vector<std::string> modulesTornDown;  // reverse dependency order
+    bool graphicsReleased = false;
+    bool snapshotReleased = false;
+    bool jobsReleased = false;
+    bool scriptsReleased = false;
+    bool configUnlocked = false;
+    bool ownershipClean() const {
+        return graphicsReleased && snapshotReleased && jobsReleased && scriptsReleased &&
+               configUnlocked;
+    }
+};
+
 class Engine {
 public:
     Engine();
     ~Engine();
 
-    // Phase 1 (no GL): scene, assets, scripting, tools.
+    // --- lifecycle & modules (runtime/engine_lifecycle.hpp + module/module_host.hpp) ----------
+    // Phase 1 (no GL): validates config & module graph, initializes modules in dependency order,
+    // locks startup configuration, and emits EngineInitializedEvent.
+    // Rejected while already initialized (duplicate init) and while Failed (call shutdown() first).
+    // A failed init rolls back every initialized module and leaves the engine in Failed.
     Status initialize(const EngineConfig& config);
-    // Phase 2 (GL context current): renderer, shadow map, built-in meshes.
+    // Phase 2 (GL context current): renderer, shadow map, built-in meshes. Engine state is
+    // unaffected by a graphics failure: the engine stays usable headless and graphicsReady()
+    // stays false.
     Status initializeGraphics(const GlApi& gl);
     void shutdownGraphics();
+    // Deterministic teardown, dependents first. Idempotent. Safe after a failed init.
     void shutdown();
 
-    bool graphicsReady() const { return graphicsReady_; }
+    EngineState lifecycleState() const { return lifecycle_.state(); }
+    const EngineLifecycle& lifecycle() const { return lifecycle_; }
+    ModuleHost& moduleHost() { return moduleHost_; }
+    const ModuleHost& moduleHost() const { return moduleHost_; }
+    const ModuleInitReport& initReport() const { return moduleHost_.lastInitReport(); }
+    const ShutdownReport& shutdownReport() const { return lastShutdownReport_; }
+    // Registers a module to be initialized/shut down with the engine's dependency graph.
+    // Allowed only while the engine is Uninitialized or Stopped.
+    Status registerModule(ModuleDescriptor descriptor);
+
+    // Application foreground/background. Separate from EngineState. Backgrounding a running play
+    // session pauses it; foregrounding resumes only a pause that the app itself caused.
+    Status setAppState(AppState state);
+    AppState appState() const { return app_.state(); }
+    // Moves the engine to Failed on an unrecoverable runtime fault. Play-mode runtime changes are
+    // discarded (the editor scene is restored). Recover with shutdown() and then initialize().
+    Status failRuntime(std::string reason);
+
+    // True only while the engine is live (Initialized, Running, or Paused) and graphics are attached.
+    bool graphicsReady() const { return graphicsReady_ && lifecycle_.live(); }
     const GlApi& glApi() const { return glApi_; }
 
     void resizeViewport(int width, int height);
-    // Advances editor/game logic. Scripts and physics only run while playing.
+    // Advances editor/game logic. Scripts and physics only run while playing. A no-op unless live.
     void update(double deltaSeconds);
     // Builds the draw list and renders one frame. Requires initializeGraphics().
     RenderStats renderFrame();
@@ -85,6 +133,13 @@ public:
     const reflect::TypeRegistry& typeRegistry() const { return typeRegistry_; }
     config::ConfigRegistry& configRegistry() { return configRegistry_; }
     const config::ConfigRegistry& configRegistry() const { return configRegistry_; }
+    EventBus& eventBus() { return eventBus_; }
+    const EventBus& eventBus() const { return eventBus_; }
+    ErrorReporter& errorReporter() { return errorReporter_; }
+    const ErrorReporter& errorReporter() const { return errorReporter_; }
+    // Replaces the default logging handler (e.g. with a collecting handler in tests).
+    // Non-owning: the handler must outlive the Engine.
+    void setErrorHandler(IErrorHandler* handler) { errorReporter_.setHandler(handler); }
     const EngineConfig& config() const { return config_; }
 
     // --- play mode ------------------------------------------------------------
@@ -149,18 +204,34 @@ public:
 
     Json statsJson() const;
     Json assetSummaryJson() const;
+    Json lifecycleJson() const;
 
     ToolContext makeToolContext(AiPermissionMode mode);
 
 private:
     void updateRenderCamera();
     void applyPoseFromSceneCamera();
+    bool endPlaySession();
+    void registerBuiltinModules();
+
+    EngineLifecycle lifecycle_;
+    AppLifecycle app_;
+    ShutdownReport lastShutdownReport_;
+    bool autoPausedByApp_ = false;
 
     EngineConfig config_;
+    // Core infrastructure: declared early so they outlive subsystems and module callbacks.
+    // Order matters: eventBus_, typeRegistry_, configRegistry_, and moduleHost_ hold
+    // non-owning pointers to errorReporter_, so errorReporter_ is declared first (destroyed last).
+    ErrorReporter errorReporter_;
+    LoggingErrorHandler loggingHandler_;
     reflect::TypeRegistry typeRegistry_;
+    EventBus eventBus_;
     config::ConfigRegistry configRegistry_;
     config::ConfigReflectionBinding configReflection_;
     config::ConfigRegistry::ScopedListener configListener_;
+    ModuleHost moduleHost_;
+
     Scene scene_{"Untitled Scene"};
     UndoStack undoStack_;
     AssetDatabase assets_;
@@ -171,7 +242,7 @@ private:
     // BART controller, which holds a pointer to it. On host builds it reports Unknown.
     platform::thermal::AndroidThermalProvider thermal_{platform::thermal::loadNativeApi()};
     Renderer renderer_;
-    // Worker pool. Created with the engine so every subsystem created later can borrow it.
+    // Worker pool. Created during module initialization so every subsystem can borrow it.
     std::unique_ptr<JobSystem> jobs_;
     // Per-frame scratch (light staging today, render-graph transients once the RHI exists).
     Arena frameArena_{64 * 1024, "frame"};
@@ -180,7 +251,6 @@ private:
     Camera renderCamera_;
     GlApi glApi_;
     bool graphicsReady_ = false;
-    bool initialized_ = false;
     bool playing_ = false;
     bool paused_ = false;
     // Runtime snapshot of the editable scene, held only while playing.

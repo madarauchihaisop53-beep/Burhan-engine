@@ -358,6 +358,33 @@ bool ConfigRegistry::isStartupLocked() const {
     return startupLocked_;
 }
 
+void ConfigRegistry::setErrorReporter(ErrorReporter* reporter) {
+    std::unique_lock lock(mutex_);
+    reporter_ = reporter;
+}
+
+bool ConfigRegistry::hasDirtyUserScope() const {
+    std::shared_lock lock(mutex_);
+    return dirtyUserScope_;
+}
+
+void ConfigRegistry::clearDirtyUserScope() {
+    std::unique_lock lock(mutex_);
+    dirtyUserScope_ = false;
+}
+
+void ConfigRegistry::reportFailure(ErrorCode code, Severity severity, std::string message) const {
+    ErrorReporter* reporter = nullptr;
+    {
+        std::shared_lock lock(mutex_);
+        reporter = reporter_;
+    }
+    if (reporter != nullptr) {
+        reporter->report(
+            Error::make(code, ErrorCategory::Configuration, severity, std::move(message), kTag));
+    }
+}
+
 Status ConfigRegistry::registerOption(ConfigEntryDesc desc) {
     if (!isValidKey(desc.key)) {
         return Status::failure("invalid config key '" + desc.key + "'");
@@ -511,48 +538,59 @@ void ConfigRegistry::dispatchNotifications(std::vector<PendingNotification> noti
 Status ConfigRegistry::setValue(std::string_view key, const ConfigValue& value,
                                 ConfigScope sourceScope) {
     std::vector<PendingNotification> pending;
+    std::string failMessage;
+    ErrorCode failCode = ErrorCode::Ok;
     {
         std::unique_lock lock(mutex_);
         EntryRecord* record = findLocked(key);
         if (record == nullptr) {
-            return Status::failure("unknown config key '" + std::string(key) + "'");
-        }
-        if (record->desc.mutability == ConfigMutability::ReadOnly) {
-            return Status::failure("config key '" + record->desc.key + "' is read-only");
-        }
-        if (startupLocked_ && record->desc.mutability == ConfigMutability::StartupOnly) {
-            return Status::failure("cannot modify startup-only config '" + record->desc.key +
-                                   "' while engine is running");
-        }
-        if (value.type() != record->desc.type) {
-            return Status::failure("type mismatch for config '" + record->desc.key + "': expected " +
-                                   configValueTypeName(record->desc.type) + ", got " +
-                                   configValueTypeName(value.type()));
-        }
-        const Status validation = record->desc.validator.validate(value);
-        if (!validation) {
-            return Status::failure("invalid value for '" + record->desc.key + "': " + validation.error);
-        }
-        if (record->currentValue == value) {
-            record->lastModifiedScope = sourceScope;
-            return Status::success();
-        }
+            failCode = ErrorCode::NotFound;
+            failMessage = "unknown config key '" + std::string(key) + "'";
+        } else if (record->desc.mutability == ConfigMutability::ReadOnly) {
+            failCode = ErrorCode::InvalidState;
+            failMessage = "config key '" + record->desc.key + "' is read-only";
+        } else if (startupLocked_ && record->desc.mutability == ConfigMutability::StartupOnly) {
+            failCode = ErrorCode::InvalidState;
+            failMessage = "cannot modify startup-only config '" + record->desc.key +
+                          "' while engine is running";
+        } else if (value.type() != record->desc.type) {
+            failCode = ErrorCode::InvalidArgument;
+            failMessage = "type mismatch for config '" + record->desc.key + "': expected " +
+                          configValueTypeName(record->desc.type) + ", got " +
+                          configValueTypeName(value.type());
+        } else {
+            const Status validation = record->desc.validator.validate(value);
+            if (!validation) {
+                failCode = ErrorCode::ValidationError;
+                failMessage = "invalid value for '" + record->desc.key + "': " + validation.error;
+            } else if (record->currentValue == value) {
+                record->lastModifiedScope = sourceScope;
+                return Status::success();
+            } else {
+                ConfigChangeEvent event;
+                event.key = record->desc.key;
+                event.category = record->desc.category;
+                event.oldValue = record->currentValue;
+                event.newValue = value;
+                event.sourceScope = sourceScope;
 
-        ConfigChangeEvent event;
-        event.key = record->desc.key;
-        event.category = record->desc.category;
-        event.oldValue = record->currentValue;
-        event.newValue = value;
-        event.sourceScope = sourceScope;
+                record->currentValue = value;
+                record->lastModifiedScope = sourceScope;
+                ++record->revision;
+                if (record->desc.scope == ConfigScope::User || sourceScope == ConfigScope::User) {
+                    dirtyUserScope_ = true;
+                }
 
-        record->currentValue = value;
-        record->lastModifiedScope = sourceScope;
-        ++record->revision;
-
-        auto callbacks = collectListenersLocked(record->desc.key);
-        if (!callbacks.empty()) {
-            pending.push_back(PendingNotification{std::move(event), std::move(callbacks)});
+                auto callbacks = collectListenersLocked(record->desc.key);
+                if (!callbacks.empty()) {
+                    pending.push_back(PendingNotification{std::move(event), std::move(callbacks)});
+                }
+            }
         }
+    }
+    if (failCode != ErrorCode::Ok) {
+        reportFailure(failCode, Severity::Warning, failMessage);
+        return Status::failure(std::move(failMessage));
     }
     dispatchNotifications(std::move(pending));
     return Status::success();
@@ -609,6 +647,9 @@ Status ConfigRegistry::resetToDefault(std::string_view key) {
             record->currentValue = record->desc.defaultValue;
             record->lastModifiedScope = ConfigScope::EngineCore;
             ++record->revision;
+            if (record->desc.scope == ConfigScope::User) {
+                dirtyUserScope_ = true;
+            }
             auto callbacks = collectListenersLocked(record->desc.key);
             if (!callbacks.empty()) {
                 pending.push_back(PendingNotification{std::move(event), std::move(callbacks)});
@@ -638,6 +679,9 @@ size_t ConfigRegistry::resetCategoryToDefaults(std::string_view category) {
                 record.currentValue = record.desc.defaultValue;
                 record.lastModifiedScope = ConfigScope::EngineCore;
                 ++record.revision;
+                if (record.desc.scope == ConfigScope::User) {
+                    dirtyUserScope_ = true;
+                }
                 ++resetCount;
                 auto callbacks = collectListenersLocked(record.desc.key);
                 if (!callbacks.empty()) {
@@ -670,6 +714,9 @@ void ConfigRegistry::resetAllToDefaults(bool includeStartupOnly) {
                 record.currentValue = record.desc.defaultValue;
                 record.lastModifiedScope = ConfigScope::EngineCore;
                 ++record.revision;
+                if (record.desc.scope == ConfigScope::User) {
+                    dirtyUserScope_ = true;
+                }
                 auto callbacks = collectListenersLocked(record.desc.key);
                 if (!callbacks.empty()) {
                     pending.push_back(PendingNotification{std::move(event), std::move(callbacks)});
@@ -982,6 +1029,8 @@ ConfigLoadReport ConfigRegistry::loadOrKeepDefaults(FileSystem& fs, const std::s
     if (!loaded) {
         BURHAN_WARN(kTag, "config load failed (" << path << "): " << loaded.error()
                                                  << "; preserving safe defaults");
+        reportFailure(ErrorCode::IoError, Severity::Warning,
+                      "config load failed (" + path + "): " + loaded.error());
         report.usedDefaultsOnly = true;
         report.errors.push_back(loaded.error());
         return report;
@@ -991,6 +1040,7 @@ ConfigLoadReport ConfigRegistry::loadOrKeepDefaults(FileSystem& fs, const std::s
     }
     for (const auto& err : loaded->errors) {
         BURHAN_WARN(kTag, path << ": rejected value: " << err);
+        reportFailure(ErrorCode::ValidationError, Severity::Warning, path + ": " + err);
     }
     return *loaded;
 }
@@ -1002,6 +1052,7 @@ void ConfigRegistry::clear() {
     listeners_.clear();
     migrations_.clear();
     startupLocked_ = false;
+    dirtyUserScope_ = false;
     nextOrder_ = 1;
     nextListenerId_ = 1;
     installBuiltInMigrations();

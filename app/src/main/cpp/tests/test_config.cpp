@@ -371,3 +371,62 @@ TEST(engine_integrates_reflection_and_config_lifecycle) {
     engine.shutdown();
     EXPECT_FALSE(engine.configRegistry().isStartupLocked());
 }
+
+TEST(config_reports_errors_and_engine_shutdown_persists_dirty_user_scope_only) {
+    // 1. Clean Engine session with NO User-scope mutations does not create config/user.cfg.json.
+    {
+        DiskFileSystem cleanFs{burhan_test::freshDir("/tmp/burhan_config_user_clean")};
+        DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+        cleanFs.createDirectories(".");
+        Engine engine;
+        EngineConfig initCfg;
+        initCfg.assetFiles = &assetFs;
+        initCfg.projectFiles = &cleanFs;
+        initCfg.shaderDirectory = "shaders";
+        EXPECT_TRUE(engine.initialize(initCfg).ok);
+        EXPECT_FALSE(engine.configRegistry().hasDirtyUserScope());
+        engine.shutdown();
+        EXPECT_FALSE(cleanFs.exists("config/user.cfg.json"));
+    }
+
+    // 2. Modifying a User-scope setting marks dirtyUserScope_ and Engine::shutdown() persists it.
+    {
+        DiskFileSystem dirtyFs{burhan_test::freshDir("/tmp/burhan_config_user_dirty")};
+        DiskFileSystem assetFs{BURHAN_ASSET_DIR};
+        dirtyFs.createDirectories(".");
+
+        CollectingErrorHandler collector;
+        {
+            Engine engine;
+            engine.setErrorHandler(&collector);
+            EngineConfig initCfg;
+            initCfg.assetFiles = &assetFs;
+            initCfg.projectFiles = &dirtyFs;
+            initCfg.shaderDirectory = "shaders";
+            EXPECT_TRUE(engine.initialize(initCfg).ok);
+
+            // Invalid config write reports structured Configuration warning via ErrorReporter.
+            EXPECT_FALSE(engine.configRegistry().setFloat("renderer.exposure", 9999.0).ok);
+            EXPECT_TRUE(collector.count() >= 1);
+            EXPECT_EQ(static_cast<int32_t>(ErrorCategory::Configuration),
+                      static_cast<int32_t>(collector.errors().back().category));
+
+            // User-scope edit triggers automatic persistence on shutdown.
+            EXPECT_TRUE(engine.configRegistry().setBool("editor.drawGrid", false, ConfigScope::User).ok);
+            EXPECT_TRUE(engine.configRegistry().hasDirtyUserScope());
+            engine.shutdown();
+            EXPECT_FALSE(engine.configRegistry().hasDirtyUserScope());
+            EXPECT_TRUE(dirtyFs.exists("config/user.cfg.json"));
+        }
+
+        // Reload in a second Engine instance verifies persisted User setting survived.
+        Engine reloaded;
+        EngineConfig reloadCfg;
+        reloadCfg.assetFiles = &assetFs;
+        reloadCfg.projectFiles = &dirtyFs;
+        reloadCfg.shaderDirectory = "shaders";
+        EXPECT_TRUE(reloaded.initialize(reloadCfg).ok);
+        EXPECT_FALSE(reloaded.configRegistry().getOr<bool>("editor.drawGrid", true));
+        reloaded.shutdown();
+    }
+}

@@ -30,6 +30,7 @@
 #endif
 #include <glm/glm.hpp>
 
+#include "core/error.hpp"
 #include "core/json.hpp"
 #include "core/result.hpp"
 
@@ -287,10 +288,15 @@ public:
     ConfigRegistry(const ConfigRegistry&) = delete;
     ConfigRegistry& operator=(const ConfigRegistry&) = delete;
 
-    // Lifecycle boundaries (for Engine / parallel Module/Lifecycle integration).
+    // Lifecycle boundaries (for Engine / ModuleHost / Lifecycle integration).
     void lockStartup();
     void unlockStartup();
     bool isStartupLocked() const;
+
+    // Optional structured error reporting sink (non-owning; must outlive registry).
+    void setErrorReporter(ErrorReporter* reporter);
+    bool hasDirtyUserScope() const;
+    void clearDirtyUserScope();
 
     // Option registration. Validates key syntax, uniqueness (including aliases), and defaultValue.
     Status registerOption(ConfigEntryDesc desc);
@@ -429,16 +435,19 @@ private:
     EntryRecord* findLocked(std::string_view key);
     std::vector<ListenerCallback> collectListenersLocked(const std::string& key) const;
     void dispatchNotifications(std::vector<PendingNotification> notifications) const;
+    void reportFailure(ErrorCode code, Severity severity, std::string message) const;
     void installBuiltInMigrations();
 
     mutable std::shared_mutex mutex_;
     bool startupLocked_ = false;
+    bool dirtyUserScope_ = false;
     std::unordered_map<std::string, EntryRecord> entries_;
     std::unordered_map<std::string, std::string> aliases_;
     std::vector<ListenerRecord> listeners_;
     std::vector<ConfigMigration> migrations_;
     uint64_t nextOrder_ = 1;
     ListenerId nextListenerId_ = 1;
+    ErrorReporter* reporter_ = nullptr;
 };
 
 // Registers baseline configuration options for all core engine subsystems:

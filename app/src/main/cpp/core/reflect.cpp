@@ -6,6 +6,7 @@
 #include <limits>
 #include <mutex>
 #include <queue>
+#include <sstream>
 #include <unordered_set>
 
 #include "core/log.hpp"
@@ -56,6 +57,7 @@ const char* typeKindName(TypeKind kind) noexcept {
         case TypeKind::Enum: return "enum";
         case TypeKind::Component: return "component";
         case TypeKind::Config: return "config";
+        case TypeKind::Event: return "event";
     }
     return "unknown";
 }
@@ -419,9 +421,42 @@ TypeRegistry& TypeRegistry::instance() {
     return *globalRegistry;
 }
 
+void TypeRegistry::setErrorReporter(ErrorReporter* reporter) {
+    std::unique_lock lock(mutex_);
+    reporter_ = reporter;
+}
+
+void TypeRegistry::report(const Error& error) const {
+    ErrorReporter* reporter = nullptr;
+    {
+        std::shared_lock lock(mutex_);
+        reporter = reporter_;
+    }
+    if (reporter != nullptr) {
+        reporter->report(error);
+    }
+}
+
+void TypeRegistry::reportFailure(ErrorCode code, std::string message) const {
+    ErrorReporter* reporter = nullptr;
+    {
+        std::shared_lock lock(mutex_);
+        reporter = reporter_;
+    }
+    if (reporter != nullptr) {
+        reporter->report(Error::make(code, ErrorCategory::Reflection, Severity::Error,
+                                     std::move(message), "reflect"));
+    }
+}
+
 Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
+    auto fail = [this](ErrorCode code, std::string msg) {
+        reportFailure(code, msg);
+        return Expected<TypeId>::failure(std::move(msg));
+    };
+
     if (!isValidIdentifierName(info.name)) {
-        return Expected<TypeId>::failure("invalid or empty type name");
+        return fail(ErrorCode::InvalidArgument, "invalid or empty type name");
     }
     if (info.moduleName.empty()) {
         info.moduleName = "core";
@@ -430,16 +465,20 @@ Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
     if (info.id == kInvalidTypeId) {
         info.id = computedId;
     } else if (info.id != computedId) {
-        return Expected<TypeId>::failure("explicit type id does not match canonical name '" + info.name + "'");
+        return fail(ErrorCode::InvalidArgument,
+                    "explicit type id does not match canonical name '" + info.name + "'");
     }
     if (!isPowerOfTwoOrZero(info.alignment)) {
-        return Expected<TypeId>::failure("type '" + info.name + "' alignment must be a power of two");
+        return fail(ErrorCode::ValidationError,
+                    "type '" + info.name + "' alignment must be a power of two");
     }
     if (info.constructible && info.size == 0 && info.kind != TypeKind::Config) {
-        return Expected<TypeId>::failure("constructible type '" + info.name + "' must have non-zero size");
+        return fail(ErrorCode::ValidationError,
+                    "constructible type '" + info.name + "' must have non-zero size");
     }
     if (info.kind != TypeKind::Enum && !info.enumValues.empty()) {
-        return Expected<TypeId>::failure("non-enum type '" + info.name + "' cannot define enumValues");
+        return fail(ErrorCode::ValidationError,
+                    "non-enum type '" + info.name + "' cannot define enumValues");
     }
     if (info.displayName.empty()) {
         info.displayName = info.name;
@@ -449,13 +488,16 @@ Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
     std::unordered_set<TypeId> seenBases;
     for (const auto& rel : info.baseTypes) {
         if (rel.baseId == kInvalidTypeId) {
-            return Expected<TypeId>::failure("type '" + info.name + "' lists an invalid base TypeId");
+            return fail(ErrorCode::InvalidArgument,
+                        "type '" + info.name + "' lists an invalid base TypeId");
         }
         if (rel.baseId == info.id) {
-            return Expected<TypeId>::failure("type '" + info.name + "' cannot inherit from itself");
+            return fail(ErrorCode::ValidationError,
+                        "type '" + info.name + "' cannot inherit from itself");
         }
         if (!seenBases.insert(rel.baseId).second) {
-            return Expected<TypeId>::failure("type '" + info.name + "' lists a duplicate base type");
+            return fail(ErrorCode::ValidationError,
+                        "type '" + info.name + "' lists a duplicate base type");
         }
     }
 
@@ -463,18 +505,22 @@ Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
     std::unordered_set<std::string> propNames;
     for (auto& prop : info.properties) {
         if (!isValidIdentifierName(prop.name)) {
-            return Expected<TypeId>::failure("type '" + info.name + "' has property with invalid or empty name");
+            return fail(ErrorCode::InvalidArgument,
+                        "type '" + info.name + "' has property with invalid or empty name");
         }
         if (prop.typeId == kInvalidTypeId) {
-            return Expected<TypeId>::failure("property '" + info.name + "." + prop.name + "' has invalid typeId");
+            return fail(ErrorCode::InvalidArgument,
+                        "property '" + info.name + "." + prop.name + "' has invalid typeId");
         }
         if (!propNames.insert(prop.name).second) {
-            return Expected<TypeId>::failure("duplicate property '" + prop.name + "' in type '" + info.name + "'");
+            return fail(ErrorCode::ValidationError,
+                        "duplicate property '" + prop.name + "' in type '" + info.name + "'");
         }
         const Status constraintStatus = prop.constraints.validateDefinition();
         if (!constraintStatus) {
-            return Expected<TypeId>::failure("property '" + info.name + "." + prop.name +
-                                             "' has invalid constraints: " + constraintStatus.error);
+            return fail(ErrorCode::ValidationError,
+                        "property '" + info.name + "." + prop.name + "' has invalid constraints: " +
+                            constraintStatus.error);
         }
         if (prop.displayName.empty()) {
             prop.displayName = prop.name;
@@ -486,15 +532,18 @@ Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
     std::unordered_set<std::string> methodNames;
     for (auto& method : info.methods) {
         if (!isValidIdentifierName(method.name)) {
-            return Expected<TypeId>::failure("type '" + info.name + "' has method with invalid or empty name");
+            return fail(ErrorCode::InvalidArgument,
+                        "type '" + info.name + "' has method with invalid or empty name");
         }
         if (!methodNames.insert(method.name).second) {
-            return Expected<TypeId>::failure("duplicate method '" + method.name + "' in type '" + info.name + "'");
+            return fail(ErrorCode::ValidationError,
+                        "duplicate method '" + method.name + "' in type '" + info.name + "'");
         }
         for (const auto& param : method.parameters) {
             if (!isValidIdentifierName(param.name) || param.typeId == kInvalidTypeId) {
-                return Expected<TypeId>::failure("method '" + info.name + "." + method.name +
-                                                 "' has invalid parameter metadata");
+                return fail(ErrorCode::ValidationError,
+                            "method '" + info.name + "." + method.name +
+                                "' has invalid parameter metadata");
             }
         }
         if (method.displayName.empty()) {
@@ -507,43 +556,53 @@ Expected<TypeId> TypeRegistry::registerType(TypeInfo info) {
     std::unordered_set<std::string> enumNames;
     for (auto& entry : info.enumValues) {
         if (!isValidIdentifierName(entry.name)) {
-            return Expected<TypeId>::failure("enum '" + info.name + "' has entry with invalid or empty name");
+            return fail(ErrorCode::InvalidArgument,
+                        "enum '" + info.name + "' has entry with invalid or empty name");
         }
         if (!enumNames.insert(entry.name).second) {
-            return Expected<TypeId>::failure("duplicate enum entry '" + entry.name + "' in '" + info.name + "'");
+            return fail(ErrorCode::ValidationError,
+                        "duplicate enum entry '" + entry.name + "' in '" + info.name + "'");
         }
         if (entry.displayName.empty()) {
             entry.displayName = entry.name;
         }
     }
 
-    std::unique_lock lock(mutex_);
+    ErrorCode lockedErrCode = ErrorCode::Ok;
+    std::string lockedErrMsg;
+    {
+        std::unique_lock lock(mutex_);
 
-    if (const auto nameIt = nameIndex_.find(info.name); nameIt != nameIndex_.end()) {
-        const auto existing = types_.find(nameIt->second);
-        const std::string owner = existing != types_.end() ? existing->second->moduleName : "unknown";
-        return Expected<TypeId>::failure("duplicate type registration '" + info.name +
-                                         "' (already registered by module '" + owner + "')");
-    }
-    if (const auto idIt = types_.find(info.id); idIt != types_.end()) {
-        return Expected<TypeId>::failure("type id collision between '" + idIt->second->name +
-                                         "' and '" + info.name + "'");
-    }
+        if (const auto nameIt = nameIndex_.find(info.name); nameIt != nameIndex_.end()) {
+            const auto existing = types_.find(nameIt->second);
+            const std::string owner = existing != types_.end() ? existing->second->moduleName : "unknown";
+            lockedErrCode = ErrorCode::AlreadyExists;
+            lockedErrMsg = "duplicate type registration '" + info.name +
+                           "' (already registered by module '" + owner + "')";
+        } else if (const auto idIt = types_.find(info.id); idIt != types_.end()) {
+            lockedErrCode = ErrorCode::AlreadyExists;
+            lockedErrMsg = "type id collision between '" + idIt->second->name + "' and '" + info.name + "'";
+        } else {
+            for (const auto& rel : info.baseTypes) {
+                if (isDerivedFromLocked(rel.baseId, info.id)) {
+                    lockedErrCode = ErrorCode::ValidationError;
+                    lockedErrMsg = "inheritance cycle detected when registering '" + info.name + "'";
+                    break;
+                }
+            }
+        }
 
-    // Check inheritance cycles against already-registered types.
-    for (const auto& rel : info.baseTypes) {
-        if (isDerivedFromLocked(rel.baseId, info.id)) {
-            return Expected<TypeId>::failure("inheritance cycle detected when registering '" + info.name + "'");
+        if (lockedErrCode == ErrorCode::Ok) {
+            info.registrationOrder = nextOrder_++;
+            const TypeId registeredId = info.id;
+            const std::string registeredName = info.name;
+            auto shared = std::make_shared<const TypeInfo>(std::move(info));
+            nameIndex_.emplace(registeredName, registeredId);
+            types_.emplace(registeredId, std::move(shared));
+            return registeredId;
         }
     }
-
-    info.registrationOrder = nextOrder_++;
-    const TypeId registeredId = info.id;
-    const std::string registeredName = info.name;
-    auto shared = std::make_shared<const TypeInfo>(std::move(info));
-    nameIndex_.emplace(registeredName, registeredId);
-    types_.emplace(registeredId, std::move(shared));
-    return registeredId;
+    return fail(lockedErrCode, std::move(lockedErrMsg));
 }
 
 Status TypeRegistry::unregisterType(TypeId id) {
@@ -572,16 +631,21 @@ Status TypeRegistry::unregisterType(TypeId id) {
 Status TypeRegistry::registerModule(std::string_view moduleName,
                                     const std::function<Status(TypeRegistry&)>& registrar) {
     if (!isValidIdentifierName(moduleName)) {
+        reportFailure(ErrorCode::InvalidArgument, "module name must not be empty");
         return Status::failure("module name must not be empty");
     }
     if (!registrar) {
+        reportFailure(ErrorCode::InvalidArgument, "module registrar callback is null");
         return Status::failure("module registrar callback is null");
     }
     {
         std::shared_lock lock(mutex_);
         for (const auto& existing : moduleOrder_) {
             if (existing == moduleName) {
-                return Status::failure("module '" + std::string(moduleName) + "' is already registered");
+                std::string msg = "module '" + std::string(moduleName) + "' is already registered";
+                lock.unlock();
+                reportFailure(ErrorCode::AlreadyExists, msg);
+                return Status::failure(std::move(msg));
             }
         }
     }
@@ -593,7 +657,10 @@ Status TypeRegistry::registerModule(std::string_view moduleName,
     std::unique_lock lock(mutex_);
     for (const auto& existing : moduleOrder_) {
         if (existing == moduleName) {
-            return Status::failure("module '" + std::string(moduleName) + "' was registered concurrently");
+            std::string msg = "module '" + std::string(moduleName) + "' was registered concurrently";
+            lock.unlock();
+            reportFailure(ErrorCode::AlreadyExists, msg);
+            return Status::failure(std::move(msg));
         }
     }
     moduleOrder_.emplace_back(moduleName);
@@ -739,6 +806,16 @@ bool TypeRegistry::isDerivedFromLocked(TypeId derived, TypeId base) const {
 bool TypeRegistry::isDerivedFrom(TypeId derived, TypeId base) const {
     std::shared_lock lock(mutex_);
     return isDerivedFromLocked(derived, base);
+}
+
+bool TypeRegistry::isDerivedFrom(std::string_view derivedName, std::string_view baseName) const {
+    std::shared_lock lock(mutex_);
+    const auto dIt = nameIndex_.find(std::string(derivedName));
+    const auto bIt = nameIndex_.find(std::string(baseName));
+    if (dIt == nameIndex_.end() || bIt == nameIndex_.end()) {
+        return false;
+    }
+    return isDerivedFromLocked(dIt->second, bIt->second);
 }
 
 std::vector<TypeId> TypeRegistry::derivedTypes(TypeId base, bool recursive) const {
@@ -1222,6 +1299,13 @@ Status TypeRegistry::validateRegistry() const {
         }
     }
     return Status::success();
+}
+
+std::string TypeRegistry::diagnostics() const {
+    std::shared_lock lock(mutex_);
+    std::ostringstream os;
+    os << "TypeRegistry{types=" << types_.size() << ", modules=" << moduleOrder_.size() << "}";
+    return os.str();
 }
 
 void TypeRegistry::clear() {
