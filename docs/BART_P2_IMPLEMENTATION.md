@@ -198,7 +198,8 @@ Telemetry states (`GpuSampleState`), derived each frame from the newest sample:
 | Lifecycle regression | Yes | The audit test fails on a mutant with the single-init guard removed (4 assertions: second ring created, nothing deleted). Restored byte-identical. Before the fix, ASan+UBSan crashed on the same test |
 | Mutation-checked | Yes | (1) Removing the disjoint confirmation fails `gpu_timer_disjoint_after_a_read_invalidates_the_provisional_result` at both assertions. (2) Ignoring the validity state in the controller fails `bart_controller_falls_back_to_cpu_for_every_unusable_gpu_state` at each fallback assertion. Both reverted and re-verified |
 | Shader-validated | Not applicable | No shader changed in this packet |
-| CI-tested | Yes, on `22be6dd` | `android-build` success (push and pull_request); `sanitizers` success (push, ASan+UBSan and TSan) |
+| CI-tested | Yes, on `22be6dd` and `8e3dc1c` | On `8e3dc1c` (lifecycle audit): `android-build` success (Gradle APK, JVM tests, APK content check, native tests; prerelease `debug-8e3dc1c` with `app-debug.apk`); `sanitizers` success (owner policy, ASan+UBSan, TSan). PR #8 checks all SUCCESS |
+| Android build-validated | Yes, by CI on `8e3dc1c` | The APK was built by GitHub Actions. It was not built locally: the sandbox has no Android SDK, and the SDK host is not reachable from it. `verify-native.sh` runs the Android source type-check through a host API shim |
 | Device-tested | **No** | No Mali-G68 or other device has run this path |
 | Visually validated | **No** | Not applicable to timing |
 | Performance-measured | **No** | No GPU time has been measured. The overhead is a count of GL calls, not a time (below) |
