@@ -16,6 +16,7 @@ add_executable(burhan_tests
     test_play_mode.cpp
     test_native_bridge.cpp
     test_core.cpp
+    test_module.cpp
     test_rhi.cpp
     test_bart.cpp
     test_ssao.cpp
